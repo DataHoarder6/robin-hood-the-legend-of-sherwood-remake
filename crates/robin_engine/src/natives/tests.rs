@@ -1152,6 +1152,75 @@ fn harness_mark_mission_won_yields_the_scripted_victory_command() {
     ));
 }
 
+/// The H38 discriminator: yielding `Win` alone is not enough, because the dev
+/// `/mission-result won` route reaches the same win branch without this native.
+/// Only the harness native stamps the path-unique marker the process corpus
+/// counts, so the gate-backed test must capture that marker too.
+#[test]
+fn harness_mark_mission_won_stamps_the_native_path_marker() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    const MARKER: &str =
+        "harness native victory path: HarnessMarkMissionWon yielded the scripted Win command";
+
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> MakeWriter<'a> for LogCapture {
+        type Writer = LogCaptureWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LogCaptureWriter(Arc::clone(&self.0))
+        }
+    }
+
+    struct LogCaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogCaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_target(false)
+        .finish();
+
+    let command = tracing::subscriber::with_default(subscriber, || {
+        let mut host = NativeTestHost::new();
+        call_host_command(
+            &mut host,
+            NativeFn::HarnessMarkMissionWon,
+            &mut NativeStack::default(),
+            0,
+        )
+    });
+
+    assert!(
+        matches!(
+            command,
+            NativeCommand::Engine(EngineCommand::Win { show_window: true })
+        ),
+        "the harness native must yield the scripted victory command"
+    );
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).expect("captured log is utf-8");
+    assert_eq!(
+        log.matches(MARKER).count(),
+        1,
+        "one harness native call must stamp the H38 marker {MARKER:?} exactly once; captured log: {log:?}"
+    );
+}
+
 // --- Sequence manager ---
 
 #[test]
