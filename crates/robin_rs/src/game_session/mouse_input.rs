@@ -11,7 +11,7 @@ use super::sherwood_flow::{SherwoodCampaignFlow, SherwoodConfirmationAction};
 use super::ui_task_state::{ActiveUiTask, OptionsSeed, OptionsTaskState, SaveLoadTaskState};
 use super::{
     HandlerAction, MissionFrame, dispatch_local_command, dispatch_local_commands,
-    required_menu_resources,
+    required_menu_resources, try_dispatch_local_command,
 };
 use crate::app_effect::{AppEffect, SoundMode};
 use crate::audio_backend::PlatformAudioBackend;
@@ -2503,12 +2503,14 @@ fn dispatch_sherwood_confirmation(
 
 /// Record the host's committed Sherwood choice where that choice is
 /// dispatched, so the event is durable evidence of the command rather than of
-/// a click. A peer's campaign command is refused by transport authority, so a
-/// non-host seat never publishes an event here. The emission itself lives in
-/// one shared helper, alongside the `POST /command` commit site.
-fn record_campaign_choice(host: &Host, mission_index: usize) {
-    if host.transport.net().is_some()
-        && host.transport.local_seat() != engine_player_command::PlayerId::HOST
+/// a click. A peer's campaign command is refused by transport authority, and a
+/// command that failed to reach the worker was never committed, so neither
+/// publishes an event. The emission itself lives in one shared helper,
+/// alongside the `POST /command` commit site.
+fn record_campaign_choice(host: &Host, mission_index: usize, dispatched: Result<(), String>) {
+    if dispatched.is_err()
+        || (host.transport.net().is_some()
+            && host.transport.local_seat() != engine_player_command::PlayerId::HOST)
     {
         return;
     }
@@ -2529,14 +2531,14 @@ fn dispatch_sherwood_mission_choice(
 ) {
     match choice {
         MissionChoice::StartMission => {
-            record_campaign_choice(host, mission_index);
-            dispatch_local_command(
+            let dispatched = try_dispatch_local_command(
                 &host.transport,
                 &mut frame.stage_commands(),
                 &PlayerCommand::CampaignSelectNextMission {
                     mission_idx: Some(mission_index),
                 },
             );
+            record_campaign_choice(host, mission_index, dispatched);
             game.set_men_to_blazon_conversion(men_to_blazon);
             dispatch_local_command(
                 &host.transport,
@@ -3072,14 +3074,14 @@ pub(super) fn handle_sherwood_campaign_map_overlay(
                             "menu_resources unavailable — skipping mission description dialog \
                              and auto-committing mission {idx}"
                         );
-                        record_campaign_choice(host, idx);
-                        dispatch_local_command(
+                        let dispatched = try_dispatch_local_command(
                             &host.transport,
                             &mut frame.stage_commands(),
                             &PlayerCommand::CampaignSelectNextMission {
                                 mission_idx: Some(idx),
                             },
                         );
+                        record_campaign_choice(host, idx, dispatched);
                         *sherwood_enable = SherwoodButtonEnable::post_commit();
                     },
                 ) {
@@ -3926,11 +3928,19 @@ mod sherwood_outcome_tests {
         )
     }
 
-    fn net_host(seat: engine_player_command::PlayerId) -> Host {
+    /// A networked host fixture. The outgoing receiver is returned to the
+    /// caller because dropping it closes the worker and makes every send
+    /// fail — a fixture that silently tests the refused path.
+    fn net_host(
+        seat: engine_player_command::PlayerId,
+    ) -> (
+        Host,
+        std::sync::mpsc::Receiver<crate::multiplayer::NetOutbound>,
+    ) {
         let mut host = Host::scratch(800.0, 600.0);
-        let (net, _incoming, _outgoing, _, _) = crate::multiplayer::NetChannels::new();
+        let (net, _incoming, outgoing, _, _) = crate::multiplayer::NetChannels::new();
         host.transport = crate::host::HostTransport::test_session(net, seat);
-        host
+        (host, outgoing)
     }
 
     /// Clicking the Sherwood HUD mission element commits the next mission, but
@@ -4000,7 +4010,7 @@ mod sherwood_outcome_tests {
         let mut since =
             crate::observability::events_page(None, crate::observability::MAX_PAGE).next_seq;
 
-        let host = net_host(engine_player_command::PlayerId::HOST);
+        let (host, _outgoing) = net_host(engine_player_command::PlayerId::HOST);
         let (mut game, _scratch, mut frame, _callbacks) = fresh();
         let mut enable = SherwoodButtonEnable::pre_commit();
         dispatch_sherwood_mission_choice(
@@ -4054,7 +4064,7 @@ mod sherwood_outcome_tests {
         // A guest cannot author a campaign command; the server refuses it and
         // there is no commit to record.
         since = crate::observability::events_page(None, crate::observability::MAX_PAGE).next_seq;
-        let guest = net_host(engine_player_command::PlayerId(1));
+        let (guest, _guest_outgoing) = net_host(engine_player_command::PlayerId(1));
         let (mut game, _scratch, mut frame, _callbacks) = fresh();
         let mut enable = SherwoodButtonEnable::pre_commit();
         dispatch_sherwood_mission_choice(
@@ -4074,6 +4084,82 @@ mod sherwood_outcome_tests {
                 .iter()
                 .all(|event| event["kind"] != "campaign_choice"),
             "a guest's refused command records no event: {refused:?}"
+        );
+    }
+
+    /// A choice is committed only when its replicated command reaches the
+    /// transport worker. A live worker is the control: it accepts the command
+    /// and records the event. With the worker gone the send fails, so the
+    /// mouse route must leave the ring untouched.
+    #[test]
+    fn campaign_choice_event_absent_when_mouse_send_fails() {
+        let _events = crate::observability::isolate_session_events();
+
+        let (net, _incoming, outgoing, _, _) = crate::multiplayer::NetChannels::new();
+        let mut live = Host::scratch(800.0, 600.0);
+        live.transport =
+            crate::host::HostTransport::test_session(net, engine_player_command::PlayerId::HOST);
+        let (mut game, _scratch, mut frame, _callbacks) = fresh();
+        let mut enable = SherwoodButtonEnable::pre_commit();
+        dispatch_sherwood_mission_choice(
+            MissionChoice::StartMission,
+            4,
+            false,
+            &mut game,
+            &live,
+            &mut frame,
+            &mut enable,
+        );
+        let control = crate::observability::events_page(None, crate::observability::MAX_PAGE);
+        assert_eq!(
+            control
+                .events
+                .iter()
+                .filter(|event| event["kind"] == "campaign_choice")
+                .count(),
+            1,
+            "the live worker commits and records the choice: {control:?}"
+        );
+        assert!(
+            matches!(
+                outgoing.recv().expect("the command reached the worker"),
+                crate::multiplayer::NetOutbound::Input {
+                    command: PlayerCommand::CampaignSelectNextMission {
+                        mission_idx: Some(4)
+                    },
+                    ..
+                }
+            ),
+            "the control really put the choice on the wire"
+        );
+
+        let since =
+            crate::observability::events_page(None, crate::observability::MAX_PAGE).next_seq;
+        let (dead_net, _incoming, outgoing_dead, _, _) = crate::multiplayer::NetChannels::new();
+        drop(outgoing_dead);
+        let mut dead = Host::scratch(800.0, 600.0);
+        dead.transport = crate::host::HostTransport::test_session(
+            dead_net,
+            engine_player_command::PlayerId::HOST,
+        );
+        let (mut game, _scratch, mut frame, _callbacks) = fresh();
+        let mut enable = SherwoodButtonEnable::pre_commit();
+        dispatch_sherwood_mission_choice(
+            MissionChoice::StartMission,
+            5,
+            false,
+            &mut game,
+            &dead,
+            &mut frame,
+            &mut enable,
+        );
+        let failed = crate::observability::events_page(Some(since), crate::observability::MAX_PAGE);
+        assert!(
+            failed
+                .events
+                .iter()
+                .all(|event| event["kind"] != "campaign_choice"),
+            "a failed send is not a committed choice: {failed:?}"
         );
     }
 
@@ -4453,7 +4539,7 @@ mod sherwood_outcome_tests {
         // Refused with an active map: same continuation, nothing reaches either
         // channel, while the host-only message is published.
         let (mut game, _host, mut frame, mut callbacks) = fresh();
-        let client = net_host(engine_player_command::PlayerId(1));
+        let (client, _client_outgoing) = net_host(engine_player_command::PlayerId(1));
         assert_eq!(
             run_sherwood_overlay_entrance(
                 &mut game,
@@ -4500,7 +4586,7 @@ mod sherwood_outcome_tests {
         assert!(callbacks.pending_request().is_none());
 
         // The host stays admitted, runs the continuation, and shows no refusal.
-        let host = net_host(engine_player_command::PlayerId::HOST);
+        let (host, _outgoing) = net_host(engine_player_command::PlayerId::HOST);
         let (mut game, _host, mut frame, mut callbacks) = fresh();
         assert_eq!(
             run_sherwood_overlay_entrance(

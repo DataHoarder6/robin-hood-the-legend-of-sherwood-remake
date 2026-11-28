@@ -41,6 +41,29 @@ pub(crate) fn dispatch_local_commands(
     }
 }
 
+/// Admit one command and report whether it reached the authoritative stream.
+///
+/// Callers that publish durable evidence of a commit (the campaign-choice
+/// event) gate that evidence on this result: a command that failed to reach
+/// the transport worker was never committed, even though the click happened.
+/// The failure is logged here so every caller keeps the previous diagnostic.
+pub(crate) fn try_dispatch_local_command(
+    transport: &HostTransport,
+    frame_cmds: &mut FrameCommands,
+    cmd: &PlayerCommand,
+) -> Result<(), String> {
+    let result = if let Some(net) = transport.net() {
+        net.send_input(cmd.clone())
+    } else {
+        frame_cmds.push(cmd.clone());
+        Ok(())
+    };
+    if let Err(ref error) = result {
+        tracing::error!(%error, "multiplayer command dispatch failed");
+    }
+    result
+}
+
 /// Single-command convenience wrapper around [`dispatch_local_commands`].
 ///
 /// In single-player: pushes `cmd` to `frame_cmds` (so the replay
@@ -59,13 +82,7 @@ pub(crate) fn dispatch_local_command(
     frame_cmds: &mut FrameCommands,
     cmd: &PlayerCommand,
 ) {
-    if let Some(net) = transport.net() {
-        if let Err(error) = net.send_input(cmd.clone()) {
-            tracing::error!(%error, "multiplayer command dispatch failed");
-        }
-    } else {
-        frame_cmds.push(cmd.clone());
-    }
+    let _ = try_dispatch_local_command(transport, frame_cmds, cmd);
 }
 
 /// A shared confirmation closes on every peer; only its host authors the
