@@ -161,7 +161,8 @@ pub(crate) fn snapshot_state(
 /// publish, and two competing sources would make the proof walk untrustworthy,
 /// so only the host (or a lone process with no transport) answers. Nothing here
 /// reads log text or `/engine-dump`; every value comes from the engine's own
-/// `Campaign` and the harness profile catalogue.
+/// `Campaign` and the harness profile catalogue. `sherwood_mission_idx` is the
+/// game's own HQ index so the proof driver never hardcodes one.
 fn campaign_state(
     engine: &Engine,
     assets: &LevelAssets,
@@ -183,6 +184,7 @@ fn campaign_state(
         && suggested_choice.is_some();
     let facts = CampaignFacts {
         current_mission: campaign.current_mission_idx,
+        sherwood_mission_idx: campaign.get_sherwood_mission_idx(),
         accessible_mission_indices: campaign.accessible_mission_indices.clone(),
         next_mission_idx: campaign.next_mission_idx,
         suggested_choice,
@@ -892,6 +894,7 @@ mod tests {
             "complete": false,
             "mission_count": 1,
             "awaiting_choice": false,
+            "sherwood_mission_idx": 0,
         })
     }
 
@@ -1102,8 +1105,17 @@ mod tests {
                 "complete": false,
                 "mission_count": 3,
                 "awaiting_choice": true,
+                "sherwood_mission_idx": 0,
             })
         );
+    }
+
+    #[test]
+    fn snapshot_state_publishes_the_games_sherwood_index() {
+        let (engine, assets) = campaign_fixture();
+        let expected = engine.campaign().get_sherwood_mission_idx();
+        let state = snapshot_state(&engine, &assets, None, None, None);
+        assert_eq!(state["campaign"]["sherwood_mission_idx"], expected);
     }
 
     #[test]

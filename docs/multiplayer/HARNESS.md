@@ -199,8 +199,12 @@ campaign it has no save for.
 row: the runner reads the host's published campaign facts and issues one
 decision at a time (`/mission-result`, a typed `/step-forward` dismissal, or the
 host's `CampaignSelectNextMission` command), committing only the game's
-`suggested_choice`. It adds a mode and two assertions to schema 5 rather than
-reinterpreting any earlier scenario: `campaign` says the host published
+`suggested_choice`. The host publishes `sherwood_mission_idx` from
+`Campaign::get_sherwood_mission_idx()`; the walk reads that key to recognise the
+map-selection screen and never hardcodes an HQ index. Only a debriefing page
+(`Debriefing` or `FinalDebriefing`) is answered with a `DialogResult`; any other
+presentation kind is an explicit driver error. It adds a mode and two assertions
+to schema 5 rather than reinterpreting any earlier scenario: `campaign` says the host published
 `complete` from the engine's canonical boundary and a peer published no facts,
 and `campaign-choice` says each recorded choice equals both the suggestion and
 the mission entered next, with exactly one game event. `mission` may name

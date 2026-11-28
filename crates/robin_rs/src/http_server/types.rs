@@ -31,8 +31,13 @@ pub(crate) struct SessionFacts {
 /// the wire contract it consumes, so renaming one requires updating the driver.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct CampaignFacts {
-    /// Mission index the campaign is currently on (0 is the Sherwood HQ map).
+    /// Mission index the campaign is currently on. Compare it with
+    /// `sherwood_mission_idx`, never with a driver-side constant.
     pub(crate) current_mission: Option<usize>,
+    /// The game's own Sherwood HQ index. The walk reads this key to decide
+    /// whether it is on the map-selection screen, so a catalogue that moves
+    /// Sherwood cannot silently break it.
+    pub(crate) sherwood_mission_idx: usize,
     /// Missions currently offered for selection.
     pub(crate) accessible_mission_indices: Vec<usize>,
     /// Committed next mission, if the host has chosen one on the map.

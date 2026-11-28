@@ -16,6 +16,11 @@ import multiplayer_e2e as suite
 import scenario_corpus
 
 
+def debriefing_kind(variant="Debriefing"):
+    """`/state.presentation.kind` is an externally tagged `ModalKind`."""
+    return {variant: {"text_id": {"Win": {"index": 0}}}}
+
+
 def campaign_facts(**overrides):
     facts = {
         "current_mission": 1,
@@ -25,6 +30,7 @@ def campaign_facts(**overrides):
         "complete": False,
         "mission_count": 12,
         "awaiting_choice": False,
+        "sherwood_mission_idx": 0,
     }
     facts.update(overrides)
     return facts
@@ -51,15 +57,17 @@ class CampaignWalkStepTest(unittest.TestCase):
         self.assertEqual(step["action"], "end_mission")
         self.assertEqual(step["result"], "won")
 
-        page = suite.campaign_walk_step(state(presentation={"kind": "Debriefing"}), "won")
+        page = suite.campaign_walk_step(
+            state(presentation={"kind": debriefing_kind()}), "won")
         self.assertEqual(page["action"], "answer_page")
         self.assertEqual(page["result"], "Completed")
-        self.assertEqual(page["kind"], "Debriefing")
+        self.assertEqual(page["kind"], debriefing_kind())
 
         lost = suite.campaign_walk_step(state(), "lost")
         self.assertEqual(lost["action"], "end_mission")
         self.assertEqual(lost["result"], "lost")
-        lost_page = suite.campaign_walk_step(state(presentation={"kind": "Debriefing"}), "lost")
+        lost_page = suite.campaign_walk_step(
+            state(presentation={"kind": debriefing_kind("FinalDebriefing")}), "lost")
         self.assertEqual(lost_page["result"], "Restart")
 
     def test_walk_step_chooses_only_suggested_mission(self):
@@ -91,7 +99,7 @@ class CampaignWalkStepTest(unittest.TestCase):
         self.assertEqual(step["mission_count"], 12)
         # A page or a pending choice does not outrank the game's completion.
         step = suite.campaign_walk_step(
-            state(complete, presentation={"kind": "Debriefing"}), "won")
+            state(complete, presentation={"kind": debriefing_kind()}), "won")
         self.assertEqual(step["action"], "done")
 
     def test_walk_step_reports_error_state_as_error(self):
@@ -108,6 +116,46 @@ class CampaignWalkStepTest(unittest.TestCase):
                 step = suite.campaign_walk_step(sample, "won")
                 self.assertEqual(step["action"], "error")
                 self.assertTrue(step["reason"])
+
+    def test_walk_step_answers_only_a_debriefing_page(self):
+        for variant in ("Debriefing", "FinalDebriefing"):
+            kind = debriefing_kind(variant)
+            step = suite.campaign_walk_step(state(presentation={"kind": kind}), "won")
+            self.assertEqual(step["action"], "answer_page", variant)
+            self.assertEqual(step["kind"], kind)
+            self.assertIn("Completed", str(step))
+
+        # A terminal notice, a mission-state confirmation or a legacy string
+        # kind is not a debriefing: answering it with Completed would be refused
+        # as TERMINAL_PAGE_ABSENT and loop until the action budget expired.
+        for kind, name in (({"PopupText": {"text_id": 42}}, "PopupText"),
+                           ({"MissionState": {"kind": "LeaveMissionNow"}}, "MissionState"),
+                           ({"SherwoodReport": None}, "SherwoodReport"),
+                           ("SherwoodReport", "SherwoodReport"), ({}, "{}")):
+            step = suite.campaign_walk_step(
+                state(presentation={"kind": kind}), "won")
+            self.assertEqual(step["action"], "error", kind)
+            self.assertIn("kind", step["reason"].lower())
+            self.assertIn(name, step["reason"])
+
+    def test_walk_decision_uses_the_published_sherwood_index(self):
+        index = suite.campaign_hq_index(campaign_facts(sherwood_mission_idx=3))
+        self.assertEqual(index, 3)
+        # Only a legacy state that lacks the published key falls back.
+        legacy = campaign_facts()
+        legacy.pop("sherwood_mission_idx")
+        self.assertEqual(suite.campaign_hq_index(legacy), 0)
+
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        run.walk_last_idx = 3
+        on_hq = state(campaign_facts(current_mission=3, sherwood_mission_idx=3))
+        step = suite.campaign_walk_step(on_hq, "won")
+        self.assertEqual(step["action"], "end_mission")
+        self.assertFalse(run.walk_decision_ready(on_hq, step))
+
+        in_mission = state(campaign_facts(current_mission=5, sherwood_mission_idx=3))
+        self.assertTrue(run.walk_decision_ready(
+            in_mission, suite.campaign_walk_step(in_mission, "won")))
 
 
 class CampaignProofEvaluatorTest(unittest.TestCase):
@@ -147,6 +195,20 @@ class CampaignProofEvaluatorTest(unittest.TestCase):
         # not from a mission map where a choice could not be committed.
         off_map = dict(good, screen=dict(good["screen"], current_mission=2,
                                          awaiting_choice=False))
+        ok, _, _ = suite.evaluate_expectation(expectation, self.record(choices=[off_map]))
+        self.assertFalse(ok)
+
+    def test_choice_screen_uses_the_published_sherwood_index(self):
+        expectation = {"assert": "campaign-choice", "peers": [0]}
+        good = {"seat": 0, "mission_idx": 4, "suggested_choice": 4, "entered_idx": 4,
+                "game_event_count": 1, "game_event_seat": 0,
+                "screen": {"map": "sherwood", "current_mission": 3,
+                           "sherwood_mission_idx": 3, "next_mission_idx": None,
+                           "awaiting_choice": True, "accessible": [2, 4]}}
+        ok, detail, _ = suite.evaluate_expectation(expectation, self.record(choices=[good]))
+        self.assertTrue(ok, detail)
+        # A HQ that moved off index zero is not a choice made off the map.
+        off_map = dict(good, screen=dict(good["screen"], current_mission=0))
         ok, _, _ = suite.evaluate_expectation(expectation, self.record(choices=[off_map]))
         self.assertFalse(ok)
 

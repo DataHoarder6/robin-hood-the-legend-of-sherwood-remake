@@ -121,9 +121,16 @@ MAX_DISMISSALS = 8
 DEFAULT_BUDGET_S = 600
 BOOT_S = 120
 
-# Task 3 publishes Sherwood as mission index 0. It is the headquarters the
-# campaign returns to for a choice, not a mission the driver may end.
+# The host publishes the game's Sherwood index on `/state.campaign`; every walk
+# decision reads that key. This constant is only the fallback for a legacy state
+# that lacks the key (an older binary in an operator's evidence directory), not
+# an authority for the current campaign's mission order.
+CAMPAIGN_HQ_KEY = "sherwood_mission_idx"
 HQ_MISSION_INDEX = 0
+# Only these externally tagged ModalKind variants are debriefing pages the walk
+# may answer with a typed DialogResult. A terminal notice or a mission-state
+# confirmation is not a debriefing and answering it would be refused.
+DEBRIEFING_KINDS = frozenset({"Debriefing", "FinalDebriefing"})
 # The full-run row's result policy. Lost missions and the either-seat terminal
 # matrix belong to their own rows; this walk advances every mission it enters.
 CAMPAIGN_WALK_RESULT = "won"
@@ -306,6 +313,36 @@ def suite_exit_code(verdict):
 # ── Campaign walk (pure decision) ────────────────────────────────────────
 
 
+def campaign_hq_index(facts):
+    """The Sherwood index the game published, with a legacy-state fallback.
+
+    A current `/state.campaign` always carries `sherwood_mission_idx`, sourced
+    from `Campaign::get_sherwood_mission_idx()`. Only a state from an older
+    binary falls back to the historical index zero.
+    """
+    if isinstance(facts, dict):
+        value = facts.get(CAMPAIGN_HQ_KEY)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return HQ_MISSION_INDEX
+
+
+def presentation_kind_name(presentation):
+    """The `ModalKind` variant of a `/state.presentation`, or `None`.
+
+    serde serialises the enum externally tagged: `{"Debriefing": {"text_id":
+    …}}`. A bare string is accepted only for legacy evidence.
+    """
+    kind = presentation.get("kind") if isinstance(presentation, dict) else None
+    if isinstance(kind, str) and kind:
+        return kind
+    if isinstance(kind, dict) and len(kind) == 1:
+        name = next(iter(kind))
+        if isinstance(name, str) and name:
+            return name
+    return None
+
+
 def campaign_walk_step(state, planned_result):
     """One decision from the host's published facts and the planned result.
 
@@ -346,11 +383,16 @@ def campaign_walk_step(state, planned_result):
 
     presentation = state.get("presentation")
     if presentation:
-        if not isinstance(presentation, dict) or not presentation.get("kind"):
-            return error("a terminal page has no kind to dismiss")
+        kind = presentation.get("kind") if isinstance(presentation, dict) else None
+        name = presentation_kind_name(presentation)
+        if name is None:
+            return error(f"a terminal page has no readable modal kind: {kind!r}")
+        if name not in DEBRIEFING_KINDS:
+            return error(f"presentation kind {name} is not a debriefing; "
+                         f"the walk will not answer it with a mission result")
         if planned_result not in DIALOG_RESULTS:
             return error(f"unknown planned result {planned_result!r}")
-        return {"action": "answer_page", "kind": presentation["kind"],
+        return {"action": "answer_page", "kind": kind, "kind_name": name,
                 "result": DIALOG_RESULTS[planned_result]}
 
     if campaign.get("awaiting_choice") is True:
@@ -363,7 +405,8 @@ def campaign_walk_step(state, planned_result):
         if suggested not in accessible:
             return error(f"suggested mission {suggested} is not accessible: {accessible}")
         return {"action": "choose_next", "mission_idx": suggested,
-                "suggested_choice": suggested, "accessible": list(accessible)}
+                "suggested_choice": suggested, "accessible": list(accessible),
+                "hq_index": campaign_hq_index(campaign)}
 
     if planned_result not in DIALOG_RESULTS:
         return error(f"unknown planned result {planned_result!r}")
@@ -740,6 +783,7 @@ def evaluate_campaign_choice(expectation, record):
             "seat": choice.get("seat"),
             "screen": choice.get("screen") or {},
         })
+        checked[-1]["hq_index"] = campaign_hq_index(checked[-1]["screen"])
     seats = set(expectation["peers"])
     ok = bool(checked) and all(
         item["seat"] in seats
@@ -747,7 +791,7 @@ def evaluate_campaign_choice(expectation, record):
         and item["mission_idx"] == item["suggested_choice"] == item["entered_idx"]
         and item["event_count"] == 1
         and item["event_seat"] == 0
-        and item["screen"].get("current_mission") == HQ_MISSION_INDEX
+        and item["screen"].get("current_mission") == item["hq_index"]
         and item["screen"].get("next_mission_idx") is None
         and item["screen"].get("awaiting_choice") is True
         and item["mission_idx"] in (item["screen"].get("accessible") or [])
@@ -1545,7 +1589,7 @@ class ScenarioRun:
             return True
         campaign = state.get("campaign") or {}
         index = campaign.get("current_mission")
-        return (isinstance(index, int) and index != HQ_MISSION_INDEX
+        return (isinstance(index, int) and index != campaign_hq_index(campaign)
                 and index != self.walk_last_idx)
 
     def walk_act(self, state, step, host):
@@ -1583,9 +1627,11 @@ class ScenarioRun:
         afterwards against a new `/state` sample before the choice is proved.
         """
         facts = state.get("campaign") or {}
-        if facts.get("current_mission") != HQ_MISSION_INDEX:
+        hq_index = campaign_hq_index(facts)
+        if facts.get("current_mission") != hq_index:
             raise RuntimeError(
-                f"{host.name}: a mission was chosen off the Sherwood map: {facts}")
+                f"{host.name}: a mission was chosen off the Sherwood map "
+                f"(published HQ index {hq_index}): {facts}")
         index = step["mission_idx"]
         body = {"CampaignSelectNextMission": {"mission_idx": index}}
         self.post(host, "command", "/command", body, f"campaign walk choose {index}")
@@ -1600,6 +1646,7 @@ class ScenarioRun:
             # predicate must name Sherwood with no committed choice yet.
             "screen": {"map": state.get("map"),
                        "current_mission": facts.get("current_mission"),
+                       CAMPAIGN_HQ_KEY: facts.get(CAMPAIGN_HQ_KEY),
                        "next_mission_idx": facts.get("next_mission_idx"),
                        "awaiting_choice": facts.get("awaiting_choice"),
                        "accessible": step["accessible"]},
