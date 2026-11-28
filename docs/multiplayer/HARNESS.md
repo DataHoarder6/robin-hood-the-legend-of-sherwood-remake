@@ -71,9 +71,15 @@ before or after a mission-end commit is H13/H14, a reconnect during one is H07 �
 so the row adds no column to the matrix. The mission-end handoff is now a
 process row: H36 drives it with `/mission-result` and H38 with a gameplay win;
 both reach mission 2 through the game's own debriefing and the session route
-(`crates/robin_rs/src/game_session/mod.rs:run_session_body`). No row goes
-beyond mission two: the runner binds a fault to the host's frame counter, not
-to a mission index, so a longer chain needs the runner change recorded in
+(`crates/robin_rs/src/game_session/mod.rs:run_session_body`). H39 goes the
+whole catalogue in that one session: its `walk: full-campaign` binding selects
+the imperative mode of this suite, which reads the host's `/state.campaign`,
+ends each mission, answers the debriefing and commits only the game's suggested
+mission through `/command`. No row binds a fault to a mission index: the walk
+waits for the mission the game entered, so it needs no frame-anchored relaunch
+and never sets `--mission` per mission. The remaining endgame decisions —
+mid-campaign rejoin, continuous hash chain, two-session resume and the terminal
+matrix — are H40–H45; the older inventory is
 [CAMPAIGN_ENDGAME_PLAN.md](CAMPAIGN_ENDGAME_PLAN.md).
 
 ### Corpus
@@ -121,6 +127,7 @@ case; `invariant` and `vocabulary` are not cells.
 | H36 | process | baseline | a campaign host ends a won mission with `/mission-result`, both seats acknowledge the debriefing with Continue, and the single host-owned session hands the whole party to the next campaign mission instead of leaving each install on its own save: both seats enter the second mission together at equal hashes and keep running. asserts: `mission(peers=0,1,count=2)`; `hash-equal(peers=1,every=25)`; `exit(peers=0,1,status=running)` | `H30` + `crates/robin_rs/src/game_session/mod.rs` session loop |
 | H37 | core | baseline | the host commits a cooperative-pause decision at an exact sim frame into the hashed simulation gate; every seat that applies the same decision at that frame reaches the identical state hash, and committing one frame off the boundary diverges. A second decision resumes. The process layer cannot express this row: `/state.frame` is `engine.frame_counter()`, which deliberately stops while the gate holds, so a frame-anchored resume fault can never fire. The two-engine prover is the evidence. asserts: `hash-equal(peers=0,1,every=25)` | `crates/robin_engine/src/engine/commands/tests.rs::coop_pause_boundary_frame_hash_equality_is_exact_and_frame_sensitive` |
 | H38 | process | baseline | the host plays a campaign mission to a real in-game success with gameplay `PlayerCommand`s — a `TeleportSelectedToPoint` places Robin at H01_Lin_VL's objective scroll, and `LaunchInteraction { Take }` reads it, whose script's `IsTaken` sets the victory global that `CheckVictoryCondition` returns — so the engine's own `LevelSucceeded` opens the debriefing, both seats acknowledge it, and the host-owned session hands the party to mission 2 at equal hashes. No `/mission-result` (or `WIN`) dev trigger is involved. Precondition: the driver waits for zero frame-cursor skew before injecting commands, so no late input forces a teleport rollback; the separate late-input teleport desync is tracked as D12 ([#83](https://github.com/DataHoarder6/robin-hood-the-legend-of-sherwood-remake/issues/83)) and is out of this row's scope. The commands bind the Leicester demo data's entity ids (`Pc:126`, `Scroll:114`); for a different dataset, edit the two `faults[].command` bodies in `scripts/validation/scenarios/H38.json`. asserts: `mission(peers=0,1,count=2)`; `hash-equal(peers=1,every=25)`; `exit(peers=0,1,status=running)`; `log(contains=opening debriefing exit_code=LevelSucceeded,at_least=1)`; `log(absent=developer trigger ended the mission,count=0)`; `log(contains=harness native victory path: HarnessMarkMissionWon yielded the scripted Win command,count=2)` | `H30` + `crates/robin_engine/src/engine/tick/mission.rs` victory gate + `crates/robin_rs/src/game_session/mod.rs` session loop |
+| H39 | process | baseline | the whole campaign is played in one host-owned session by the imperative `walk: full-campaign` mode: the runner reads the host's `/state.campaign` every step, ends the running mission through `/mission-result`, answers the debriefing with a typed dismissal, and commits only `suggested_choice` through `/command` when the game says `awaiting_choice`. It never computes mission order, never relaunches a peer with `--mission`, and stops only when the game publishes `complete`. The distinct missions both seats entered equal `campaign.mission_count`, the two seats stay in hash agreement throughout, and no desync or session failure is published. Every choice is matched to the game's own `campaign_choice` event and to the mission entered next. asserts: `barrier(name=begin-sim,state=released)`; `hash-equal(peers=1,every=25)`; `mission(peers=0,1,count=1)`; `mission(peers=0,1,count_from_campaign=true)`; `exit(peers=0,1,status=running)`; `campaign(peers=0,complete=true)`; `campaign-choice(peers=0)`; `log(absent=multiplayer DESYNC:,count=0)`; `log(absent=multiplayer: session failed:,count=0)` | `H30` + `--campaign-walk` mode of `scripts/validation/multiplayer_e2e.py` + `crates/robin_rs/src/http_server/diagnostics.rs` campaign facts + `crates/robin_rs/src/observability/events.rs` campaign choice |
 
 The mission-end rows are H22–H29, H32–H34; H35 is the same-identity reclaim, H36 the dev-triggered campaign handoff and H38 the same handoff after a gameplay-driven victory: H21 is a core row about the same
 page, and H30 opens a campaign session a second seat joins. The sketch in
@@ -188,6 +195,19 @@ no local save on the joining seat. Only the host names it — a joiner learns th
 campaign from the lobby it joined, which is what lets a second seat join a
 campaign it has no save for.
 
+`walk: "full-campaign"` selects this suite's imperative campaign mode for the
+row: the runner reads the host's published campaign facts and issues one
+decision at a time (`/mission-result`, a typed `/step-forward` dismissal, or the
+host's `CampaignSelectNextMission` command), committing only the game's
+`suggested_choice`. It adds a mode and two assertions to schema 5 rather than
+reinterpreting any earlier scenario: `campaign` says the host published
+`complete` from the engine's canonical boundary and a peer published no facts,
+and `campaign-choice` says each recorded choice equals both the suggestion and
+the mission entered next, with exactly one game event. `mission` may name
+`count_from_campaign: true` instead of `count`, taking the count from the game's
+own catalogue. The `--campaign-walk` flag restricts this suite to rows with a
+`walk` binding; a full corpus run executes the same binding without the flag.
+
 `extends` runs the parent's `expect` list first: composition, not copying. `at`
 is `{"frame": N}` in the issuing peer's numbering or `{"barrier": name,
 "after": n}`; `peers[].start` is `"launch"`, `{"join_at_frame": N}` or
@@ -198,7 +218,8 @@ needs one is refused by name and the suite fails until it exists.
 (`reached|released|absent`), `transition`, `transition-id-equal`, `modal`, `log`
 (`contains|absent`, and exactly one of `count` or `at_least`), `final-operation`
 (a `GameCode::wire_name` from `crates/robin_engine/src/game_operation.rs`),
-`presentation`, `count`, `mission` or `exit`. `presentation` states that the
+`presentation`, `count`, `mission`, `campaign`, `campaign-choice` or `exit`.
+`presentation` states that the
 seats named by `peers` showed a terminal page (`shown`, optionally of a named
 `kind`) or showed one and left it (`gone`); a page that never appeared is not
 `gone`, so the assertion cannot pass for a session that skipped the debriefing.

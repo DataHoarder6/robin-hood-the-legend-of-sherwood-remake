@@ -121,6 +121,19 @@ MAX_DISMISSALS = 8
 DEFAULT_BUDGET_S = 600
 BOOT_S = 120
 
+# Task 3 publishes Sherwood as mission index 0. It is the headquarters the
+# campaign returns to for a choice, not a mission the driver may end.
+HQ_MISSION_INDEX = 0
+# The full-run row's result policy. Lost missions and the either-seat terminal
+# matrix belong to their own rows; this walk advances every mission it enters.
+CAMPAIGN_WALK_RESULT = "won"
+DIALOG_RESULTS = {"won": "Completed", "lost": "Restart"}
+# A guard against a walk that loops on the same decision forever.
+MAX_WALK_ACTIONS = 256
+# Published state fields that say the session cannot continue. Budget expiry
+# and silence are bounded by the driver's deadlines, not by a `/state` field.
+CAMPAIGN_ERROR_FLAGS = ("error", "session_failed", "session_error", "fatal")
+
 # Section 2: the layer this suite is, named by each row's `proves`.
 PROCESS_LAYER = "process"
 
@@ -167,7 +180,8 @@ CLIENT_CONTENT_PHASE = "peer_waiting_for_snapshot"
 CLIENT_SNAPSHOT_PHASE = "peer_waiting_for_begin"
 RUNNING_PHASES = frozenset({"running"})
 POSITIVE_ASSERTIONS = frozenset({"exit", "barrier", "final-operation", "mission",
-                                  "hash-equal", "presentation"})
+                                  "hash-equal", "presentation", "campaign",
+                                  "campaign-choice"})
 # `exit` states a peer is gone: zero or nonzero. `running` states it is still
 # there, which is how a row says "the host survived this fault" — `/state`
 # evidence alone cannot, because the samples stop when the process does.
@@ -287,6 +301,73 @@ SUITE_EXIT = {"prerequisite-missing": 3, "interrupted": 2, "hang": 2}
 def suite_exit_code(verdict):
     """Section 5's exit contract, from the verdict alone."""
     return SUITE_EXIT.get(verdict, 0 if verdict == "observed" else 1)
+
+
+# ── Campaign walk (pure decision) ────────────────────────────────────────
+
+
+def campaign_walk_step(state, planned_result):
+    """One decision from the host's published facts and the planned result.
+
+    The game decides *which* mission is next: this function only reads
+    `campaign.complete`, `campaign.awaiting_choice`, `campaign.suggested_choice`
+    and the visible terminal page, and commits exactly the suggestion. It never
+    computes mission order, and it never falls back to an accessible mission the
+    game did not suggest. A peer's `campaign` is `null` (Task 3), which is an
+    error here: only the host may author a walk step.
+
+    Returns one of `end_mission`, `answer_page`, `choose_next`, `done`, `error`
+    with the fields the driver needs to issue one HTTP request. Error states
+    include desync, a published session failure/fatal, and a missing or invalid
+    suggested choice; budget expiry and silence are bounded by the driver's
+    waits, not by a `/state` field.
+    """
+    def error(reason):
+        return {"action": "error", "reason": reason}
+
+    if not isinstance(state, dict):
+        return error("no state sample from the host")
+    multiplayer = state.get("multiplayer")
+    if isinstance(multiplayer, dict) and multiplayer.get("desync_count", 0):
+        return error(f"desync_count={multiplayer['desync_count']}")
+    for flag in CAMPAIGN_ERROR_FLAGS:
+        if state.get(flag):
+            return error(f"{flag}={state[flag]!r}")
+        if isinstance(multiplayer, dict) and multiplayer.get(flag):
+            return error(f"multiplayer.{flag}={multiplayer[flag]!r}")
+
+    campaign = state.get("campaign")
+    if not isinstance(campaign, dict):
+        return error("the host published no campaign facts")
+
+    if campaign.get("complete") is True:
+        return {"action": "done", "complete": True,
+                "mission_count": campaign.get("mission_count")}
+
+    presentation = state.get("presentation")
+    if presentation:
+        if not isinstance(presentation, dict) or not presentation.get("kind"):
+            return error("a terminal page has no kind to dismiss")
+        if planned_result not in DIALOG_RESULTS:
+            return error(f"unknown planned result {planned_result!r}")
+        return {"action": "answer_page", "kind": presentation["kind"],
+                "result": DIALOG_RESULTS[planned_result]}
+
+    if campaign.get("awaiting_choice") is True:
+        suggested = campaign.get("suggested_choice")
+        accessible = campaign.get("accessible_mission_indices")
+        if not isinstance(accessible, list):
+            return error("the game published no accessible mission indices")
+        if not isinstance(suggested, int) or isinstance(suggested, bool):
+            return error("the suggested choice is missing on the map-selection screen")
+        if suggested not in accessible:
+            return error(f"suggested mission {suggested} is not accessible: {accessible}")
+        return {"action": "choose_next", "mission_idx": suggested,
+                "suggested_choice": suggested, "accessible": list(accessible)}
+
+    if planned_result not in DIALOG_RESULTS:
+        return error(f"unknown planned result {planned_result!r}")
+    return {"action": "end_mission", "result": planned_result}
 
 
 # ── Barrier observations (pure) ──────────────────────────────────────────
@@ -585,7 +666,18 @@ def evaluate_mission(expectation, record):
     would leave them on different missions, and a seat left behind would show
     fewer maps than the others.
     """
-    seats, count = expectation["peers"], expectation["count"]
+    seats = expectation["peers"]
+    if expectation.get("count_from_campaign"):
+        counts = [sample.get("campaign", {}).get("mission_count")
+                  for peer, sample in record["trace"]
+                  if peer["seat"] == 0 and isinstance(sample.get("campaign"), dict)]
+        counts = [value for value in counts if isinstance(value, int) and value > 0]
+        if not counts:
+            return False, "the host published no campaign mission_count", {"counts": counts}
+        count = max(counts)
+        source = "campaign.mission_count"
+    else:
+        count, source = expectation["count"], "the scenario's count"
     maps = {seat: [] for seat in seats}
     for peer, sample in record["trace"]:
         if peer["seat"] in maps and sample.get("map"):
@@ -595,9 +687,74 @@ def evaluate_mission(expectation, record):
     entered = {seat: len(maps[seat]) for seat in seats}
     together = len(set(current.values())) == 1 and current[seats[0]] is not None
     ok = all(value >= count for value in entered.values()) and together
-    detail = (f"missions for seats {seats}: entered {entered} of {count}; "
+    detail = (f"missions for seats {seats}: entered {entered} of {count} ({source}); "
               f"now on {current}; maps {maps}")
-    return ok, detail, {"entered": entered, "current": current, "maps": maps}
+    return ok, detail, {"entered": entered, "current": current, "maps": maps,
+                        "count": count, "source": source}
+
+
+def _host_campaign_samples(record, seat=0):
+    """The campaign facts the named seat published while the run was sampled."""
+    return [sample["campaign"] for peer, sample in record["trace"]
+            if peer["seat"] == seat and isinstance(sample.get("campaign"), dict)]
+
+
+def evaluate_campaign(expectation, record):
+    """The host published the game's own completion, and a peer published none.
+
+    `complete` comes from the engine's canonical H12 boundary (Task 2), not from
+    a driver count. The assertion is only satisfied by a sample showing it true
+    and by the host still showing it at the end of the run.
+    """
+    seats = expectation["peers"]
+    host = _host_campaign_samples(record, seats[0])
+    latest = ((record["latest"].get(seats[0]) or {}).get("campaign") or {})
+    complete_seen = [facts.get("complete") for facts in host if facts.get("complete") is True]
+    peer_leaked = sorted({peer["seat"] for peer, sample in record["trace"]
+                          if peer["seat"] != seats[0]
+                          and isinstance(sample.get("campaign"), dict)})
+    ok = bool(complete_seen) and latest.get("complete") is True and not peer_leaked
+    detail = (f"host campaign facts: {len(host)} samples, complete seen "
+              f"{len(complete_seen)}x, latest complete={latest.get('complete')}; "
+              f"peer campaign leakage {peer_leaked}")
+    return ok, detail, {"host_samples": len(host), "complete_samples": len(complete_seen),
+                        "latest": latest, "peer_leaked": peer_leaked}
+
+
+def evaluate_campaign_choice(expectation, record):
+    """Every committed choice is the game's suggestion, its event and its entry.
+
+    The driver records one choice per host `/command` commit with the suggested
+    index it read from `/state`, the `campaign_choice` event it read back from
+    `/events`, and the mission index it watched the game enter afterwards. A
+    skipped, replayed or guest-authored choice cannot satisfy all three.
+    """
+    checked = []
+    for choice in record.get("campaign_choices", []):
+        checked.append({
+            "mission_idx": choice.get("mission_idx"),
+            "suggested_choice": choice.get("suggested_choice"),
+            "entered_idx": choice.get("entered_idx"),
+            "event_count": choice.get("game_event_count"),
+            "event_seat": choice.get("game_event_seat"),
+            "seat": choice.get("seat"),
+            "screen": choice.get("screen") or {},
+        })
+    seats = set(expectation["peers"])
+    ok = bool(checked) and all(
+        item["seat"] in seats
+        and item["mission_idx"] is not None
+        and item["mission_idx"] == item["suggested_choice"] == item["entered_idx"]
+        and item["event_count"] == 1
+        and item["event_seat"] == 0
+        and item["screen"].get("current_mission") == HQ_MISSION_INDEX
+        and item["screen"].get("next_mission_idx") is None
+        and item["screen"].get("awaiting_choice") is True
+        and item["mission_idx"] in (item["screen"].get("accessible") or [])
+        for item in checked
+    )
+    detail = f"{len(checked)} recorded campaign choice(s): {checked}"
+    return ok, detail, {"choices": checked}
 
 
 def evaluate_expectation(expectation, record):
@@ -619,6 +776,10 @@ def evaluate_expectation(expectation, record):
         return evaluate_mission(expectation, record)
     if verb == "presentation":
         return evaluate_presentation(expectation, record)
+    if verb == "campaign":
+        return evaluate_campaign(expectation, record)
+    if verb == "campaign-choice":
+        return evaluate_campaign_choice(expectation, record)
     raise Unprovable(f"assertion `{verb}` is not implemented at the process layer")
 
 
@@ -953,6 +1114,11 @@ class ScenarioRun:
         self.post_terminal_dismissals = 0
         self.terminal_page_seen = False
         self.pages_seen = set()
+        # Campaign walk evidence: one entry per host-authoritative choice, with
+        # the game event read back from `/events` and the mission entered next.
+        self.choices = []
+        self.events_cursor = 0
+        self.walk_last_idx = None
 
     # ── observation ────────────────────────────────────────────────────
 
@@ -964,6 +1130,7 @@ class ScenarioRun:
             "map": state.get("map"),
             "multiplayer": state.get("multiplayer"),
             "presentation": state.get("presentation"),
+            "campaign": state.get("campaign"),
         }
         with peer.samples.open("a") as handle:
             handle.write(json.dumps({"elapsed_s": round(time.monotonic() - self.events.started, 3),
@@ -1073,6 +1240,7 @@ class ScenarioRun:
             "trace": self.trace,
             "statuses": {peer.seat: peer.exit_status() for peer in self.peers},
             "latest": self.latest,
+            "campaign_choices": self.choices,
         }
 
     # ── waits ──────────────────────────────────────────────────────────
@@ -1361,6 +1529,166 @@ class ScenarioRun:
                 "no page appeared for " + ", ".join(waiting)
                 + f" within {BARRIER_DEADLINE_S}s of the last fault, so it cannot be resolved")
 
+    # ── imperative campaign walk ────────────────────────────────────────
+
+    def walk_decision_ready(self, state, step):
+        """Act only at a decision, never inside a mission rebuild.
+
+        A committed choice leaves the host on Sherwood with `next_mission_idx`
+        set until the game rebuilds the mission; a debriefing answer leaves a
+        campaign-exit snapshot to commit. In both windows the published facts
+        look like a mission that could be ended, so acting then would end a
+        mission that has not started. A decision is ready when a page is up, a
+        choice is awaiting, or a *new* mission index is running (HQ excluded).
+        """
+        if step["action"] in ("answer_page", "choose_next", "done"):
+            return True
+        campaign = state.get("campaign") or {}
+        index = campaign.get("current_mission")
+        return (isinstance(index, int) and index != HQ_MISSION_INDEX
+                and index != self.walk_last_idx)
+
+    def walk_act(self, state, step, host):
+        """Issue the one HTTP request the current decision calls for."""
+        action = step["action"]
+        if action == "end_mission":
+            self.post(host, "mission_result", "/mission-result",
+                      {"result": step["result"]}, f"campaign walk end {step['result']}")
+        elif action == "answer_page":
+            body = {
+                "n": 1,
+                "auto_dismiss": False,
+                "synchronized_multiplayer": True,
+                "dismissals": [{"kind": step["kind"], "result": step["result"]}],
+            }
+            reply = self.answer(host, "/step-forward", body,
+                                f"campaign walk dismissal {step['result']}")
+            if dismissal_has_no_page(reply):
+                self.events.event("walk_answered_by_session", peer=host.name, reply=reply)
+            elif not isinstance(reply, dict) or "error" in reply:
+                raise RuntimeError(f"{host.name}: /step-forward refused walk dismissal: {reply}")
+            else:
+                self.events.event("walk_answer", peer=host.name, request=body, reply=reply)
+        elif action == "choose_next":
+            self.commit_choice(state, step, host)
+        else:
+            raise Unprovable(f"campaign walk cannot perform {action!r}")
+
+    def commit_choice(self, state, step, host):
+        """Commit exactly the game's suggestion and read its event back.
+
+        The command is the same host-authoritative `CampaignSelectNextMission`
+        the Sherwood HUD sends. The event is read from `/events`, never from log
+        text, and is emitted at command admission — the mission entry is checked
+        afterwards against a new `/state` sample before the choice is proved.
+        """
+        facts = state.get("campaign") or {}
+        if facts.get("current_mission") != HQ_MISSION_INDEX:
+            raise RuntimeError(
+                f"{host.name}: a mission was chosen off the Sherwood map: {facts}")
+        index = step["mission_idx"]
+        body = {"CampaignSelectNextMission": {"mission_idx": index}}
+        self.post(host, "command", "/command", body, f"campaign walk choose {index}")
+        choice = {
+            "seat": host.seat,
+            "mission_idx": index,
+            "suggested_choice": step["suggested_choice"],
+            "accessible": step["accessible"],
+            "frame": state.get("frame"),
+            "trace_cursor": len(self.trace),
+            # The live map-selection screen: the derived `awaiting_choice`
+            # predicate must name Sherwood with no committed choice yet.
+            "screen": {"map": state.get("map"),
+                       "current_mission": facts.get("current_mission"),
+                       "next_mission_idx": facts.get("next_mission_idx"),
+                       "awaiting_choice": facts.get("awaiting_choice"),
+                       "accessible": step["accessible"]},
+            "game_event_count": 0,
+            "game_event_seat": None,
+            "entered_idx": None,
+        }
+        self.events.event("campaign_choice", peer=host.name, **choice)
+        deadline = time.monotonic() + BARRIER_DEADLINE_S
+        while time.monotonic() < deadline:
+            page = self.answer(host, f"/events?since={self.events_cursor}&limit=200",
+                               None, "campaign choice event")
+            if isinstance(page, dict):
+                self.events_cursor = page.get("next_seq", self.events_cursor)
+                events = [item for item in page.get("events", [])
+                          if isinstance(item, dict) and item.get("kind") == "campaign_choice"
+                          and (item.get("detail") or {}).get("mission_idx") == index]
+                if events:
+                    choice["game_event_count"] = len(events)
+                    choice["game_event_seat"] = events[0].get("seat")
+                    break
+            time.sleep(0.1)
+        else:
+            raise ScenarioDeadline(f"no campaign_choice event for mission {index} in /events")
+        self.choices.append(choice)
+        self.events.event("campaign_choice_observed", peer=host.name, choice=choice)
+
+    def note_entered_missions(self):
+        """Bind each committed choice to the mission index the game entered."""
+        for choice in self.choices:
+            if choice.get("entered_idx") is not None:
+                continue
+            target = choice["mission_idx"]
+            after = self.trace[choice.get("trace_cursor", 0):]
+            if any(peer["seat"] == 0 and isinstance(sample.get("campaign"), dict)
+                   and sample["campaign"].get("current_mission") == target
+                   and sample["campaign"].get("next_mission_idx") is None
+                   for peer, sample in after):
+                choice["entered_idx"] = target
+
+    def run_walk(self):
+        """End, answer and choose in a loop until the game publishes complete.
+
+        No peer is relaunched with `--mission`, no dev trigger advances a
+        mission, and no mission order is computed here. Each iteration reads
+        only the host's `/state`, waits out rebuilds, and lets
+        `campaign_walk_step` name the one request to make.
+        """
+        if self.expanded.get("walk") != "full-campaign":
+            raise Unprovable(f"{self.id}: no full-campaign walk binding")
+        host = self.peer(0)
+        actions = 0
+        while True:
+            deadline = time.monotonic() + BARRIER_DEADLINE_S
+            decision = None
+            while time.monotonic() < deadline:
+                self.poll()
+                self.dispatch_faults()
+                self.note_entered_missions()
+                state = self.latest.get(0)
+                step = campaign_walk_step(state, CAMPAIGN_WALK_RESULT)
+                if step["action"] == "error":
+                    raise RuntimeError(f"{self.id}: campaign walk error: {step['reason']}")
+                if step["action"] == "done":
+                    self.note_entered_missions()
+                    self.events.event("campaign_walk_done", peer=host.name,
+                                      mission_count=step.get("mission_count"), actions=actions)
+                    return
+                if self.walk_decision_ready(state or {}, step):
+                    decision = (state, step)
+                    break
+                time.sleep(0.1)
+            if decision is None:
+                raise ScenarioDeadline(
+                    f"{self.id}: no campaign decision within {BARRIER_DEADLINE_S}s "
+                    f"after action {actions}")
+            state, step = decision
+            facts = state.get("campaign") or {}
+            self.events.event("campaign_walk_step", peer=host.name, action=step["action"],
+                              frame=state.get("frame"), mission_idx=facts.get("current_mission"),
+                              awaiting_choice=facts.get("awaiting_choice"))
+            self.walk_act(state, step, host)
+            self.walk_last_idx = facts.get("current_mission")
+            self.last_fault_at = time.monotonic()
+            actions += 1
+            if actions > MAX_WALK_ACTIONS:
+                raise ScenarioDeadline(
+                    f"{self.id}: campaign walk exceeded {MAX_WALK_ACTIONS} actions")
+
     def restart(self, peer, fault):
         """`SIGKILL`, then relaunch as a new process (section 2's process meaning).
 
@@ -1409,6 +1737,8 @@ class ScenarioRun:
         if self.faults:
             self.wait("every fault's trigger", lambda: not self.faults,
                       seconds=BARRIER_DEADLINE_S + BOOT_S)
+        if self.expanded.get("walk"):
+            self.run_walk()
         self.settle()
 
     def connect_string(self):
@@ -1530,6 +1860,8 @@ def run_scenario(identifier, expanded, options, evidence):
         "chain": expanded["chain"],
         "requires": expanded.get("requires", []),
         "snapshot": options.snapshot,
+        "campaign_walk": getattr(options, "campaign_walk", False),
+        "walk": expanded.get("walk"),
         "binary_sha256": digest(options.binary),
         "data": str(options.data),
         "verdict": None,
@@ -1562,6 +1894,7 @@ def run_scenario(identifier, expanded, options, evidence):
         summary["failures"] = failures
         summary["trace_samples"] = len(scenario.trace)
         summary["faults_fired"] = scenario.fired
+        summary["campaign_choices"] = scenario.choices
         summary["peers"] = peer_summaries(scenario)
         after = snapshot_facts(installed)
         summary["install_isolation"] = {"before": before, "after": after,
@@ -1603,14 +1936,16 @@ def run_scenario(identifier, expanded, options, evidence):
     return summary, run
 
 
-def run_one(identifier, *, scenarios, defaults, contract, binary, data, snapshot, evidence):
+def run_one(identifier, *, scenarios, defaults, contract, binary, data, snapshot, evidence,
+            campaign_walk=False):
     """One scenario, with everything it needs spelled out.
 
     A module-level function with keyword arguments rather than a closure: the
     parallel path pickles this callable, and a closure cannot be pickled.
     """
     expanded = scenario_corpus.expanded(identifier, scenarios, defaults, contract)
-    arguments = argparse.Namespace(binary=binary, data=data, snapshot=snapshot)
+    arguments = argparse.Namespace(binary=binary, data=data, snapshot=snapshot,
+                                   campaign_walk=campaign_walk)
     return run_scenario(identifier, expanded, arguments, evidence)
 
 
@@ -1652,6 +1987,9 @@ def main(argv=None):
                         help="run up to N scenarios at once (default 1). A scenario is "
                              "frame-timed and shares the host's cores, so raise this only "
                              "after measuring the whole corpus on the host.")
+    parser.add_argument("--campaign-walk", action="store_true",
+                        help="run only rows bound to the imperative campaign walk "
+                             "(the H39 full-run row); the row itself carries the binding")
     options = parser.parse_args(argv)
     if options.jobs < 1:
         parser.error(f"--jobs takes a positive count, not {options.jobs}")
@@ -1697,6 +2035,14 @@ def main(argv=None):
                   file=sys.stderr)
             return 3
         selected = [identifier for identifier in selected if identifier in set(options.only)]
+    if options.campaign_walk:
+        walk_rows = [identifier for identifier in selected
+                     if scenarios[identifier][1].get("walk")]
+        if not walk_rows:
+            print("multiplayer-e2e: --campaign-walk selected no row with a walk binding",
+                  file=sys.stderr)
+            return 3
+        selected = walk_rows
 
     suite = {"suite": "multiplayer-e2e", "layer": "process",
              "snapshot": options.snapshot, "selected": selected, "skipped": skipped,
@@ -1709,7 +2055,8 @@ def main(argv=None):
         run = functools.partial(run_one, scenarios=scenarios, defaults=defaults,
                                 contract=contract, binary=binary,
                                 data=options.data.resolve(),
-                                snapshot=options.snapshot, evidence=evidence)
+                                snapshot=options.snapshot, evidence=evidence,
+                                campaign_walk=options.campaign_walk)
         for identifier, (result, run_dir) in zip(selected,
                                                  run_selected(selected, run, options.jobs)):
             suite["scenarios"][identifier] = {"verdict": result["verdict"],

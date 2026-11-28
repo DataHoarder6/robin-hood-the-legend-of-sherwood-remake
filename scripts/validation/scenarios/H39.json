@@ -1,0 +1,23 @@
+{
+  "schema": 5,
+  "id": "H39",
+  "campaign": true,
+  "walk": "full-campaign",
+  "extends": "H30",
+  "budget_s": 3600,
+  "proves": {
+    "layer": "process",
+    "runner": "scripts/validation/multiplayer_e2e.py"
+  },
+  "peers": [
+    { "seat": 0, "role": "host" },
+    { "seat": 1, "role": "client" }
+  ],
+  "expect": [
+    { "assert": "campaign", "peers": [0] },
+    { "assert": "campaign-choice", "peers": [0] },
+    { "assert": "mission", "peers": [0, 1], "count_from_campaign": true },
+    { "assert": "log", "absent": "multiplayer DESYNC:", "count": 0 },
+    { "assert": "log", "absent": "multiplayer: session failed:", "count": 0 }
+  ]
+}

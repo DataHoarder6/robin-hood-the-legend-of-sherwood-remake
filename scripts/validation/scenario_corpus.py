@@ -127,9 +127,17 @@ EXPECT_FIELDS = {
     "count": ({"subject", "name", "times"}, set()),
     "seat": ({"seat"}, {"selected", "owns"}),
     # Each named seat has been through `count` distinct missions in this run and
-    # they are on the same one now: one host-owned campaign, not two saves.
-    "mission": ({"peers", "count"}, set()),
+    # they are on the same one now: one host-owned campaign, not two saves. A
+    # full-campaign row takes the count from the game's published catalogue
+    # instead of hardcoding a mission number in the corpus.
+    "mission": ({"peers"}, {"count", "count_from_campaign"}),
     "presentation": ({"peers", "state"}, {"kind"}),
+    # The host publishes `complete` from the engine's canonical H12 boundary;
+    # a peer publishes no campaign facts at all.
+    "campaign": ({"peers"}, set()),
+    # Every host-committed choice is recorded in the driver transcript, matched
+    # to the game event and to the mission actually entered next.
+    "campaign-choice": ({"peers"}, set()),
 }
 COUNT_SUBJECTS = ("barrier", "transition", "operation", "reconnect")
 
@@ -139,6 +147,10 @@ PRESENTATION_STATES = ("shown", "gone")
 
 REQUIRES = frozenset({"game-data", "graphical", "netem"})
 EXIT_STATUS = ("zero", "nonzero", "running")
+# The declarative runner is frame-anchored; a row whose `walk` names a mode is
+# driven by the imperative campaign loop instead. The driver, not the corpus,
+# decides when to end, answer and choose; the game decides which mission is next.
+WALK_MODES = frozenset({"full-campaign"})
 
 # Section 2: the process layer's own assertions. No Rust test in the tree reports
 # stderr text or a process exit code, so a row carrying one is a process row.
@@ -150,7 +162,7 @@ PROCESS_RUNNER = "scripts/validation/multiplayer_e2e.py"
 
 DEFAULTS_FIELDS = {"schema", "mission", "seed", "expected_players", "peer_count"}
 SCENARIO_FIELDS = {"schema", "id", "extends", "proves", "peers", "faults", "resolve", "expect",
-                    "requires", "budget_s", "settle_deadline_s", "campaign"}
+                    "requires", "budget_s", "settle_deadline_s", "campaign", "walk"}
 PEER_FIELDS = {"seat", "role", "start", "timeline"}
 TIMELINE_FIELDS = {"at", "command"}
 AT_FIELDS = {"frame"}
@@ -238,8 +250,16 @@ def canonical(expectation):
     if verb == "exit":
         return f"exit(peers={seats(expectation['peers'])},status={expectation['status']})"
     if verb == "mission":
-        return (f"mission(peers={seats(expectation['peers'])},"
-                f"count={expectation['count']})")
+        tail = f"peers={seats(expectation['peers'])}"
+        if "count_from_campaign" in expectation:
+            return ("mission(" + tail + ",count_from_campaign="
+                    + str(expectation["count_from_campaign"]).lower() + ")")
+        return f"mission({tail},count={expectation['count']})"
+    if verb == "campaign":
+        return (f"campaign(peers={seats(expectation['peers'])},"
+                f"complete={str(expectation.get('complete', True)).lower()})")
+    if verb == "campaign-choice":
+        return f"campaign-choice(peers={seats(expectation['peers'])})"
     if verb == "presentation":
         fields = [f"peers={seats(expectation['peers'])}", f"state={expectation['state']}"]
         if "kind" in expectation:
@@ -552,6 +572,8 @@ class Checker:
             self.fail(where, "budget_s must be a positive integer")
         if "campaign" in document and not isinstance(document["campaign"], bool):
             self.fail(where, "campaign must be a boolean")
+        if "walk" in document and document["walk"] not in WALK_MODES:
+            self.fail(where, f"walk must name one of {sorted(WALK_MODES)}")
         if "settle_deadline_s" in document and not _is_int(document["settle_deadline_s"], 1):
             self.fail(where, "settle_deadline_s must be a positive integer")
         if "requires" in document:
@@ -825,8 +847,17 @@ class Checker:
                     self.fail(at, "times must be a non-negative integer")
             elif verb == "mission":
                 self.seats(f"{at}.peers", expectation["peers"], seats)
-                if not _is_int(expectation["count"], 1):
+                counts = [key for key in ("count", "count_from_campaign")
+                          if key in expectation]
+                if len(counts) != 1:
+                    return self.fail(at, "mission states count or count_from_campaign, not both")
+                if counts[0] == "count" and not _is_int(expectation["count"], 1):
                     self.fail(at, "count must be a positive integer")
+                if counts[0] == "count_from_campaign" \
+                        and not isinstance(expectation["count_from_campaign"], bool):
+                    self.fail(at, "count_from_campaign must be a boolean")
+            elif verb in ("campaign", "campaign-choice"):
+                self.seats(f"{at}.peers", expectation["peers"], seats)
             elif verb == "presentation":
                 self.seats(f"{at}.peers", expectation["peers"], seats)
                 state = expectation["state"]
@@ -987,6 +1018,10 @@ def expanded(identifier, scenarios, defaults, contract):
     }
     if document.get("campaign"):
         result["campaign"] = True
+    if "walk" in document:
+        # The imperative mode is evidence: a walk row must carry it into the
+        # expanded scenario the process runner executes.
+        result["walk"] = document["walk"]
     if "proves" in document:
         result["proves"] = document["proves"]
     if "requires" in document:
