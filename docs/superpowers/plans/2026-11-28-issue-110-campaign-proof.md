@@ -102,29 +102,29 @@
 
 **Files:**
 - Modify: `scripts/validation/multiplayer_e2e.py`, `scripts/validation/scenario_corpus.py`, `docs/multiplayer/HARNESS.md`
-- Create: `scripts/validation/tests/test_campaign_walk.py`, `scripts/validation/scenarios/H37.json`
+- Create: `scripts/validation/tests/test_campaign_walk.py`, `scripts/validation/scenarios/H39.json`
 - Modify: `docs/DEFECTS.md` (full-campaign proof row)
 
 **Interfaces:**
 - Consumes: `/state.campaign` from Task 3; `CampaignChoice` from Task 4; `/command` dispatch; existing `resolve`, `poll`, `settle`, `judge`.
-- Produces: `campaign_walk_step(state, planned_result) -> {'action': 'end_mission'|'answer_page'|'choose_next'|'done'|'error', ...}`; `--campaign-walk` driver mode; H37 binds to it.
+- Produces: `campaign_walk_step(state, planned_result) -> {'action': 'end_mission'|'answer_page'|'choose_next'|'done'|'error', ...}`; `--campaign-walk` driver mode; H39 binds to it.
 
 - [ ] **Step 1: Write failing Python tests** `walk_step_ends_then_answers`, `walk_step_chooses_only_suggested_mission`, `walk_step_stops_only_on_complete`, `walk_step_reports_error_state_as_error`.
 - [ ] **Step 2: Confirm RED** with `python3 -m unittest discover -s scripts/validation/tests`.
-- [ ] **Step 3: Implement the pure step function**, then wire `--campaign-walk` through options, scenario run and transcript; add H37 and the HARNESS row.
+- [ ] **Step 3: Implement the pure step function**, then wire `--campaign-walk` through options, scenario run and transcript; add H39 and the HARNESS row.
 - [ ] **Step 4: Confirm GREEN** with the Python tests, `scenario_corpus.py --check` and `tooling`.
 - [ ] **Step 5: Commit** by pathspec.
 
 ### Task 6: Prove mid-campaign rejoin at a mission index greater than one
 
 **Files:**
-- Create: `scripts/validation/scenarios/H39.json`
+- Create: `scripts/validation/scenarios/H40.json`
 - Modify: `scripts/validation/multiplayer_e2e.py`, `docs/multiplayer/HARNESS.md`
 - Test: `scripts/validation/tests/test_campaign_walk.py`
 
 **Interfaces:**
-- Consumes: H37's walk step and H35's identity-based reconnect; `/state.campaign.current_mission`.
-- Produces: H39 with a `rejoin` fault at `mission_index >= 2`; assertions `mission(index_before=index_after)`, `hash-equal(every=25)` after return, `log(absent=guest campaign slot write,count=0)`.
+- Consumes: H39's walk step and H35's identity-based reconnect; `/state.campaign.current_mission`.
+- Produces: H40 with a `rejoin` fault at `mission_index >= 2`; assertions `mission(index_before=index_after)`, `hash-equal(every=25)` after return, `log(absent=guest campaign slot write,count=0)`.
 
 - [ ] **Step 1: Write failing tests** for the rejoin fault's staged state and its expectation.
 - [ ] **Step 2: Confirm RED.**
@@ -139,7 +139,7 @@
 - Test: `scripts/validation/tests/test_campaign_walk.py`
 
 **Interfaces:**
-- Consumes: `samples/*.jsonl` and transition snapshot hashes from H37/H39.
+- Consumes: `samples/*.jsonl` and transition snapshot hashes from H39/H40.
 - Produces: `hash-chain(every=25,include_transitions=true)` assertion carrying the first disagreeing tick in `summary.json`.
 
 - [ ] **Step 1: Write failing evaluator tests** for a clean chain, a mid-run mismatch, and a mismatch at a transition snapshot.
@@ -151,13 +151,13 @@
 ### Task 8: Prove two-session campaign resume and the terminal matrix
 
 **Files:**
-- Create: `scripts/validation/scenarios/H40.json` and terminal-row JSONs H41-H44 as needed
+- Create: `scripts/validation/scenarios/H41.json` and terminal-row JSONs H42-H45 as needed
 - Modify: `scripts/validation/multiplayer_e2e.py`, `docs/multiplayer/HARNESS.md`, `docs/DEFECTS.md`
 - Test: `scripts/validation/tests/test_campaign_walk.py`
 
 **Interfaces:**
 - Consumes: H30/H36 handoff; H23-H34 terminal decisions; Task 2's campaign facts.
-- Produces: H40 that stops a campaign after mission N and resumes it in a second process run with the same player assignments and no guest save; H41-H44 covering Continue, Restart, Next and Abort pressed by either seat with bounded waits.
+- Produces: H41 that stops a campaign after mission N and resumes it in a second process run with the same player assignments and no guest save; H42-H45 covering Continue, Restart, Next and Abort pressed by either seat with bounded waits.
 
 - [ ] **Step 1: Write failing tests** for two-session resume and each missing terminal combination.
 - [ ] **Step 2: Confirm RED.**
@@ -169,7 +169,7 @@
 
 - [ ] **Step 1: Build** the pinned release binary on `minipc` via `scripts/remote-check.sh client-release`.
 - [ ] **Step 2: Run** one full `multiplayer-e2e` corpus at gate `--jobs 2`, no `--only`, under `runbg`.
-- [ ] **Step 3: Inspect** `summary.json`, `events.jsonl` and `hashes.json` for H37-H44: complete, rejoin index, hash chain, two-session resume, terminal decisions, zero Desync/SessionFailed, bounded waits.
+- [ ] **Step 3: Inspect** `summary.json`, `events.jsonl` and `hashes.json` for H39-H44: complete, rejoin index, hash chain, two-session resume, terminal decisions, zero Desync/SessionFailed, bounded waits.
 - [ ] **Step 4: Fix any red assertion** with a DEFECTS row and named regression first; no local rerun to hide a flake.
 - [ ] **Step 5: Mark D11 and the new proof rows fixed** with exact-tree evidence, then `runbg run issue-110-land -- bash scripts/land.sh`.
 - [ ] **Step 6: Confirm remote read-back**, remove the worktree and branch, and report the exact commit for the 0.9.0 release.
