@@ -1,6 +1,6 @@
 # Full co-op campaign proof — design
 
-Date: 2026-11-22. Status: proposed, awaiting approval.
+Date: 2026-11-22. Status: accepted (approach A confirmed 2026-11-28).
 
 ## Intent
 
