@@ -884,6 +884,21 @@ pub enum MissionSelectionError {
     PracticeReturnPending { requested: usize },
 }
 
+/// Priority a mission gets on the campaign map, mirrored from
+/// `campaign_map.rs::availability_rank`: an offered mission outranks a
+/// replayable one, which outranks a locked one. Kept in the engine (rather than
+/// importing the client crate) so [`Campaign::suggested_next_mission`] can
+/// publish the game's own rank without a dependency cycle.
+fn mission_availability_rank(campaign: &Campaign, mission_idx: usize) -> u8 {
+    if campaign.is_mission_accessible(mission_idx) {
+        0
+    } else if campaign.is_mission_replayable(mission_idx) {
+        1
+    } else {
+        2
+    }
+}
+
 impl Campaign {
     /// Canonical missions actually won on this campaign path.
     ///
@@ -936,6 +951,32 @@ impl Campaign {
         self.missions.iter().any(|mission| {
             mission.profile(profiles).id == 0x4948 && mission.status == MissionStatus::Won
         })
+    }
+
+    /// The mission the game would offer next, derived without mutating state.
+    ///
+    /// A committed Sherwood choice is authoritative. With no commit, a lone
+    /// accessible field mission is the answer; with several, the one the
+    /// campaign map ranks highest wins (offered before replayable before
+    /// locked, with catalogue order breaking ties). Sherwood itself is the HQ
+    /// and is never suggested as a mission to launch.
+    pub fn suggested_next_mission(&self) -> Option<usize> {
+        if let Some(idx) = self.next_mission_idx {
+            return Some(idx);
+        }
+        let sherwood_idx = self.get_sherwood_mission_idx();
+        self.accessible_mission_indices
+            .iter()
+            .copied()
+            .filter(|&idx| idx != sherwood_idx)
+            .min_by_key(|&idx| (mission_availability_rank(self, idx), idx))
+    }
+
+    /// Whether the campaign has crossed the game's canonical H12 completion
+    /// boundary. Delegates to the same envelope the achievement evidence uses
+    /// so process observers never re-derive the stop condition themselves.
+    pub fn is_complete(&self, profiles: &ProfileManager) -> bool {
+        self.achievement_envelope_complete(profiles)
     }
 
     /// Derive campaign-level badges from immutable per-mission evidence.
@@ -3694,6 +3735,51 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn suggested_choice_uses_committed_index() {
+        let profiles = achievement_test_profiles();
+        let mut campaign = achievement_test_campaign(&profiles);
+        campaign.accessible_mission_indices = vec![1, 2];
+        campaign.next_mission_idx = Some(2);
+
+        // A Sherwood commit is authoritative: it wins over other offered
+        // missions and over the map's ranking of the remaining options.
+        assert_eq!(campaign.suggested_next_mission(), Some(2));
+    }
+
+    #[test]
+    fn suggested_choice_uses_game_rank_for_sherwood_options() {
+        let profiles = achievement_test_profiles();
+        let mut campaign = achievement_test_campaign(&profiles);
+
+        // Two offered missions share the same availability rank; the campaign
+        // map breaks the tie by catalogue order, not by list order.
+        campaign.accessible_mission_indices = vec![2, 1];
+        assert_eq!(campaign.suggested_next_mission(), Some(1));
+
+        // A completed mission is replayable but not offered. It ranks below
+        // the offered mission and is never the suggested next mission, even
+        // at a lower catalogue index.
+        campaign.missions[1].status = MissionStatus::Won;
+        campaign.accessible_mission_indices = vec![2];
+        assert_eq!(campaign.suggested_next_mission(), Some(2));
+    }
+
+    #[test]
+    fn campaign_complete_requires_the_h12_boundary() {
+        let profiles = achievement_test_profiles();
+        let mut campaign = achievement_test_campaign(&profiles);
+
+        // Winning the rest of the catalogue is not completion: a demo can
+        // reach 100% without crossing the full game's H12 boundary.
+        campaign.missions[1].status = MissionStatus::Won;
+        assert!(!campaign.is_complete(&profiles));
+
+        // H12 (profile id 0x4948) is the canonical completion boundary.
+        campaign.missions[2].status = MissionStatus::Won;
+        assert!(campaign.is_complete(&profiles));
     }
 
     #[test]
