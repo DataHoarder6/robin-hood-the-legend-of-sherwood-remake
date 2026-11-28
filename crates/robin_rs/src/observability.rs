@@ -232,6 +232,19 @@ pub(crate) fn application_exit(reason: &str) {
     .record();
 }
 
+/// One host-authoritative next-mission commit. Both commit sites — the
+/// Sherwood modal and `POST /command` — call this single helper, so a choice
+/// records exactly one event no matter which route authored it.
+pub(crate) fn campaign_choice(mission_index: usize, seat: robin_engine::player_command::PlayerId) {
+    event(
+        EventKind::CampaignChoice,
+        format!("campaign: host chose next mission {mission_index}"),
+    )
+    .seat(seat)
+    .field("mission_idx", mission_index)
+    .record();
+}
+
 /// Publish the page this peer is presenting, or `None` when nothing is on
 /// screen. Called by the terminal flow with the decision it validates commands
 /// against, so `/state` and `/command` cannot disagree about the screen.

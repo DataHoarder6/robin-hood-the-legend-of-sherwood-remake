@@ -356,6 +356,21 @@ fn dispatch_command(
             end_mission(result, net, local_seat, frame_commands)
         }
         CommandRequest::Player(cmd) => {
+            // A campaign choice is host-authoritative session state. The
+            // server refuses a peer's copy on the wire, so only the host's
+            // command is a commit and earns a durable event. `mission_idx:
+            // None` re-commits the standing choice — a no-op proposal, not a
+            // new choice.
+            let committed_choice = match &cmd {
+                robin_engine::player_command::PlayerCommand::CampaignSelectNextMission {
+                    mission_idx: Some(index),
+                } if net.is_none()
+                    || local_seat == Some(robin_engine::player_command::PlayerId::HOST) =>
+                {
+                    Some(*index)
+                }
+                _ => None,
+            };
             // In multiplayer, route the command over the wire so every
             // peer applies it at the same `target_frame`.  The local
             // engine doesn't mutate here; the echo lands via
@@ -365,6 +380,12 @@ fn dispatch_command(
                     .map_err(RpcError::unavailable_capability)?;
             } else {
                 frame_commands.push(cmd);
+            }
+            // One event per admitted commit, from the same helper the mouse
+            // site uses. A headless runner has no admitted seat, so there is
+            // no committing seat to name.
+            if let (Some(index), Some(seat)) = (committed_choice, local_seat) {
+                crate::observability::campaign_choice(index, seat);
             }
             Ok(ReplyBody::Json(serde_json::json!({"ok": true})))
         }

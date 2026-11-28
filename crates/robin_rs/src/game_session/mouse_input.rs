@@ -2504,20 +2504,15 @@ fn dispatch_sherwood_confirmation(
 /// Record the host's committed Sherwood choice where that choice is
 /// dispatched, so the event is durable evidence of the command rather than of
 /// a click. A peer's campaign command is refused by transport authority, so a
-/// non-host seat never publishes an event here.
+/// non-host seat never publishes an event here. The emission itself lives in
+/// one shared helper, alongside the `POST /command` commit site.
 fn record_campaign_choice(host: &Host, mission_index: usize) {
     if host.transport.net().is_some()
         && host.transport.local_seat() != engine_player_command::PlayerId::HOST
     {
         return;
     }
-    crate::observability::event(
-        crate::observability::EventKind::CampaignChoice,
-        format!("campaign: host chose next mission {mission_index}"),
-    )
-    .seat(host.transport.local_seat())
-    .field("mission_idx", mission_index)
-    .record();
+    crate::observability::campaign_choice(mission_index, host.transport.local_seat());
 }
 
 /// Authoritative side effects of a completed Sherwood mission-description

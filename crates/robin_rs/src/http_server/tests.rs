@@ -588,6 +588,98 @@ mod dispatch_tests {
         }
     }
 
+    /// Drive one `POST /command` campaign selection through the real ingress
+    /// drain and return only the events it produced.
+    fn commit_campaign_choice_over_http(
+        engine: &mut Engine,
+        assets: &LevelAssets,
+        host: &mut crate::host::Host,
+        seat: robin_engine::player_command::PlayerId,
+        mission_idx: Option<usize>,
+    ) -> crate::observability::EventsPage {
+        let (net, _incoming, _outgoing, _, _) = crate::multiplayer::NetChannels::new();
+        host.transport = crate::host::HostTransport::test_session(net, seat);
+        let mut ingress = SessionIngress::detached_for_test();
+        let since =
+            crate::observability::events_page(None, crate::observability::MAX_PAGE).next_seq;
+        let reply = ingress.enqueue_for_test(HttpPayload::Command(
+            PlayerCommand::CampaignSelectNextMission { mission_idx },
+        ));
+        let mut commands = FrameCommands::new();
+        ingress.drain(
+            engine,
+            &mut host.frontend,
+            &host.transport,
+            assets,
+            &mut commands,
+            detached_session_facts(),
+        );
+        assert!(
+            matches!(reply.try_recv().unwrap(), Ok(ReplyBody::Json(value)) if value == serde_json::json!({"ok": true})),
+            "the HTTP command is admitted"
+        );
+        crate::observability::events_page(Some(since), crate::observability::MAX_PAGE)
+    }
+
+    /// The campaign proof's driver commits through `POST /command`, not the
+    /// mouse: that commit must record the same durable event once, with the
+    /// mission index and committing seat. A no-op index and a peer's command
+    /// are not commits and record nothing.
+    #[test]
+    fn http_command_campaign_choice_event_records_mission_and_seat() {
+        let _events = crate::observability::isolate_session_events();
+        let (mut engine, assets) = robin_engine::test_support::fresh_engine_sized(1024.0, 768.0);
+        let mut host = crate::host::Host::scratch(1024.0, 768.0);
+
+        let page = commit_campaign_choice_over_http(
+            &mut engine,
+            &assets,
+            &mut host,
+            robin_engine::player_command::PlayerId::HOST,
+            Some(4),
+        );
+        let choices: Vec<&serde_json::Value> = page
+            .events
+            .iter()
+            .filter(|event| event["kind"] == "campaign_choice")
+            .collect();
+        assert_eq!(
+            choices.len(),
+            1,
+            "one HTTP commit records exactly one event: {page:?}"
+        );
+        assert_eq!(choices[0]["seat"], 0, "{page:?}");
+        assert_eq!(choices[0]["detail"]["mission_idx"], 4, "{page:?}");
+
+        let page = commit_campaign_choice_over_http(
+            &mut engine,
+            &assets,
+            &mut host,
+            robin_engine::player_command::PlayerId::HOST,
+            None,
+        );
+        assert!(
+            page.events
+                .iter()
+                .all(|event| event["kind"] != "campaign_choice"),
+            "a no-op proposal records no event: {page:?}"
+        );
+
+        let page = commit_campaign_choice_over_http(
+            &mut engine,
+            &assets,
+            &mut host,
+            robin_engine::player_command::PlayerId(1),
+            Some(4),
+        );
+        assert!(
+            page.events
+                .iter()
+                .all(|event| event["kind"] != "campaign_choice"),
+            "a peer's command records no event: {page:?}"
+        );
+    }
+
     /// The developer trigger ends the mission through the flag the mission
     /// phase reads, so the code — and everything the session stages from it —
     /// is the mission's own, not the request's. The decision is a command:
