@@ -1,6 +1,7 @@
 //! Read-only RPC diagnostic builders. No request queue or transport ownership.
 use crate::http_server::ReplayStatus;
 use crate::http_server::SessionFacts;
+use crate::http_server::types::CampaignFacts;
 #[cfg(any(test, feature = "script-rpc", target_arch = "wasm32"))]
 use crate::http_server::{Reply, ReplyBody, RpcError};
 use robin_engine::engine::{Engine, LevelAssets};
@@ -126,6 +127,7 @@ struct EventsParams {
 /// what makes `multiplayer` `null`, exactly as a single-player mission reports.
 pub(crate) fn snapshot_state(
     engine: &Engine,
+    assets: &LevelAssets,
     replay: Option<ReplayStatus>,
     transport: Option<&crate::host::HostTransport>,
     session: Option<SessionFacts>,
@@ -149,7 +151,46 @@ pub(crate) fn snapshot_state(
         "map": engine.mission_map_name(),
         "replay": replay,
         "multiplayer": multiplayer,
+        "campaign": campaign_state(engine, assets, transport),
     })
+}
+
+/// Project the host's authoritative campaign onto the `/state` wire shape.
+///
+/// A peer is a deterministic follower: it has no campaign of its own to
+/// publish, and two competing sources would make the proof walk untrustworthy,
+/// so only the host (or a lone process with no transport) answers. Nothing here
+/// reads log text or `/engine-dump`; every value comes from the engine's own
+/// `Campaign` and the harness profile catalogue.
+fn campaign_state(
+    engine: &Engine,
+    assets: &LevelAssets,
+    transport: Option<&crate::host::HostTransport>,
+) -> Option<serde_json::Value> {
+    if transport.is_some_and(|transport| {
+        transport.local_seat() != robin_engine::player_command::PlayerId::HOST
+    }) {
+        return None;
+    }
+    let campaign = engine.campaign();
+    let suggested_choice = campaign.suggested_next_mission();
+    let complete = campaign.is_complete(&assets.profile_manager);
+    // The map is waiting for a choice when the game is sitting on the HQ with
+    // no committed next mission and a real field mission to launch.
+    let awaiting_choice = !complete
+        && campaign.current_mission_idx == Some(campaign.get_sherwood_mission_idx())
+        && campaign.next_mission_idx.is_none()
+        && suggested_choice.is_some();
+    let facts = CampaignFacts {
+        current_mission: campaign.current_mission_idx,
+        accessible_mission_indices: campaign.accessible_mission_indices.clone(),
+        next_mission_idx: campaign.next_mission_idx,
+        suggested_choice,
+        complete,
+        mission_count: campaign.missions.len(),
+        awaiting_choice,
+    };
+    Some(serde_json::to_value(facts).expect("campaign facts serialize"))
 }
 
 /// Project one admitted session onto the `/state` wire shape. Every value is
@@ -840,21 +881,36 @@ pub(crate) fn decompile_script(engine: &Engine, class: Option<&str>) -> serde_js
 mod tests {
     use super::*;
 
+    /// `/state.campaign` for `test_support::fresh_engine()`: one placeholder
+    /// mission parked on the Sherwood HQ, nothing offered, nothing committed.
+    fn fresh_engine_campaign() -> serde_json::Value {
+        serde_json::json!({
+            "current_mission": 0,
+            "accessible_mission_indices": [],
+            "next_mission_idx": null,
+            "suggested_choice": null,
+            "complete": false,
+            "mission_count": 1,
+            "awaiting_choice": false,
+        })
+    }
+
     #[test]
     fn state_and_script_diagnostics_preserve_wire_shapes_without_mutation() {
-        let (mut engine, _assets) = robin_engine::test_support::fresh_engine();
+        let (mut engine, assets) = robin_engine::test_support::fresh_engine();
         engine.test_set_frame_counter(42);
         let before = engine.encode_native_snapshot();
         assert_eq!(
-            snapshot_state(&engine, None, None, None),
+            snapshot_state(&engine, &assets, None, None, None),
             serde_json::json!({
                 "frame": 42, "map": engine.mission_map_name(), "replay": null,
-                "multiplayer": null
+                "multiplayer": null, "campaign": fresh_engine_campaign(),
             })
         );
         assert_eq!(
             snapshot_state(
                 &engine,
+                &assets,
                 Some(ReplayStatus {
                     frame: 3,
                     total: 9,
@@ -865,7 +921,7 @@ mod tests {
             ),
             serde_json::json!({"frame": 42, "map": engine.mission_map_name(),
                 "replay": {"frame": 3, "total": 9, "paused": true, "checkpoint_seek": true},
-                "multiplayer": null})
+                "multiplayer": null, "campaign": fresh_engine_campaign(),})
         );
         assert_eq!(
             snapshot_script(&engine),
@@ -883,7 +939,7 @@ mod tests {
         use robin_engine::game_operation::GameCode;
         use robin_engine::player_command::PlayerId;
 
-        let (mut engine, _assets) = robin_engine::test_support::fresh_engine();
+        let (mut engine, assets) = robin_engine::test_support::fresh_engine();
         engine.test_set_frame_counter(42);
         let mut transport = crate::host::HostTransport::default();
         transport.install_session(
@@ -909,7 +965,7 @@ mod tests {
         };
 
         assert_eq!(
-            snapshot_state(&engine, None, Some(&transport), Some(session)),
+            snapshot_state(&engine, &assets, None, Some(&transport), Some(session)),
             serde_json::json!({
                 "frame": 42,
                 "map": engine.mission_map_name(),
@@ -925,6 +981,7 @@ mod tests {
                     "final_operation": "quit",
                     "connect_string": null,
                 },
+                "campaign": fresh_engine_campaign(),
             })
         );
     }
@@ -934,7 +991,7 @@ mod tests {
         use robin_engine::game_operation::GameCode;
         use robin_engine::multiplayer::{MultiplayerSessionId, SnapshotTransitionId};
 
-        let (engine, _assets) = robin_engine::test_support::fresh_engine();
+        let (engine, assets) = robin_engine::test_support::fresh_engine();
         let mut transport = crate::host::HostTransport::default();
         transport.install_session(
             crate::multiplayer::NetChannels::new().0,
@@ -958,6 +1015,7 @@ mod tests {
         ));
         let state = snapshot_state(
             &engine,
+            &assets,
             None,
             Some(&transport),
             Some(SessionFacts {
@@ -976,6 +1034,111 @@ mod tests {
                 "awaiting": [],
             })
         );
+    }
+
+    /// A fixed, host-authoritative campaign: the game is back on the Sherwood
+    /// map with two field missions offered and no next mission committed yet.
+    /// Built from the engine's own types so the test pins the exact
+    /// `/state.campaign` wire shape without licensed data or log text.
+    fn campaign_fixture() -> (Engine, LevelAssets) {
+        use robin_engine::campaign::Campaign;
+        use robin_engine::mission::{Mission, MissionStatus};
+        use robin_engine::profiles::{MissionProfile, MissionType};
+
+        let mut assets = LevelAssets::new();
+        let profiles = std::sync::Arc::make_mut(&mut assets.profile_manager);
+        profiles.missions.clear();
+        profiles.missions.push(MissionProfile {
+            id: 1,
+            mission_name: "Sherwood".into(),
+            mission_type: MissionType::Hq,
+            ..Default::default()
+        });
+        profiles.missions.push(MissionProfile {
+            id: 0x3141,
+            mission_name: "Field One".into(),
+            mission_type: MissionType::Historical,
+            ..Default::default()
+        });
+        profiles.missions.push(MissionProfile {
+            id: 0x4948,
+            mission_name: "H12".into(),
+            mission_type: MissionType::Historical,
+            ..Default::default()
+        });
+
+        let campaign = Campaign {
+            missions: (0..3)
+                .map(|idx| Mission {
+                    profile_idx: Some(idx as u32),
+                    status: MissionStatus::Available,
+                    ..Mission::new()
+                })
+                .collect(),
+            accessible_mission_indices: vec![1, 2],
+            current_mission_idx: Some(0),
+            next_mission_idx: None,
+            ..Default::default()
+        };
+        let engine = Engine::new_for_test(800.0, 600.0, campaign, &mut assets)
+            .expect("construct campaign fixture engine");
+        (engine, assets)
+    }
+
+    #[test]
+    fn snapshot_state_publishes_host_campaign_facts() {
+        let (engine, assets) = campaign_fixture();
+
+        // No transport: this process is the lone authoritative campaign owner,
+        // so `/state` must carry the game-derived campaign facts, not a guess.
+        let state = snapshot_state(&engine, &assets, None, None, None);
+        assert_eq!(
+            state["campaign"],
+            serde_json::json!({
+                "current_mission": 0,
+                "accessible_mission_indices": [1, 2],
+                "next_mission_idx": null,
+                "suggested_choice": 1,
+                "complete": false,
+                "mission_count": 3,
+                "awaiting_choice": true,
+            })
+        );
+    }
+
+    #[test]
+    fn snapshot_state_does_not_publish_campaign_to_a_peer() {
+        use robin_engine::game_operation::GameCode;
+        use robin_engine::player_command::PlayerId;
+
+        let (engine, assets) = campaign_fixture();
+        let mut transport = crate::host::HostTransport::default();
+        transport.install_session(
+            crate::multiplayer::NetChannels::new().0,
+            PlayerId(1),
+            "Dem_Lei_MP".into(),
+            7,
+            robin_engine::engine::SimConfig::default(),
+            None,
+        );
+        let state = snapshot_state(
+            &engine,
+            &assets,
+            None,
+            Some(&transport),
+            Some(SessionFacts {
+                admission: crate::game_session::MultiplayerAdmission::Running,
+                begin_sim_frame: None,
+                last_compared_hash_frame: None,
+                desync_count: 0,
+                final_operation: GameCode::LevelInProgress,
+            }),
+        );
+
+        // The key is always on the wire; a peer's value is explicitly null
+        // rather than a second, competing campaign source.
+        assert!(state.get("campaign").is_some());
+        assert!(state["campaign"].is_null());
     }
 
     #[test]

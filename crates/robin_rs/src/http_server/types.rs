@@ -24,6 +24,29 @@ pub(crate) struct SessionFacts {
     pub(crate) final_operation: robin_engine::game_operation::GameCode,
 }
 
+/// The host-authoritative campaign facts published on `/state`.
+///
+/// Every field comes from the engine's own `Campaign` and the profile
+/// catalogue; the proof driver never recomputes mission order. Field names are
+/// the wire contract it consumes, so renaming one requires updating the driver.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CampaignFacts {
+    /// Mission index the campaign is currently on (0 is the Sherwood HQ map).
+    pub(crate) current_mission: Option<usize>,
+    /// Missions currently offered for selection.
+    pub(crate) accessible_mission_indices: Vec<usize>,
+    /// Committed next mission, if the host has chosen one on the map.
+    pub(crate) next_mission_idx: Option<usize>,
+    /// The game's own suggested choice, derived read-only by `Campaign`.
+    pub(crate) suggested_choice: Option<usize>,
+    /// Whether the canonical H12 completion boundary has been crossed.
+    pub(crate) complete: bool,
+    /// Size of the campaign's mission catalogue.
+    pub(crate) mission_count: usize,
+    /// Whether the game is on the HQ map waiting for a committed choice.
+    pub(crate) awaiting_choice: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HttpModalDismissal {
     pub kind: ModalKind,

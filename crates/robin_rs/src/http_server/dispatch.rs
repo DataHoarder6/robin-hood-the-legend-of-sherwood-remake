@@ -112,6 +112,7 @@ impl SessionIngress {
         // the snapshot authoritative: it is the engine the tick just used.
         crate::observability::publish_state(snapshot_state(
             engine,
+            assets,
             self.replay_status(),
             transport,
             session,

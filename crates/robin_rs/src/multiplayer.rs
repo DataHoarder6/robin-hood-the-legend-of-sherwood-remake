@@ -177,9 +177,10 @@ mod tests {
             robin_engine::engine::SimConfig::default(),
             Some("en-US".into()),
         );
-        let (engine, _assets) = robin_engine::test_support::fresh_engine();
+        let (engine, assets) = robin_engine::test_support::fresh_engine();
         let state = crate::http_server::diagnostics::snapshot_state(
             &engine,
+            &assets,
             None,
             Some(&transport),
             Some(crate::http_server::SessionFacts {
