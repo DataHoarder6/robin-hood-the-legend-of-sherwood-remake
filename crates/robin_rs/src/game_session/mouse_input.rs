@@ -2501,6 +2501,25 @@ fn dispatch_sherwood_confirmation(
     }
 }
 
+/// Record the host's committed Sherwood choice where that choice is
+/// dispatched, so the event is durable evidence of the command rather than of
+/// a click. A peer's campaign command is refused by transport authority, so a
+/// non-host seat never publishes an event here.
+fn record_campaign_choice(host: &Host, mission_index: usize) {
+    if host.transport.net().is_some()
+        && host.transport.local_seat() != engine_player_command::PlayerId::HOST
+    {
+        return;
+    }
+    crate::observability::event(
+        crate::observability::EventKind::CampaignChoice,
+        format!("campaign: host chose next mission {mission_index}"),
+    )
+    .seat(host.transport.local_seat())
+    .field("mission_idx", mission_index)
+    .record();
+}
+
 /// Authoritative side effects of a completed Sherwood mission-description
 /// modal. Extracted beside the confirmation dispatch so every `MissionChoice`
 /// can be driven and asserted without a renderer.
@@ -2515,6 +2534,7 @@ fn dispatch_sherwood_mission_choice(
 ) {
     match choice {
         MissionChoice::StartMission => {
+            record_campaign_choice(host, mission_index);
             dispatch_local_command(
                 &host.transport,
                 &mut frame.stage_commands(),
@@ -3057,6 +3077,7 @@ pub(super) fn handle_sherwood_campaign_map_overlay(
                             "menu_resources unavailable — skipping mission description dialog \
                              and auto-committing mission {idx}"
                         );
+                        record_campaign_choice(host, idx);
                         dispatch_local_command(
                             &host.transport,
                             &mut frame.stage_commands(),
@@ -3972,6 +3993,92 @@ mod sherwood_outcome_tests {
                 .any(|cmd| matches!(cmd, PlayerCommand::DispatchStartupMessage { .. })),
             "blazon conversion sends no one across the log: {:?}",
             staged(&frame)
+        );
+    }
+
+    /// One committed host choice is one durable event: it names the mission
+    /// selected and the seat that authored it. A proposed choice (the map's
+    /// cancel arm) and a guest's refused command leave the ring untouched.
+    #[test]
+    fn campaign_choice_event_records_mission_and_seat() {
+        let _events = crate::observability::isolate_session_events();
+        let mut since =
+            crate::observability::events_page(None, crate::observability::MAX_PAGE).next_seq;
+
+        let host = net_host(engine_player_command::PlayerId::HOST);
+        let (mut game, _scratch, mut frame, _callbacks) = fresh();
+        let mut enable = SherwoodButtonEnable::pre_commit();
+        dispatch_sherwood_mission_choice(
+            MissionChoice::StartMission,
+            4,
+            false,
+            &mut game,
+            &host,
+            &mut frame,
+            &mut enable,
+        );
+        let committed =
+            crate::observability::events_page(Some(since), crate::observability::MAX_PAGE);
+        let choices: Vec<&serde_json::Value> = committed
+            .events
+            .iter()
+            .filter(|event| event["kind"] == "campaign_choice")
+            .collect();
+        assert_eq!(
+            choices.len(),
+            1,
+            "one committed choice records exactly one event: {committed:?}"
+        );
+        assert_eq!(choices[0]["seat"], 0, "{committed:?}");
+        assert_eq!(choices[0]["detail"]["mission_idx"], 4, "{committed:?}");
+
+        // Cancel is a proposal, not a commit: it dispatches nothing and so
+        // must record nothing.
+        since = crate::observability::events_page(None, crate::observability::MAX_PAGE).next_seq;
+        let (mut game, _scratch, mut frame, _callbacks) = fresh();
+        let mut enable = SherwoodButtonEnable::pre_commit();
+        dispatch_sherwood_mission_choice(
+            MissionChoice::None,
+            4,
+            false,
+            &mut game,
+            &host,
+            &mut frame,
+            &mut enable,
+        );
+        let proposed =
+            crate::observability::events_page(Some(since), crate::observability::MAX_PAGE);
+        assert!(
+            proposed
+                .events
+                .iter()
+                .all(|event| event["kind"] != "campaign_choice"),
+            "a proposed choice records no event: {proposed:?}"
+        );
+
+        // A guest cannot author a campaign command; the server refuses it and
+        // there is no commit to record.
+        since = crate::observability::events_page(None, crate::observability::MAX_PAGE).next_seq;
+        let guest = net_host(engine_player_command::PlayerId(1));
+        let (mut game, _scratch, mut frame, _callbacks) = fresh();
+        let mut enable = SherwoodButtonEnable::pre_commit();
+        dispatch_sherwood_mission_choice(
+            MissionChoice::StartMission,
+            4,
+            false,
+            &mut game,
+            &guest,
+            &mut frame,
+            &mut enable,
+        );
+        let refused =
+            crate::observability::events_page(Some(since), crate::observability::MAX_PAGE);
+        assert!(
+            refused
+                .events
+                .iter()
+                .all(|event| event["kind"] != "campaign_choice"),
+            "a guest's refused command records no event: {refused:?}"
         );
     }
 

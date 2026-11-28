@@ -41,6 +41,9 @@ pub(super) const EVENT_FILE_NAME: &str = "events.jsonl";
 #[serde(rename_all = "snake_case")]
 pub(crate) enum EventKind {
     MissionStarted,
+    /// The host committed a Sherwood next-mission choice; the detail names the
+    /// mission index and the seat that authored the command.
+    CampaignChoice,
     /// This process hosts the session; the endpoint and seat are its own.
     /// Hosting exists only with the multiplayer transport.
     #[cfg(feature = "multiplayer")]
