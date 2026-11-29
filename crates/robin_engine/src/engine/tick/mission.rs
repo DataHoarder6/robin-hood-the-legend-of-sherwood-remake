@@ -32,6 +32,7 @@ impl EngineInner {
         display: &mut CameraDisplayState,
         pc_guarded: bool,
         simulation_body_allowed: bool,
+        already_terminal: bool,
     ) -> Option<GameCode> {
         // ── Anti-chorus timer ────────────────────────────────────
         if self.control.chorus_timer > 0 {
@@ -57,7 +58,7 @@ impl EngineInner {
 
         // ── Check quit conditions ────────────────────────────────
         // Each of the three quit branches displays the full minimap.
-        if self.mission_domain.state.quit_won {
+        if !already_terminal && self.mission_domain.state.quit_won {
             self.feedback
                 .pending_side_effects
                 .host_events
@@ -68,7 +69,7 @@ impl EngineInner {
             self.finalize_mission_script(tcx, false);
             return Some(GameCode::LevelSucceeded);
         }
-        if self.mission_domain.state.quit_lost {
+        if !already_terminal && self.mission_domain.state.quit_lost {
             self.feedback
                 .pending_side_effects
                 .host_events
@@ -79,7 +80,7 @@ impl EngineInner {
             self.quit_mission();
             return Some(GameCode::LevelFailed);
         }
-        if self.mission_domain.state.quit_interrupted {
+        if !already_terminal && self.mission_domain.state.quit_interrupted {
             self.feedback
                 .pending_side_effects
                 .host_events
@@ -919,6 +920,7 @@ mod combat_victory_tests {
         engine.hourglass_phase_mission_and_messages(
             TickCtx::new(&sim, assets),
             &mut CameraDisplayState::default(),
+            false,
             false,
             false,
         )

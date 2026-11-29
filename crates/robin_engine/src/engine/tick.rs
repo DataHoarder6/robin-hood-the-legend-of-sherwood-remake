@@ -938,12 +938,31 @@ impl EngineInner {
         simulation_body_allowed: bool,
         execution: Option<&crate::ranked_resim::RankedExecutionContext>,
     ) -> super::HostEffects {
+        self.perform_frame_hourglass_with_terminal(
+            assets,
+            simulation_body_allowed,
+            execution,
+            false,
+        )
+    }
+
+    /// Run the complete hourglass on a frame whose mission has already ended.
+    /// Every hashed per-frame field advances through the same path as a live
+    /// frame; only the non-idempotent terminal branches are suppressed.
+    pub(crate) fn perform_frame_hourglass_with_terminal(
+        &mut self,
+        assets: &LevelAssets,
+        simulation_body_allowed: bool,
+        execution: Option<&crate::ranked_resim::RankedExecutionContext>,
+        already_terminal: bool,
+    ) -> super::HostEffects {
         let mut display = std::mem::take(&mut self.feedback.cutscene_camera.display);
         let effects = self.perform_hourglass_authoritative(
             &mut display,
             assets,
             simulation_body_allowed,
             execution,
+            already_terminal,
         );
         self.feedback.cutscene_camera.display = display;
         effects
@@ -1034,7 +1053,7 @@ impl EngineInner {
         dev: &mut DevState,
     ) -> super::HostEffects {
         let mut camera = self.feedback.cutscene_camera.display.clone();
-        let effects = self.perform_hourglass_authoritative(&mut camera, assets, true, None);
+        let effects = self.perform_hourglass_authoritative(&mut camera, assets, true, None, false);
         self.feedback.cutscene_camera.display = camera;
         for event in effects.host_events.iter().cloned() {
             display.apply_host_event(input, event);
@@ -1057,6 +1076,7 @@ impl EngineInner {
         assets: &LevelAssets,
         simulation_body_allowed: bool,
         execution: Option<&crate::ranked_resim::RankedExecutionContext>,
+        already_terminal: bool,
     ) -> super::HostEffects {
         let _hourglass_timer = HourglassTimer::start();
 
@@ -1089,6 +1109,7 @@ impl EngineInner {
             display,
             simulation_body_allowed,
             execution,
+            already_terminal,
         );
         self.refresh_achievement_progress(assets);
         self.advance_auto_quick_action_queues(TickCtx::new(sim, assets), display);
@@ -1398,6 +1419,7 @@ impl EngineInner {
         display: &mut CameraDisplayState,
         simulation_body_allowed: bool,
         execution: Option<&crate::ranked_resim::RankedExecutionContext>,
+        already_terminal: bool,
     ) -> GameCode {
         let pc_guarded = time_hourglass_phase(HourglassPhase::DeferredEffectsStart, || {
             self.hourglass_phase_deferred_effects_start(tcx, execution)
@@ -1409,6 +1431,7 @@ impl EngineInner {
                 display,
                 pc_guarded,
                 simulation_body_allowed,
+                already_terminal,
             )
         }) {
             return code;

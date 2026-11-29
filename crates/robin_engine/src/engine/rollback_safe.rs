@@ -1457,23 +1457,27 @@ impl Engine {
             // requests. Keep admitting commands, but freeze the completed
             // mission and return its result without repeating terminal work.
             if let Some(code) = self.inner.mission_domain.state.terminal_outcome {
-                // Terminal work (script Finalize, campaign updates) still must
-                // not repeat. Frame-driven state, however, is part of the
-                // EngineInner hash: if the frame counter and mission clock
-                // stopped at the frame a leave command was applied, a predicting
-                // seat that replays it one frame later would stay one tick off
-                // forever (D21 / #128). Advance that state on a live terminal
-                // frame, but not on a modal-paused one: both seats must agree
-                // on which frames are paused.
+                // A leave command can latch the terminal outcome one frame
+                // later on a predicting seat. Every hashed per-frame field
+                // must stay a function of the absolute frame, so a live
+                // post-terminal frame runs the *whole* hourglass with only
+                // the non-idempotent terminal branches suppressed. Modal-
+                // paused frames (simulation_body_allowed == false) advance
+                // nothing, exactly as the host's paused frames do (D21/#128).
                 if simulation_body_allowed {
-                    self.inner.advance_mission_clock();
-                    let _ = self.inner.tick_mission_runtime_features(assets);
-                    self.inner.feedback.titbit_manager.advance_display_clocks();
-                    self.inner.refresh_achievement_progress(assets);
-                }
-                HostEffects {
-                    code,
-                    ..Default::default()
+                    let mut effects = self.inner.perform_frame_hourglass_with_terminal(
+                        assets,
+                        simulation_body_allowed,
+                        execution,
+                        true,
+                    );
+                    effects.code = code;
+                    effects
+                } else {
+                    HostEffects {
+                        code,
+                        ..Default::default()
+                    }
                 }
             } else {
                 let effects =

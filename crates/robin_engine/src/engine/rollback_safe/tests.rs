@@ -544,34 +544,91 @@ fn leave_mission_request_converges_when_the_leave_command_is_applied_a_frame_lat
     use crate::game_operation::MissionResult;
     use crate::player_command::PlayerCommand;
 
+    use crate::coordinates::WorldPoint3D;
+    use crate::element::{ActorPc, Entity, PcData};
+    use crate::sound::PlayingSource;
+    use crate::titbit::{ElementHandle, TitbitKind};
+
+    fn seed_frame_driven_state(engine: &mut Engine, assets: &mut LevelAssets) {
+        std::sync::Arc::make_mut(&mut assets.profile_manager)
+            .characters
+            .push(crate::profiles::CharacterProfile::default());
+        let pc = engine.inner.add_test_entity(Entity::Pc(ActorPc {
+            element: Default::default(),
+            actor: Default::default(),
+            human: Default::default(),
+            pc: PcData::default(),
+        }));
+        engine.inner.world.pc_ids.push(pc);
+        engine.inner.players.seats[0].selection.push(pc);
+        engine.inner.control.chorus_timer = 7;
+        engine
+            .inner
+            .feedback
+            .sound_sim
+            .playing_sources
+            .push(PlayingSource {
+                source_index: 3,
+                finish_frame: 60,
+            });
+        engine.inner.feedback.titbit_manager.add_titbit(
+            WorldPoint3D::new(10.0, 20.0, 0.0),
+            0,
+            TitbitKind::UnconsciousStar,
+            None::<ElementHandle>,
+            8,
+            None::<ElementHandle>,
+            false,
+            None,
+            true,
+            Some(1.0),
+            Some(0),
+        );
+        engine
+            .inner
+            .feedback
+            .cutscene_camera
+            .display
+            .background_transform
+            .zoom_count = 3;
+    }
+
     const TARGET: u32 = 42;
     let win = PlayerCommand::ForceMissionEnd {
         result: MissionResult::Won,
     };
     let leave = PlayerCommand::QuitMissionRequested;
-    let (mut forward, assets) = frame_api_fixture();
-    let (mut replayed, _) = frame_api_fixture();
+    let (mut forward, mut assets) = frame_api_fixture();
+    seed_frame_driven_state(&mut forward, &mut assets);
+    let (mut replayed, mut replay_assets) = frame_api_fixture();
+    seed_frame_driven_state(&mut replayed, &mut replay_assets);
+    assert_eq!(
+        crate::replay::state_hash(&forward.inner),
+        crate::replay::state_hash(&replayed.inner),
+        "seeded engines must start identical"
+    );
+    let replay_assets = &replay_assets;
 
     for _ in 0..TARGET - 1 {
         forward
             .advance_frame(&assets, SimulationFrameInput::default())
             .expect("forward frame before the scripted win");
         replayed
-            .advance_frame(&assets, SimulationFrameInput::default())
+            .advance_frame(replay_assets, SimulationFrameInput::default())
             .expect("replay frame before the scripted win");
     }
     forward
         .advance_frame(&assets, SimulationFrameInput::new(vec![win.clone().into()]))
         .expect("forward applies the scripted win at its target frame");
     replayed
-        .advance_frame(&assets, SimulationFrameInput::new(vec![win.into()]))
+        .advance_frame(replay_assets, SimulationFrameInput::new(vec![win.into()]))
         .expect("replay applies the scripted win at its target frame");
     for _ in 0..3 {
         forward
             .advance_frame(&assets, SimulationFrameInput::default())
             .expect("forward leave-prompt frame");
         replayed
-            .advance_frame(&assets, SimulationFrameInput::default())
+            .advance_frame(replay_assets, SimulationFrameInput::default())
             .expect("replay leave-prompt frame");
     }
     // The host's leave decision lands on its target frame; the lagging seat
@@ -583,10 +640,10 @@ fn leave_mission_request_converges_when_the_leave_command_is_applied_a_frame_lat
         )
         .expect("host leave decision on its target frame");
     replayed
-        .advance_frame(&assets, SimulationFrameInput::default())
+        .advance_frame(replay_assets, SimulationFrameInput::default())
         .expect("lagging seat's frame before the late leave decision");
     replayed
-        .advance_frame(&assets, SimulationFrameInput::new(vec![leave.into()]))
+        .advance_frame(replay_assets, SimulationFrameInput::new(vec![leave.into()]))
         .expect("late leave decision applied a frame after its target");
     for _ in 0..8 {
         forward
@@ -595,7 +652,7 @@ fn leave_mission_request_converges_when_the_leave_command_is_applied_a_frame_lat
     }
     for _ in 0..7 {
         replayed
-            .advance_frame(&assets, SimulationFrameInput::default())
+            .advance_frame(replay_assets, SimulationFrameInput::default())
             .expect("replay frame after the late leave decision");
     }
 
