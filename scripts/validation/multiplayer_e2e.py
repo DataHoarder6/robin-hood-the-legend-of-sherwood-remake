@@ -1566,7 +1566,11 @@ class ScenarioRun:
                 state = request(peer.port, "/state", timeout=2)
             except (OSError, ValueError, RuntimeError, urllib.error.URLError):
                 continue
-            if isinstance(state, dict) and "frame" in state:
+            # A null frame is the HTTP layer answering during a mission rebuild,
+            # not an observation. Keeping it would replace the last live sample
+            # with an empty one and make any decision read a peer as absent.
+            if (isinstance(state, dict) and "frame" in state
+                    and state["frame"] is not None):
                 self.sample(peer, state)
         self.seconds_since_change()
         self.keep_moving()

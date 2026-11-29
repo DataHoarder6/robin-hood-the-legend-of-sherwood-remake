@@ -992,6 +992,39 @@ class SessionCutConnectTest(unittest.TestCase):
         run.await_session_resume.assert_called_once_with(run.sessions[0])
 
 
+class PollFrameGuardTest(unittest.TestCase):
+    """A null-frame sample is not a live observation of a peer."""
+
+    def test_a_state_without_a_frame_does_not_replace_the_last_live_sample(self):
+        live = state(campaign_facts(current_mission=21), frame=45)
+        with tempfile.TemporaryDirectory() as directory:
+            run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+            run.run = Path(directory)
+            run.trace, run.latest = [], {0: live}
+            run.activity, run.last_change = {}, 0
+            run.last_frame = None
+            run.last_presented = 0
+            run.dismissals, run.post_terminal_dismissals = 0, 0
+            run.terminal_page_seen, run.pages_seen = False, set()
+            run.debriefing_pages_seen = set()
+            run.faults, run.resolves = [], []
+            run.terminal_pending = []
+            run.events = types.SimpleNamespace(event=mock.Mock(), started=0)
+            peer = types.SimpleNamespace(
+                seat=0, name="host", role="host", port=1, alive=lambda: True,
+                samples=Path(directory) / "samples.jsonl")
+            run.peers = [peer]
+            for name in ("keep_moving", "resolve", "settle_terminals"):
+                setattr(run, name, mock.Mock())
+
+            with mock.patch.object(suite, "request", return_value={
+                    "frame": None, "campaign": None}):
+                run.poll()
+            self.assertEqual(run.latest[0], live)
+            self.assertEqual(run.trace, [])
+            self.assertFalse(peer.samples.exists())
+
+
 class DeclarativeCampaignChoiceTest(unittest.TestCase):
     """H36's post-resolve step commits the game's suggested next mission.
 
