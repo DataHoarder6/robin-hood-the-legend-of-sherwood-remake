@@ -1,0 +1,29 @@
+{
+  "schema": 5,
+  "id": "H40",
+  "campaign": true,
+  "walk": "full-campaign",
+  "extends": "H39",
+  "budget_s": 3600,
+  "proves": {
+    "layer": "process",
+    "runner": "scripts/validation/multiplayer_e2e.py"
+  },
+  "peers": [
+    { "seat": 0, "role": "host" },
+    { "seat": 1, "role": "client" }
+  ],
+  "faults": [
+    {
+      "at": { "mission_index": 2 },
+      "peer": 1,
+      "fault": "rejoin",
+      "identity": "same"
+    }
+  ],
+  "expect": [
+    { "assert": "campaign-rejoin", "peers": [1], "min_index": 2, "every": 25 },
+    { "assert": "hash-equal", "peers": [1], "every": 25 },
+    { "assert": "log", "absent": "guest campaign slot write", "count": 0 }
+  ]
+}

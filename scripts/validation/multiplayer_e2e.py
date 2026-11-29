@@ -140,6 +140,11 @@ MAX_WALK_ACTIONS = 256
 # Published state fields that say the session cannot continue. Budget expiry
 # and silence are bounded by the driver's deadlines, not by a `/state` field.
 CAMPAIGN_ERROR_FLAGS = ("error", "session_failed", "session_error", "fatal")
+# A guest that publishes campaign facts has written its own copy of the
+# campaign. The driver records that in the guest's log so the H40 row's
+# `log(absent=guest campaign slot write,count=0)` is a real observation rather
+# than a needle no surface can ever print.
+GUEST_SLOT_WRITE_NEEDLE = "guest campaign slot write"
 
 # Section 2: the layer this suite is, named by each row's `proves`.
 PROCESS_LAYER = "process"
@@ -151,7 +156,7 @@ PROCESS_LAYER = "process"
 # fourth: the table names `netem` for them, but this runner applies faults with
 # signals and relaunches only, so selection refuses them by name instead of
 # letting `apply` read a harness gap as a game failure.
-PROCESS_FAULTS = frozenset({"kill", "stop", "continue", "restart",
+PROCESS_FAULTS = frozenset({"kill", "stop", "continue", "restart", "rejoin",
                             "mission-result", "script-win", "console", "command", "native", "key"})
 NETEM_FAULTS = frozenset({"duplicate", "drop", "reorder", "delay"})
 NETEM_GAP = ("section 2 names `netem {verb}` for the process layer and this suite has no "
@@ -801,6 +806,74 @@ def evaluate_campaign_choice(expectation, record):
     return ok, detail, {"choices": checked}
 
 
+def evaluate_campaign_rejoin(expectation, record):
+    """A guest dropped at mission N >= 2 returned to that same N.
+
+    The drop index comes from the walk's live `/state.campaign` at the moment
+    the fault fires; the resume index comes from the host after the guest was
+    admitted again. Neither is the threshold in the scenario file or a
+    hardcoded mission one. The return window must show a new compared hash
+    boundary on the declared cadence and no campaign facts from the guest.
+    """
+    peers, minimum, every = (expectation["peers"], expectation["min_index"],
+                             expectation["every"])
+    rejoins = [row for row in record.get("rejoins", [])
+               if isinstance(row, dict) and row.get("seat") in peers]
+    observed, problems = [], []
+    if not rejoins:
+        problems.append(f"no mid-campaign rejoin fired for seats {peers}")
+    for row in rejoins:
+        before, after = row.get("index_before"), row.get("index_after")
+        boundary, leak = row.get("hash_boundary_after"), row.get("guest_campaign_leak")
+        cursor = row.get("trace_cursor_before", 0)
+        after_trace = record["trace"][cursor:]
+        host = [sample for peer, sample in after_trace
+                if peer["seat"] == 0 and isinstance(sample.get("campaign"), dict)]
+        guest = [(sample.get("frame"), sample.get("multiplayer") or {})
+                 for peer, sample in after_trace if peer["seat"] == row.get("seat")]
+        host_indices = [sample["campaign"].get("current_mission") for sample in host]
+        checked = {
+            "seat": row.get("seat"), "identity": row.get("identity"),
+            "drop_index": before, "resume_index": after,
+            "host_index_after": host_indices[-1] if host_indices else None,
+            "hash_boundary_after": boundary, "guest_campaign_leak": bool(leak),
+        }
+        observed.append(checked)
+        if row.get("identity") != "same":
+            problems.append(f"seat {row.get('seat')}: rejoin identity is {row.get('identity')!r}")
+        if not isinstance(before, int) or isinstance(before, bool) or before < minimum:
+            problems.append(f"seat {row.get('seat')}: drop index {before!r} is below {minimum}")
+        if before == row.get("hq_index"):
+            problems.append(f"seat {row.get('seat')}: the drop was on Sherwood, not a mission")
+        if after != before or not any(index == before for index in host_indices):
+            problems.append(
+                f"seat {row.get('seat')}: dropped in {before!r} but the host is now "
+                f"{host_indices[-1] if host_indices else None!r} and the guest is in {after!r}")
+        same_generation = (row.get("hash_generation_before") is not None
+                           and row.get("hash_generation_after")
+                           == row.get("hash_generation_before"))
+        if (not isinstance(boundary, int) or isinstance(boundary, bool)
+                or (same_generation and row.get("hash_boundary_before") is not None
+                    and boundary <= row["hash_boundary_before"])):
+            problems.append(f"seat {row.get('seat')}: no new compared hash frame after the return")
+        if leak or any(isinstance(sample.get("campaign"), dict)
+                       for peer, sample in record["trace"]
+                       if peer["seat"] == row.get("seat")):
+            problems.append(f"seat {row.get('seat')}: the guest published campaign facts")
+        desync = max((multiplayer.get("desync_count") or 0
+                      for _, multiplayer in guest), default=0)
+        if desync:
+            problems.append(f"seat {row.get('seat')}: {desync} desync(s) after the return")
+        if not guest:
+            problems.append(f"seat {row.get('seat')}: no samples after the return")
+        problems += [f"seat {row.get('seat')}: {problem}"
+                     for problem in hash_cadence(guest, every)]
+    detail = f"mid-campaign rejoin: {observed}"
+    if problems:
+        detail += "; " + "; ".join(problems)
+    return not problems, detail, {"rejoins": observed}
+
+
 def evaluate_expectation(expectation, record):
     """One `expect` entry against everything the run recorded."""
     verb = expectation["assert"]
@@ -824,6 +897,8 @@ def evaluate_expectation(expectation, record):
         return evaluate_campaign(expectation, record)
     if verb == "campaign-choice":
         return evaluate_campaign_choice(expectation, record)
+    if verb == "campaign-rejoin":
+        return evaluate_campaign_rejoin(expectation, record)
     raise Unprovable(f"assertion `{verb}` is not implemented at the process layer")
 
 
@@ -1163,6 +1238,8 @@ class ScenarioRun:
         self.choices = []
         self.events_cursor = 0
         self.walk_last_idx = None
+        # H40's staged mid-campaign rejoin: one row per fired `rejoin` fault.
+        self.rejoins = []
 
     # ── observation ────────────────────────────────────────────────────
 
@@ -1184,6 +1261,14 @@ class ScenarioRun:
             self.pages_seen.add(peer.seat)
         self.trace.append(({"seat": peer.seat, "role": peer.role}, record))
         self.latest[peer.seat] = record
+        if peer.role == "client" and isinstance(state.get("campaign"), dict):
+            # Task 3: a peer publishes `campaign: null`. A non-null value is a
+            # guest writing its own copy of the campaign, which H40 forbids;
+            # record the needle in that peer's log so the row's `log` assertion
+            # has an observation to fail on.
+            with peer.log.open("a") as handle:
+                handle.write(f"{GUEST_SLOT_WRITE_NEEDLE}: seat {peer.seat} "
+                             "published campaign facts\n")
 
     def poll(self):
         for peer in self.peers:
@@ -1285,6 +1370,7 @@ class ScenarioRun:
             "statuses": {peer.seat: peer.exit_status() for peer in self.peers},
             "latest": self.latest,
             "campaign_choices": self.choices,
+            "rejoins": self.rejoins,
         }
 
     # ── waits ──────────────────────────────────────────────────────────
@@ -1377,6 +1463,25 @@ class ScenarioRun:
             # counter is meaningless before it has been admitted.
             state = self.latest.get(0) or {}
             return state.get("frame") is not None and state["frame"] >= at["frame"]
+        if "mission_index" in at:
+            # H40 is staged by the walk's published mission index, not by a
+            # frame the driver guessed. Fire only inside a running mission: not
+            # at Sherwood, not while a committed next mission is rebuilding and
+            # not while a page is a decision the walk must make first.
+            facts = (self.latest.get(0) or {}).get("campaign") or {}
+            index = facts.get("current_mission")
+            return (isinstance(index, int) and not isinstance(index, bool)
+                    and index >= at["mission_index"]
+                    and index != campaign_hq_index(facts)
+                    and facts.get("next_mission_idx") is None
+                    # The last walk action was the Sherwood choice that entered
+                    # this mission, not an end/answer already in flight.
+                    and self.walk_last_idx != index
+                    and not any((self.latest.get(seat) or {}).get("presentation")
+                                for seat in (0, 1))
+                    # A kill injects no command, so a one-frame skew is safe;
+                    # demanding exact alignment could starve the fault.
+                    and self.cursors_aligned(max_skew=1))
         # A barrier trigger counts the barrier's observations across the session:
         # the barrier is a session event, and a client-side barrier never appears
         # on the host's own samples. A frame trigger reads the host's counter.
@@ -1430,6 +1535,8 @@ class ScenarioRun:
             peer.signal(signal.SIGCONT, "corpus continue")
         elif verb == "restart":
             self.restart(peer, fault)
+        elif verb == "rejoin":
+            self.rejoin(peer, fault)
         elif verb == "mission-result":
             self.end_mission(peer, fault)
         elif verb == "script-win":
@@ -1766,6 +1873,108 @@ class ScenarioRun:
         self.activity.pop(peer.seat, None)
         peer.launch()
 
+    def rejoin(self, peer, fault):
+        """Kill the guest inside the walk's current mission and reclaim its seat.
+
+        This is H35's same-identity reclaim staged by H39's walk: the drop
+        index is the host's live `campaign.current_mission`, never the scenario
+        threshold and never a `--mission` launch value. The handler blocks
+        until the guest is back in that same mission with a fresh compared hash
+        boundary, so the walk cannot end the mission under the reconnect.
+        """
+        facts = (self.latest.get(0) or {}).get("campaign") or {}
+        index = facts.get("current_mission")
+        threshold = fault["at"]["mission_index"]
+        if (not isinstance(index, int) or isinstance(index, bool)
+                or index < threshold or index == campaign_hq_index(facts)):
+            raise Unprovable(
+                f"{self.id}: rejoin fired outside a mission at index >= {threshold}: {facts}")
+        row = {
+            "seat": peer.seat,
+            "identity": fault["identity"],
+            "threshold": threshold,
+            "index_before": index,
+            "index_after": None,
+            "hq_index": campaign_hq_index(facts),
+            "trace_cursor_before": len(self.trace),
+            "host_frame_before": (self.latest.get(0) or {}).get("frame"),
+            "guest_frame_before": (self.latest.get(peer.seat) or {}).get("frame"),
+            "hash_boundary_before": ((self.latest.get(peer.seat) or {}).get("multiplayer") or {})
+                                    .get("last_compared_hash_frame"),
+            "hash_generation_before": ((self.latest.get(peer.seat) or {}).get("multiplayer") or {})
+                                      .get("begin_sim_frame"),
+            "hash_generation_after": None,
+            "hash_boundary_after": None,
+            "guest_campaign_leak": False,
+        }
+        self.rejoins.append(row)
+        self.events.event("fault", peer=peer.name, fault="rejoin", at=fault["at"],
+                          mission_index=index, identity=fault["identity"])
+        peer.signal(signal.SIGKILL, "corpus mid-campaign rejoin")
+        try:
+            peer.process.wait(timeout=10)
+        except subprocess.TimeoutExpired as error:
+            raise ScenarioDeadline(f"{peer.name} survived SIGKILL") from error
+        self.events.event("peer_stopped", peer=peer.name, returncode=peer.exit_status(),
+                          mission_index=index)
+        # `identity: same` is the corpus contract: the replacement keeps the
+        # install home and therefore the transport key that owns this seat.
+        peer.launch()
+        self.await_rejoin(peer, row)
+
+    def await_rejoin(self, peer, row):
+        """Bound the reclaim, then require a new hash comparison after return."""
+        deadline = time.monotonic() + SESSION_DEADLINE_S
+        while time.monotonic() < deadline:
+            self.poll()
+            latest = self.latest.get(peer.seat) or {}
+            multiplayer = latest.get("multiplayer") or {}
+            if (multiplayer.get("admission") in RUNNING_PHASES
+                    and multiplayer.get("begin_sim_frame") is not None
+                    and latest.get("frame") is not None):
+                break
+            time.sleep(0.1)
+        else:
+            raise ScenarioDeadline(
+                f"{peer.name}: no admitted frame after the mid-campaign rejoin within "
+                f"{SESSION_DEADLINE_S}s")
+        facts = (self.latest.get(0) or {}).get("campaign") or {}
+        index = facts.get("current_mission")
+        if index != row["index_before"]:
+            raise RuntimeError(
+                f"{self.id}: the host advanced from mission {row['index_before']} to "
+                f"{index} while the guest rejoined")
+        row["index_after"] = index
+        self.events.event("rejoin_returned", peer=peer.name, seat=peer.seat,
+                          mission_index=index, identity=row["identity"])
+        deadline = time.monotonic() + BARRIER_DEADLINE_S
+        seen_after = set()
+        while time.monotonic() < deadline:
+            self.poll()
+            multiplayer = (self.latest.get(peer.seat) or {}).get("multiplayer") or {}
+            compared = multiplayer.get("last_compared_hash_frame")
+            generation = multiplayer.get("begin_sim_frame")
+            if isinstance(compared, int):
+                seen_after.add((generation, compared))
+                # A snapshot adoption starts a new simulation generation whose
+                # frame counter begins again; a smaller absolute frame is then
+                # real progress, not a regression.
+                progress = (generation != row["hash_generation_before"]
+                            or row["hash_boundary_before"] is None
+                            or compared > row["hash_boundary_before"])
+                if progress:
+                    row["hash_generation_after"] = generation
+                    row["hash_boundary_after"] = compared
+                    if len(seen_after) >= 2:
+                        self.events.event("rejoin_hash_after", peer=peer.name,
+                                          frame=compared, mission_index=index,
+                                          generation=generation)
+                        return compared
+            time.sleep(0.1)
+        raise ScenarioDeadline(
+            f"{peer.name}: no compared hash frame after rejoining mission {index} within "
+            f"{BARRIER_DEADLINE_S}s")
+
     # ── the scenario script ────────────────────────────────────────────
 
     def start(self):
@@ -1781,10 +1990,14 @@ class ScenarioRun:
             if spec["role"] == "host":
                 continue
             self.join(spec)
-        if self.faults:
+        if self.faults and not self.expanded.get("walk"):
             self.wait("every fault's trigger", lambda: not self.faults,
                       seconds=BARRIER_DEADLINE_S + BOOT_S)
         if self.expanded.get("walk"):
+            # The imperative walk owns the timeline: a fault staged on the
+            # mission index cannot fire until the game has entered that mission,
+            # which only happens here. Waiting for it before the walk would
+            # deadlock on a session that is still in mission one.
             self.run_walk()
         self.settle()
 
@@ -1942,6 +2155,7 @@ def run_scenario(identifier, expanded, options, evidence):
         summary["trace_samples"] = len(scenario.trace)
         summary["faults_fired"] = scenario.fired
         summary["campaign_choices"] = scenario.choices
+        summary["rejoins"] = scenario.rejoins
         summary["peers"] = peer_summaries(scenario)
         after = snapshot_facts(installed)
         summary["install_isolation"] = {"before": before, "after": after,

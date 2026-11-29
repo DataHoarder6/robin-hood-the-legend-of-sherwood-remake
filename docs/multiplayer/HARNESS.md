@@ -75,11 +75,13 @@ both reach mission 2 through the game's own debriefing and the session route
 whole catalogue in that one session: its `walk: full-campaign` binding selects
 the imperative mode of this suite, which reads the host's `/state.campaign`,
 ends each mission, answers the debriefing and commits only the game's suggested
-mission through `/command`. No row binds a fault to a mission index: the walk
-waits for the mission the game entered, so it needs no frame-anchored relaunch
-and never sets `--mission` per mission. The remaining endgame decisions —
-mid-campaign rejoin, continuous hash chain, two-session resume and the terminal
-matrix — are H40–H45; the older inventory is
+mission through `/command`. H40 binds a `rejoin` fault to the walk's published
+mission index: once the host is inside mission two or later, the guest is killed
+and relaunched on the same install identity, and the walk pauses until it is back
+in that same mission with a new compared hash frame. No row relaunches a peer
+with `--mission` per mission, and no frame anchor stands in for a mission index.
+The remaining endgame decisions — continuous hash chain, two-session resume and
+the terminal matrix — are H41–H45; the older inventory is
 [CAMPAIGN_ENDGAME_PLAN.md](CAMPAIGN_ENDGAME_PLAN.md).
 
 ### Corpus
@@ -128,6 +130,7 @@ case; `invariant` and `vocabulary` are not cells.
 | H37 | core | baseline | the host commits a cooperative-pause decision at an exact sim frame into the hashed simulation gate; every seat that applies the same decision at that frame reaches the identical state hash, and committing one frame off the boundary diverges. A second decision resumes. The process layer cannot express this row: `/state.frame` is `engine.frame_counter()`, which deliberately stops while the gate holds, so a frame-anchored resume fault can never fire. The two-engine prover is the evidence. asserts: `hash-equal(peers=0,1,every=25)` | `crates/robin_engine/src/engine/commands/tests.rs::coop_pause_boundary_frame_hash_equality_is_exact_and_frame_sensitive` |
 | H38 | process | baseline | the host plays a campaign mission to a real in-game success with gameplay `PlayerCommand`s — a `TeleportSelectedToPoint` places Robin at H01_Lin_VL's objective scroll, and `LaunchInteraction { Take }` reads it, whose script's `IsTaken` sets the victory global that `CheckVictoryCondition` returns — so the engine's own `LevelSucceeded` opens the debriefing, both seats acknowledge it, and the host-owned session hands the party to mission 2 at equal hashes. No `/mission-result` (or `WIN`) dev trigger is involved. Precondition: the driver waits for zero frame-cursor skew before injecting commands, so no late input forces a teleport rollback; the separate late-input teleport desync is tracked as D12 ([#83](https://github.com/DataHoarder6/robin-hood-the-legend-of-sherwood-remake/issues/83)) and is out of this row's scope. The commands bind the Leicester demo data's entity ids (`Pc:126`, `Scroll:114`); for a different dataset, edit the two `faults[].command` bodies in `scripts/validation/scenarios/H38.json`. asserts: `mission(peers=0,1,count=2)`; `hash-equal(peers=1,every=25)`; `exit(peers=0,1,status=running)`; `log(contains=opening debriefing exit_code=LevelSucceeded,at_least=1)`; `log(absent=developer trigger ended the mission,count=0)`; `log(contains=harness native victory path: HarnessMarkMissionWon yielded the scripted Win command,count=2)` | `H30` + `crates/robin_engine/src/engine/tick/mission.rs` victory gate + `crates/robin_rs/src/game_session/mod.rs` session loop |
 | H39 | process | baseline | the whole campaign is played in one host-owned session by the imperative `walk: full-campaign` mode: the runner reads the host's `/state.campaign` every step, ends the running mission through `/mission-result`, answers the debriefing with a typed dismissal, and commits only `suggested_choice` through `/command` when the game says `awaiting_choice`. It never computes mission order, never relaunches a peer with `--mission`, and stops only when the game publishes `complete`. The distinct missions both seats entered equal `campaign.mission_count`, the two seats stay in hash agreement throughout, and no desync or session failure is published. Every choice is matched to the game's own `campaign_choice` event and to the mission entered next. asserts: `barrier(name=begin-sim,state=released)`; `hash-equal(peers=1,every=25)`; `mission(peers=0,1,count=1)`; `mission(peers=0,1,count_from_campaign=true)`; `exit(peers=0,1,status=running)`; `campaign(peers=0,complete=true)`; `campaign-choice(peers=0)`; `log(absent=multiplayer DESYNC:,count=0)`; `log(absent=multiplayer: session failed:,count=0)` | `H30` + `--campaign-walk` mode of `scripts/validation/multiplayer_e2e.py` + `crates/robin_rs/src/http_server/diagnostics.rs` campaign facts + `crates/robin_rs/src/observability/events.rs` campaign choice |
+| H40 | process | fault | the guest is killed inside a mission at index >= 2 that the walk entered through the game's own debriefing, then relaunched with the same install identity while the host keeps its progress. The drop index is read from the walk's live `/state.campaign.current_mission`, not from the scenario threshold or a `--mission` launch; the guest returns to the same index with a new compared 25-frame hash boundary, and it never publishes its own campaign facts. asserts: `campaign-rejoin(peers=1,min_index=2,every=25)`; `hash-equal(peers=1,every=25)`; `log(absent=guest campaign slot write,count=0)`; `barrier(name=begin-sim,state=released)`; `mission(peers=0,1,count=1)`; `mission(peers=0,1,count_from_campaign=true)`; `exit(peers=0,1,status=running)`; `campaign(peers=0,complete=true)`; `campaign-choice(peers=0)`; `log(absent=multiplayer DESYNC:,count=0)`; `log(absent=multiplayer: session failed:,count=0)` | `H39` + `rejoin` fault of `scripts/validation/multiplayer_e2e.py` + H35's same-identity reclaim |
 
 The mission-end rows are H22–H29, H32–H34; H35 is the same-identity reclaim, H36 the dev-triggered campaign handoff and H38 the same handoff after a gameplay-driven victory: H21 is a core row about the same
 page, and H30 opens a campaign session a second seat joins. The sketch in
@@ -212,9 +215,28 @@ the mission entered next, with exactly one game event. `mission` may name
 own catalogue. The `--campaign-walk` flag restricts this suite to rows with a
 `walk` binding; a full corpus run executes the same binding without the flag.
 
+`faults[].at` may also be `{"mission_index": N}`: the fault fires once the
+walk's live `/state.campaign.current_mission` is at least `N`, and only inside a
+running mission (not Sherwood, not a committed next mission rebuilding, not a
+presented page, and only with aligned frame cursors). `rejoin` is that fault's
+process verb: it kills the named guest and relaunches it with `identity: same`,
+so the transport key in its install home reclaims the seat (H35's reclaim).
+The driver records the live index at the drop and the host's index once the
+guest is admitted again; the walk resumes only after a new compared hash frame
+is observed. This is an additive schema-5 verb and trigger, like `walk` and
+`campaign-choice` before them: no earlier scenario changes meaning.
+
+`campaign-rejoin` asserts that a drop at index >= `min_index` returned to the
+*same* index, that a new compared frame on the declared `every` cadence followed
+the return with no desync, and that the guest never published campaign facts.
+If a guest does publish them, the driver writes `guest campaign slot write` to
+that peer's log so the row's `log(absent=guest campaign slot write,count=0)` is
+an observation that can fail rather than a needle no surface prints.
+
 `extends` runs the parent's `expect` list first: composition, not copying. `at`
-is `{"frame": N}` in the issuing peer's numbering or `{"barrier": name,
-"after": n}`; `peers[].start` is `"launch"`, `{"join_at_frame": N}` or
+is `{"frame": N}` in the issuing peer's numbering, `{"barrier": name,
+"after": n}` or `{"mission_index": N}` for a walk-staged fault; `peers[].start`
+is `"launch"`, `{"join_at_frame": N}` or
 `{"join_at_barrier": name}`; `requires` lists `game-data`, `graphical` or
 `netem` — `netem` names a driver this suite does not have yet, so a row that
 needs one is refused by name and the suite fails until it exists.
@@ -222,7 +244,8 @@ needs one is refused by name and the suite fails until it exists.
 (`reached|released|absent`), `transition`, `transition-id-equal`, `modal`, `log`
 (`contains|absent`, and exactly one of `count` or `at_least`), `final-operation`
 (a `GameCode::wire_name` from `crates/robin_engine/src/game_operation.rs`),
-`presentation`, `count`, `mission`, `campaign`, `campaign-choice` or `exit`.
+`presentation`, `count`, `mission`, `campaign`, `campaign-choice`,
+`campaign-rejoin` or `exit`.
 `presentation` states that the
 seats named by `peers` showed a terminal page (`shown`, optionally of a named
 `kind`) or showed one and left it (`gone`); a page that never appeared is not
@@ -272,6 +295,7 @@ each one played two missions.
 | `diverge` | mutate the peer engine directly | unsupported | `POST /native` on that peer alone |
 | `truncate` | cut the serialized event at `bytes` | cut the frame at `bytes` | unsupported |
 | `restart` | rebuild the peer from its `PeerOwner` | restart the client runtime with a fresh state | `SIGKILL` then relaunch as a new process |
+| `rejoin` | unsupported | unsupported | `SIGKILL` inside the walk's current mission, then relaunch with the same install identity and wait for the seat to be reclaimed |
 | `stall-surface` | hold the modal surface open past its deadline | same | same |
 | `mission-result` | unsupported | unsupported | `POST /mission-result` on the host |
 | `console` | unsupported | unsupported | `POST /console {"command": "..."}` on that peer |

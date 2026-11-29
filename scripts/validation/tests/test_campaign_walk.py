@@ -8,7 +8,10 @@ claims the full walk must declare the assertions that prove it.
 
 from pathlib import Path
 import sys
+import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -253,6 +256,173 @@ class H39BindingTest(unittest.TestCase):
         run, _, refused = suite.select(scenarios)
         self.assertIn("H39", run)
         self.assertNotIn("H39", [item["id"] for item in refused])
+
+
+class MidCampaignRejoinTest(unittest.TestCase):
+    """H40: an identity-preserving guest rejoin staged by the walk's mission."""
+
+    def run_with_facts(self, mission=3, *, hq=0, next_idx=None, page=None, guest_frame=100):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host_facts = campaign_facts(current_mission=mission, sherwood_mission_idx=hq,
+                                    next_mission_idx=next_idx)
+        host = state(host_facts, presentation=page, frame=100)
+        guest = state(None, presentation=page, frame=guest_frame,
+                      multiplayer={"admission": "running", "desync_count": 0,
+                                   "begin_sim_frame": 0})
+        run.latest = {0: host, 1: guest}
+        run.trace = [({"seat": 0, "role": "host"}, host),
+                     ({"seat": 1, "role": "client"}, guest)]
+        run.peers = [types.SimpleNamespace(seat=0, alive=lambda: True),
+                     types.SimpleNamespace(seat=1, alive=lambda: True)]
+        run.rejoins = []
+        run.faults = []
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.walk_last_idx = None
+        run.activity = {0: (100, "running"), 1: (guest_frame, "running")}
+        run.last_fault_at = 0.0
+        return run
+
+    def fault(self, threshold=2):
+        return {"at": {"mission_index": threshold}, "peer": 1,
+                "fault": "rejoin", "identity": "same"}
+
+    def test_rejoin_fault_is_staged_by_the_walk_mission_index(self):
+        run = self.run_with_facts(mission=1)
+        self.assertFalse(run.due(self.fault()), "mission 1 is not mid-campaign")
+
+        run = self.run_with_facts(mission=2)
+        self.assertTrue(run.due(self.fault()))
+
+        # A mission index greater than the threshold still fires: the fault
+        # reads the live index, not a hardcoded launch or the threshold value.
+        run = self.run_with_facts(mission=5)
+        self.assertTrue(run.due(self.fault(threshold=2)))
+
+        # The HQ is not a mission, and neither a pending committed choice nor a
+        # presented page is a safe moment to drop the guest.
+        run = self.run_with_facts(mission=0, next_idx=3)
+        self.assertFalse(run.due(self.fault()))
+        run = self.run_with_facts(mission=2, page={"kind": debriefing_kind()})
+        self.assertFalse(run.due(self.fault()))
+        run = self.run_with_facts(mission=2, guest_frame=None)
+        self.assertFalse(run.due(self.fault()))
+
+    def test_rejoin_records_the_live_index_before_the_drop(self):
+        run = self.run_with_facts(mission=4)
+        peer = types.SimpleNamespace(
+            seat=1, role="client", name="peer1", signal=mock.Mock(),
+            launch=mock.Mock(), exit_status=lambda: -9,
+            process=types.SimpleNamespace(wait=mock.Mock()))
+        run.await_rejoin = mock.Mock()
+        run.rejoin(peer, self.fault())
+        self.assertEqual(run.rejoins[0]["index_before"], 4)
+        self.assertEqual(run.rejoins[0]["threshold"], 2)
+        self.assertEqual(run.rejoins[0]["identity"], "same")
+        peer.signal.assert_called_once()
+        peer.launch.assert_called_once()
+        run.await_rejoin.assert_called_once()
+        event = run.events.event.call_args_list[0].kwargs
+        self.assertEqual(event["fault"], "rejoin")
+        self.assertEqual(event["mission_index"], 4)
+
+    def test_a_guest_campaign_fact_is_logged_as_a_slot_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            peer = types.SimpleNamespace(seat=1, name="peer1", role="client",
+                                         samples=root / "peer1.jsonl", log=root / "peer1.log")
+            peer.log.write_text("")
+            run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+            run.events = types.SimpleNamespace(started=0.0)
+            run.trace, run.latest = [], {}
+            run.terminal_page_seen, run.pages_seen = False, set()
+            # A guest that publishes campaign facts has written its own copy of
+            # the campaign — the log needle the H40 row forbids.
+            run.sample(peer, state(campaign_facts(current_mission=3)))
+            self.assertIn("guest campaign slot write", peer.log.read_text())
+
+
+def rejoin_record(**changes):
+    rejoin = {
+        "seat": 1, "identity": "same", "threshold": 2,
+        "index_before": 3, "index_after": 3, "hq_index": 0,
+        "trace_cursor_before": 2, "guest_campaign_leak": False,
+        "hash_boundary_after": 50,
+    }
+    rejoin.update(changes)
+    def guest(frame):
+        return state(None, frame=frame, multiplayer={
+            "admission": "running", "desync_count": 0,
+            "begin_sim_frame": 0, "last_compared_hash_frame": frame})
+
+    trace = [
+        ({"seat": 0, "role": "host"}, state(campaign_facts(current_mission=3), frame=0)),
+        ({"seat": 1, "role": "client"}, guest(0)),
+    ]
+    for frame in (25, 50, 75, 100):
+        trace.append(({"seat": 0, "role": "host"},
+                      state(campaign_facts(current_mission=3), frame=frame)))
+        trace.append(({"seat": 1, "role": "client"}, guest(frame)))
+    return {"trace": trace, "rejoins": [rejoin], "texts": {},
+            "peers": [{"seat": 0, "role": "host"}, {"seat": 1, "role": "client"}],
+            "latest": {0: state(campaign_facts(current_mission=3)),
+                       1: state(None, frame=100)}}
+
+
+class RejoinEvaluatorTest(unittest.TestCase):
+    expectation = {"assert": "campaign-rejoin", "peers": [1], "min_index": 2, "every": 25}
+
+    def test_same_index_and_hash_agreement_after_return(self):
+        ok, detail, observed = suite.evaluate_expectation(self.expectation, rejoin_record())
+        self.assertTrue(ok, detail)
+        self.assertEqual(observed["rejoins"][0]["drop_index"], 3)
+        self.assertEqual(observed["rejoins"][0]["resume_index"], 3)
+
+    def test_no_rejoin_at_mission_one_or_a_forked_return(self):
+        for field, value in (("index_before", 1), ("index_after", 2),
+                             ("identity", "fresh"), ("hash_boundary_after", None),
+                             ("guest_campaign_leak", True)):
+            with self.subTest(field=field):
+                ok, detail, _ = suite.evaluate_expectation(
+                    self.expectation, rejoin_record(**{field: value}))
+                self.assertFalse(ok, detail)
+
+        empty = rejoin_record()
+        empty["rejoins"] = []
+        ok, _, _ = suite.evaluate_expectation(self.expectation, empty)
+        self.assertFalse(ok)
+
+    def test_hash_divergence_after_the_return_fails_the_rejoin(self):
+        record = rejoin_record()
+        for peer, sample in record["trace"]:
+            if peer["seat"] == 1 and sample["frame"] == 100:
+                sample["multiplayer"]["desync_count"] = 1
+        ok, detail, _ = suite.evaluate_expectation(self.expectation, record)
+        self.assertFalse(ok, detail)
+
+
+class H40BindingTest(unittest.TestCase):
+    def test_H40_is_accepted_and_binds_the_mid_campaign_rejoin_prover(self):
+        contract = scenario_corpus.load_contract()
+        defaults, scenarios = scenario_corpus.load_corpus()
+        self.assertEqual(scenario_corpus.validate(defaults, scenarios, contract), [])
+
+        document = scenarios["H40"][1]
+        self.assertEqual(document["walk"], "full-campaign")
+        self.assertEqual(document["proves"], {
+            "layer": "process", "runner": "scripts/validation/multiplayer_e2e.py"})
+        self.assertEqual(document["faults"], [
+            {"at": {"mission_index": 2}, "peer": 1, "fault": "rejoin", "identity": "same"}])
+
+        expanded = scenario_corpus.expanded("H40", scenarios, defaults, contract)
+        tokens = {scenario_corpus.canonical(item) for item in expanded["expect"]}
+        for token in ("campaign-rejoin(peers=1,min_index=2,every=25)",
+                      "hash-equal(peers=1,every=25)",
+                      "log(absent=guest campaign slot write,count=0)"):
+            self.assertIn(token, tokens)
+
+        run, _, refused = suite.select(scenarios)
+        self.assertIn("H40", run)
+        self.assertNotIn("H40", [item["id"] for item in refused])
 
 
 if __name__ == "__main__":

@@ -96,6 +96,11 @@ FAULT_VERBS = {
     "key": frozenset({"process"}),
     "command": frozenset({"core", "process"}),
     "native": frozenset({"core", "process"}),
+    # H40's mid-campaign rejoin: the process layer kills the guest inside a
+    # running mission and relaunches it on the same install identity. It is
+    # staged by the walk's published mission index, not by a frame the driver
+    # guessed, so it has no meaning in the in-process layers.
+    "rejoin": frozenset({"process"}),
 }
 # The fields each verb carries beyond `at`, `peer` and `fault`. An extra the
 # verb does not own is an unknown field, so a `command` cannot carry a `result`.
@@ -105,6 +110,7 @@ FAULT_EXTRAS = {
     "command": frozenset({"command"}),
     "native": frozenset({"op", "args"}),
     "key": frozenset({"key"}),
+    "rejoin": frozenset({"identity"}),
 }
 MISSION_RESULTS = ("won", "lost", "aborted")
 MESSAGE_VERBS = frozenset({"drop", "duplicate", "reorder", "delay"})
@@ -138,6 +144,11 @@ EXPECT_FIELDS = {
     # Every host-committed choice is recorded in the driver transcript, matched
     # to the game event and to the mission actually entered next.
     "campaign-choice": ({"peers"}, set()),
+    # H40: a guest dropped at mission N >= min_index returned to the same N,
+    # with a new compared hash boundary afterwards and no campaign facts from
+    # the guest. `min_index >= 2` keeps a mission-1 reconnect from being
+    # mislabelled as a mid-campaign rejoin.
+    "campaign-rejoin": ({"peers", "min_index", "every"}, set()),
 }
 COUNT_SUBJECTS = ("barrier", "transition", "operation", "reconnect")
 
@@ -167,6 +178,9 @@ PEER_FIELDS = {"seat", "role", "start", "timeline"}
 TIMELINE_FIELDS = {"at", "command"}
 AT_FIELDS = {"frame"}
 BARRIER_AT_FIELDS = {"barrier", "after"}
+# A mission-index trigger is read from the walk's live `/state.campaign`: the
+# fault fires once the host is inside a mission whose index is at least N.
+MISSION_INDEX_AT_FIELDS = {"mission_index"}
 JOIN_FRAME_FIELDS = {"join_at_frame"}
 JOIN_BARRIER_FIELDS = {"join_at_barrier"}
 FAULT_FIELDS = {"at", "peer", "fault", "message", "ms", "bytes", "identity",
@@ -260,6 +274,9 @@ def canonical(expectation):
                 f"complete={str(expectation.get('complete', True)).lower()})")
     if verb == "campaign-choice":
         return f"campaign-choice(peers={seats(expectation['peers'])})"
+    if verb == "campaign-rejoin":
+        return (f"campaign-rejoin(peers={seats(expectation['peers'])},"
+                f"min_index={expectation['min_index']},every={expectation['every']})")
     if verb == "presentation":
         fields = [f"peers={seats(expectation['peers'])}", f"state={expectation['state']}"]
         if "kind" in expectation:
@@ -542,6 +559,14 @@ class Checker:
             if not _is_int(value["frame"], 0):
                 self.fail(where, f"frame must be a non-negative integer, not {value['frame']!r}")
             return
+        if "mission_index" in value:
+            if not self.fields(where, value, MISSION_INDEX_AT_FIELDS,
+                               MISSION_INDEX_AT_FIELDS):
+                return
+            if not _is_int(value["mission_index"], 2):
+                self.fail(where, "mission_index must be an integer >= 2, "
+                                 f"not {value['mission_index']!r}")
+            return
         if not self.fields(where, value, BARRIER_AT_FIELDS, BARRIER_AT_FIELDS):
             return
         if value["barrier"] not in BARRIERS:
@@ -735,6 +760,11 @@ class Checker:
             if verb == "restart":
                 if fault.get("identity") not in RESTART_IDENTITY:
                     self.fail(at, "'restart' must name identity same or fresh")
+            elif verb == "rejoin":
+                # A fresh identity is a stranger claiming the seat, which is a
+                # different claim (H14), not a rejoin of the same player.
+                if fault.get("identity") != "same":
+                    self.fail(at, "'rejoin' must name identity same")
             elif "identity" in fault:
                 self.fail(at, f"{verb!r} does not take identity")
             for extra in ("result", "command", "op", "args", "key"):
@@ -858,6 +888,12 @@ class Checker:
                     self.fail(at, "count_from_campaign must be a boolean")
             elif verb in ("campaign", "campaign-choice"):
                 self.seats(f"{at}.peers", expectation["peers"], seats)
+            elif verb == "campaign-rejoin":
+                self.seats(f"{at}.peers", expectation["peers"], seats)
+                if not _is_int(expectation["min_index"], 2):
+                    self.fail(at, "min_index must be an integer >= 2")
+                if not _is_int(expectation["every"], 1):
+                    self.fail(at, "every must be a positive integer")
             elif verb == "presentation":
                 self.seats(f"{at}.peers", expectation["peers"], seats)
                 state = expectation["state"]
