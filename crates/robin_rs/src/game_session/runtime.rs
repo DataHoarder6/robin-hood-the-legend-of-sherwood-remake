@@ -1169,12 +1169,20 @@ impl TimelineRuntime {
                 self.network.clear_local_hashes();
                 self.multiplayer.timing.clear_schedule();
             }
+            let admission_before = self.multiplayer.admission;
             self.multiplayer.admission.apply(*event)?;
             if let MultiplayerAdmissionEvent::BeginSim { frame, .. } = event {
-                // The compared-frame diagnostic belongs to the generation that
-                // ended at this barrier. Prediction recovery must keep it, but a
-                // new mission's cadence must not inherit the old frame.
-                self.network.reset_for_new_generation();
+                // Only the first BeginSim of a new mission ends a generation:
+                // a resynchronizing host's matching BeginSim and an idempotent
+                // repeat both belong to the generation still in progress, so
+                // they keep its compared-frame diagnostic.
+                if matches!(
+                    admission_before,
+                    MultiplayerAdmission::HostWaitingForBegin
+                        | MultiplayerAdmission::PeerWaitingForBegin { .. }
+                ) {
+                    self.network.reset_for_new_generation();
+                }
                 self.multiplayer.record_begin_sim(*frame);
             }
         }
@@ -3892,6 +3900,80 @@ mod tests {
             .expect("valid multiplayer admission");
         assert!(timeline.multiplayer.admission_paused(99, 0).unwrap());
         assert!(!timeline.multiplayer.admission_paused(100, 0).unwrap());
+    }
+
+    #[test]
+    fn resync_and_repeated_begin_keep_the_compared_frame_sample() {
+        let mut timeline = multiplayer_timeline(true);
+        timeline.multiplayer.admission = MultiplayerAdmission::Running;
+        timeline.network.admit_remote_hash(25, 7);
+        timeline.network.remember_local_hash(25, 7);
+        timeline.adopt_frame(TimelineFrame::from_wire(25));
+        assert_eq!(
+            timeline
+                .network
+                .take_due_comparisons(timeline.current_frame),
+            vec![(25, 7, Some(7))]
+        );
+        assert_eq!(timeline.network.last_compared_hash_frame(), Some(25));
+        timeline.network.record_desync();
+
+        // A resynchronization ends a transport generation, but its matching
+        // BeginSim resumes that same mission's compared-frame cadence.
+        timeline
+            .apply_multiplayer_admission_events(&[MultiplayerAdmissionEvent::HostResynchronizing {
+                frame: 25,
+            }])
+            .expect("valid resync admission");
+        timeline
+            .apply_multiplayer_admission_events(&[MultiplayerAdmissionEvent::BeginSim {
+                frame: 25,
+                start_epoch_ms: 100,
+            }])
+            .expect("matching resync BeginSim");
+        assert_eq!(timeline.network.last_compared_hash_frame(), Some(25));
+
+        // An idempotent repeat of that BeginSim is still the same generation.
+        timeline
+            .apply_multiplayer_admission_events(&[MultiplayerAdmissionEvent::BeginSim {
+                frame: 25,
+                start_epoch_ms: 100,
+            }])
+            .expect("idempotent BeginSim");
+        assert_eq!(timeline.network.last_compared_hash_frame(), Some(25));
+        assert_eq!(timeline.network.desync_count(), 1);
+    }
+
+    #[test]
+    fn fresh_mission_begin_sim_clears_the_compared_frame_sample_for_both_seats() {
+        for local_is_host in [true, false] {
+            let mut timeline = multiplayer_timeline(local_is_host);
+            timeline.network.admit_remote_hash(25, 7);
+            timeline.network.remember_local_hash(25, 7);
+            timeline.adopt_frame(TimelineFrame::from_wire(25));
+            assert_eq!(
+                timeline
+                    .network
+                    .take_due_comparisons(timeline.current_frame),
+                vec![(25, 7, Some(7))]
+            );
+            timeline.network.record_desync();
+
+            let mut events = Vec::new();
+            if !local_is_host {
+                events.push(MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame: 25 });
+            }
+            events.push(MultiplayerAdmissionEvent::BeginSim {
+                frame: 25,
+                start_epoch_ms: 100,
+            });
+            timeline
+                .apply_multiplayer_admission_events(&events)
+                .expect("valid new-mission admission");
+
+            assert_eq!(timeline.network.last_compared_hash_frame(), None);
+            assert_eq!(timeline.network.desync_count(), 1);
+        }
     }
 
     #[test]
