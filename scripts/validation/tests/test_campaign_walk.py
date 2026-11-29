@@ -325,6 +325,51 @@ class MidCampaignRejoinTest(unittest.TestCase):
         self.assertEqual(event["fault"], "rejoin")
         self.assertEqual(event["mission_index"], 4)
 
+    def test_rejoin_clears_the_pre_kill_sample_before_waiting(self):
+        run = self.run_with_facts(mission=3)
+        # The killed guest's last published state was fully admitted and had a
+        # compared frame. It must not stand in for the replacement process.
+        stale = state(None, frame=25, multiplayer={
+            "admission": "running", "desync_count": 0,
+            "begin_sim_frame": 0, "last_compared_hash_frame": 25})
+        run.latest[1] = stale
+        run.trace = [({"seat": 0, "role": "host"}, run.latest[0]),
+                     ({"seat": 1, "role": "client"}, stale)]
+        cursor_at_launch = len(run.trace)
+        peer = types.SimpleNamespace(
+            seat=1, role="client", name="peer1", signal=mock.Mock(),
+            launch=mock.Mock(), exit_status=lambda: -9,
+            process=types.SimpleNamespace(wait=mock.Mock()))
+
+        observed, boundaries = [], iter((50, 75, 100))
+
+        def poll():
+            observed.append(run.latest.get(1))
+            if len(observed) < 2:
+                return  # the replacement has not published a frame yet
+            frame = next(boundaries, None)
+            if frame is None:
+                return
+            fresh = state(None, frame=frame, multiplayer={
+                "admission": "running", "desync_count": 0,
+                "begin_sim_frame": 1, "last_compared_hash_frame": frame})
+            run.latest[1] = fresh
+            run.trace.append(({"seat": 1, "role": "client"}, fresh))
+
+        run.poll = poll
+        with mock.patch.object(suite, "SESSION_DEADLINE_S", 0.4), \
+                mock.patch.object(suite, "BARRIER_DEADLINE_S", 0.4):
+            run.rejoin(peer, self.fault())
+
+        self.assertIsNone(observed[0], "the dead guest's pre-kill sample survived the kill")
+        row = run.rejoins[0]
+        self.assertEqual(row["trace_cursor_after"], cursor_at_launch)
+        self.assertEqual(row["index_after"], 3)
+        self.assertIn(row["hash_boundary_after"], (75, 100))
+
+    def test_campaign_rejoin_is_a_settle_promise(self):
+        self.assertIn("campaign-rejoin", suite.POSITIVE_ASSERTIONS)
+
     def test_a_guest_campaign_fact_is_logged_as_a_slot_write(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

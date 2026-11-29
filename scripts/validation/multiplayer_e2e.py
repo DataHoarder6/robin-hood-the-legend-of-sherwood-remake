@@ -193,7 +193,7 @@ CLIENT_SNAPSHOT_PHASE = "peer_waiting_for_begin"
 RUNNING_PHASES = frozenset({"running"})
 POSITIVE_ASSERTIONS = frozenset({"exit", "barrier", "final-operation", "mission",
                                   "hash-equal", "presentation", "campaign",
-                                  "campaign-choice"})
+                                  "campaign-choice", "campaign-rejoin"})
 # `exit` states a peer is gone: zero or nonzero. `running` states it is still
 # there, which is how a row says "the host survived this fault" — `/state`
 # evidence alone cannot, because the samples stop when the process does.
@@ -1917,13 +1917,26 @@ class ScenarioRun:
             raise ScenarioDeadline(f"{peer.name} survived SIGKILL") from error
         self.events.event("peer_stopped", peer=peer.name, returncode=peer.exit_status(),
                           mission_index=index)
+        # `poll()` leaves `latest` untouched for a peer with no fresh `/state`,
+        # so the killed guest's last admitted sample would otherwise survive
+        # into both waits below. Drop it before the replacement starts.
+        self.latest.pop(peer.seat, None)
         # `identity: same` is the corpus contract: the replacement keeps the
         # install home and therefore the transport key that owns this seat.
         peer.launch()
+        # Everything past this cursor belongs to the replacement process. The
+        # hash wait counts boundaries from here, never from the pre-kill sample.
+        row["trace_cursor_after"] = len(self.trace)
         self.await_rejoin(peer, row)
 
     def await_rejoin(self, peer, row):
-        """Bound the reclaim, then require a new hash comparison after return."""
+        """Bound the reclaim, then require two fresh comparisons after return.
+
+        Both waits read only the replacement process: the pre-kill sample was
+        removed from `latest` and the trace cursor marks where the replacement
+        begins. A stale admitted state cannot release the first wait, and a
+        stale compared frame cannot seed the second one.
+        """
         deadline = time.monotonic() + SESSION_DEADLINE_S
         while time.monotonic() < deadline:
             self.poll()
@@ -1951,11 +1964,17 @@ class ScenarioRun:
         seen_after = set()
         while time.monotonic() < deadline:
             self.poll()
+            for sample_peer, sample in self.trace[row["trace_cursor_after"]:]:
+                if sample_peer["seat"] != peer.seat:
+                    continue
+                fresh = sample.get("multiplayer") or {}
+                fresh_compared = fresh.get("last_compared_hash_frame")
+                if isinstance(fresh_compared, int):
+                    seen_after.add((fresh.get("begin_sim_frame"), fresh_compared))
             multiplayer = (self.latest.get(peer.seat) or {}).get("multiplayer") or {}
             compared = multiplayer.get("last_compared_hash_frame")
             generation = multiplayer.get("begin_sim_frame")
             if isinstance(compared, int):
-                seen_after.add((generation, compared))
                 # A snapshot adoption starts a new simulation generation whose
                 # frame counter begins again; a smaller absolute frame is then
                 # real progress, not a regression.
