@@ -739,13 +739,17 @@ def _hash_chain_ticks(record):
     `begin_sim_frame` is null before the first BeginSim, so a null -> int change
     is the first mission's start, not a handoff: only changes between two
     non-null generations count, and only after that seat's first non-null value
-    has been seen. `desync_count` is cumulative and is not reset at a snapshot
-    adoption, so only the sample where a seat's counter increased is recorded
-    as disagreeing.
+    has been seen. `desync_count` is cumulative within a counter series, so
+    only the sample where a seat's counter increased is recorded as disagreeing.
+    The first sample of a series (initial boot, or a fresh process after a
+    session cut/rejoin) has no earlier sample to compare against: a non-zero
+    count there is attributed to that sample instead of being dropped, and a
+    drop starts a new series so later increases stay falsifiable.
     """
     ticks, transition_ticks, disagreeing = set(), set(), {}
     observations = []
     generations, previous_generation, previous_desync = {}, {}, {}
+    unattributed = {}
     transitions = 0
     for peer, sample in record["trace"]:
         seat = peer["seat"]
@@ -764,20 +768,29 @@ def _hash_chain_ticks(record):
                     transition_ticks.add(frame)
             previous_generation[seat] = generation
 
-        increased = seat in previous_desync and desync > previous_desync[seat]
-        previous_desync[seat] = desync
         compared = multiplayer.get("last_compared_hash_frame")
-        if increased:
+        new_series = seat not in previous_desync or desync < previous_desync[seat]
+        increased = not new_series and desync > previous_desync[seat]
+        if new_series and desync > 0:
+            # No earlier sample in this series: a desync already visible on
+            # the first poll is real, not a carry-over to ignore.
             tick = compared if compared is not None else frame
             if tick is not None:
                 disagreeing.setdefault(tick, set()).add(seat)
+                unattributed.setdefault(seat, []).append(tick)
+        elif increased:
+            tick = compared if compared is not None else frame
+            if tick is not None:
+                disagreeing.setdefault(tick, set()).add(seat)
+        previous_desync[seat] = desync
         if compared is None:
             continue
         ticks.add(compared)
         observations.append((compared, frame, seat))
     return {"ticks": sorted(ticks), "observations": observations,
             "transition_ticks": sorted(transition_ticks), "transitions": transitions,
-            "generations": generations, "disagreeing": disagreeing}
+            "generations": generations, "disagreeing": disagreeing,
+            "unattributed": unattributed}
 
 
 def evaluate_hash_chain(expectation, record):
@@ -834,6 +847,12 @@ def evaluate_hash_chain(expectation, record):
     for tick in sorted(disagreeing):
         where = "transition tick" if tick in transition_ticks else "tick"
         problems.append(f"desync at {where} {tick}: seats {sorted(disagreeing[tick])}")
+    unattributed = chain["unattributed"]
+    if unattributed:
+        problems.append(
+            "desync on the first sample of a counter series (boot or session "
+            "cut/rejoin): "
+            + ", ".join(f"seat {seat} at {seen}" for seat, seen in sorted(unattributed.items())))
 
     detail = (f"continuous hash chain every {every}: ticks {ticks}, "
               f"transitions {chain['transitions']}, first disagreeing tick {first}; "
@@ -842,6 +861,7 @@ def evaluate_hash_chain(expectation, record):
     observed = {"ticks": ticks, "transitions": chain["transitions"],
                 "first_disagreeing_tick": first,
                 "seats": sorted({seat for owners in disagreeing.values() for seat in owners}),
+                "unattributed_first_sample": unattributed,
                 "basis": HASH_CHAIN_PROXY}
     return not problems, detail, observed
 
@@ -857,14 +877,21 @@ def evaluate_mission(expectation, record):
     """
     seats = expectation["peers"]
     if expectation.get("count_from_campaign"):
-        counts = [sample.get("campaign", {}).get("mission_count")
+        # The catalogue includes optional and mutually exclusive missions a
+        # full H12 playthrough never enters. The claim is therefore about the
+        # missions the game actually completed, not `mission_count`: requiring
+        # the whole catalogue would fail a complete campaign for content the
+        # game never offers on this path. A missing count is a failure, not a
+        # fallback that would make the row vacuous.
+        counts = [sample.get("campaign", {}).get("completed_mission_count")
                   for peer, sample in record["trace"]
                   if peer["seat"] == 0 and isinstance(sample.get("campaign"), dict)]
-        counts = [value for value in counts if isinstance(value, int) and value > 0]
+        counts = [value for value in counts
+                  if isinstance(value, int) and not isinstance(value, bool) and value > 0]
         if not counts:
-            return False, "the host published no campaign mission_count", {"counts": counts}
+            return False, "the host published no campaign completed_mission_count", {"counts": counts}
         count = max(counts)
-        source = "campaign.mission_count"
+        source = "campaign.completed_mission_count"
     else:
         count, source = expectation["count"], "the scenario's count"
     maps = {seat: [] for seat in seats}
@@ -911,38 +938,56 @@ def evaluate_campaign(expectation, record):
 
 
 def evaluate_campaign_choice(expectation, record):
-    """Every committed choice is the game's suggestion, its event and its entry.
+    """Every recorded decision is the game's own transition and its entry.
 
-    The driver records one choice per host `/command` commit with the suggested
-    index it read from `/state`, the `campaign_choice` event it read back from
-    `/events`, and the mission index it watched the game enter afterwards. A
-    skipped, replayed or guest-authored choice cannot satisfy all three.
+    A committed choice proves the host's suggestion, the `campaign_choice`
+    event and the mission entered next. A direct handoff (a campaign with one
+    accessible mission opens no map) honestly has no event and no HQ screen;
+    its proof is the pair of live indices the game published and the mission
+    the seats entered. Both shapes are read from recorded facts, so a guessed
+    or replayed mission order cannot satisfy the assertion.
     """
     checked = []
     for choice in record.get("campaign_choices", []):
-        checked.append({
+        item = {
+            "kind": choice.get("kind", "choice"),
             "mission_idx": choice.get("mission_idx"),
             "suggested_choice": choice.get("suggested_choice"),
             "entered_idx": choice.get("entered_idx"),
+            "from_mission": choice.get("from_mission"),
             "event_count": choice.get("game_event_count"),
             "event_seat": choice.get("game_event_seat"),
             "seat": choice.get("seat"),
             "screen": choice.get("screen") or {},
-        })
-        checked[-1]["hq_index"] = campaign_hq_index(checked[-1]["screen"])
+        }
+        item["hq_index"] = campaign_hq_index(item["screen"])
+        checked.append(item)
     seats = set(expectation["peers"])
-    ok = bool(checked) and all(
-        item["seat"] in seats
-        and item["mission_idx"] is not None
-        and item["mission_idx"] == item["suggested_choice"] == item["entered_idx"]
-        and item["event_count"] == 1
-        and item["event_seat"] == 0
-        and item["screen"].get("current_mission") == item["hq_index"]
-        and item["screen"].get("next_mission_idx") is None
-        and item["screen"].get("awaiting_choice") is True
-        and item["mission_idx"] in (item["screen"].get("accessible") or [])
-        for item in checked
-    )
+
+    def proved(item):
+        if item["kind"] == "handoff":
+            return (item["seat"] in seats
+                    and isinstance(item["mission_idx"], int)
+                    and not isinstance(item["mission_idx"], bool)
+                    and isinstance(item["from_mission"], int)
+                    and not isinstance(item["from_mission"], bool)
+                    and item["from_mission"] != item["mission_idx"]
+                    and item["mission_idx"] == item["entered_idx"]
+                    and item["event_count"] == 0
+                    and item["screen"].get("current_mission") == item["mission_idx"]
+                    and item["screen"].get("next_mission_idx") is None
+                    and item["screen"].get("awaiting_choice") is not True)
+        return (item["seat"] in seats
+                and item["mission_idx"] is not None
+                and item["mission_idx"] == item["suggested_choice"] == item["entered_idx"]
+                and item["event_count"] == 1
+                and item["event_seat"] == 0
+                and item["screen"].get("current_mission") == item["hq_index"]
+                and item["screen"].get("next_mission_idx") is None
+                and item["screen"].get("awaiting_choice") is True
+                and item["mission_idx"] in (item["screen"].get("accessible") or []))
+
+    ok = bool(checked) and all(proved(item) for item in checked)
     detail = f"{len(checked)} recorded campaign choice(s): {checked}"
     return ok, detail, {"choices": checked}
 
@@ -1514,6 +1559,10 @@ class ScenarioRun:
         # Campaign walk evidence: one entry per host-authoritative choice, with
         # the game event read back from `/events` and the mission entered next.
         self.choices = []
+        # Mission indices whose direct game handoff has already been recorded,
+        # so the imperative walk can both prove the handoff and still play the
+        # mission the game entered without recording it twice.
+        self.handoff_indices = set()
         self.events_cursor = 0
         self.walk_last_idx = None
         # H40's staged mid-campaign rejoin: one row per fired `rejoin` fault.
@@ -2155,6 +2204,64 @@ class ScenarioRun:
         self.choices.append(choice)
         self.events.event("campaign_choice_observed", peer=host.name, choice=choice)
 
+    # ── direct game handoff (no map choice) ──────────────────────────────
+
+    def record_campaign_handoff(self, state, host, from_mission, to_mission, driver):
+        """Record the game's own handoff as an honest choice-proof entry.
+
+        A campaign with one accessible mission hands the party straight to the
+        next published mission: there is no Sherwood `awaiting_choice` and no
+        `campaign_choice` event to read back. The proof is the pair of live
+        indices the game published — never a guessed mission order — plus the
+        mission the seats are observed to enter afterwards. `kind` marks the
+        entry as a handoff so the oracle does not demand an event or an HQ map
+        screen the live game never produced.
+        """
+        facts = (state or {}).get("campaign") or {}
+        choice = {
+            "seat": host.seat,
+            "kind": "handoff",
+            "mission_idx": to_mission,
+            "suggested_choice": None,
+            "entered_idx": None,
+            "from_mission": from_mission,
+            "game_event_count": 0,
+            "game_event_seat": None,
+            "trace_cursor": len(self.trace),
+            "screen": {
+                "map": (state or {}).get("map"),
+                "current_mission": facts.get("current_mission"),
+                CAMPAIGN_HQ_KEY: facts.get(CAMPAIGN_HQ_KEY),
+                "next_mission_idx": facts.get("next_mission_idx"),
+                "awaiting_choice": facts.get("awaiting_choice"),
+                "accessible": facts.get("accessible_mission_indices"),
+            },
+        }
+        self.choices.append(choice)
+        self.last_fault_at = time.monotonic()
+        self.note_entered_missions()
+        self.events.event(f"{driver}_campaign_handoff", peer=host.name,
+                          from_mission=from_mission, to_mission=to_mission)
+        return choice
+
+    def direct_handoff_at(self, state, step, facts):
+        """Whether this decision is the game's direct handoff to a new mission.
+
+        Only a walk step that would otherwise end a mission qualifies, and only
+        when the published index actually moved off the one the driver last
+        acted on, no map choice is pending and no terminal page is up. Both
+        indices come from live facts; the driver never names a mission order.
+        """
+        index = facts.get("current_mission")
+        last = self.walk_last_idx
+        return (step["action"] == "end_mission"
+                and isinstance(index, int) and not isinstance(index, bool)
+                and isinstance(last, int) and not isinstance(last, bool)
+                and index != last and index not in self.handoff_indices
+                and facts.get("next_mission_idx") is None
+                and facts.get("awaiting_choice") is not True
+                and not (state or {}).get("presentation"))
+
     # ── declarative post-resolve campaign choice ───────────────────────
 
     def commit_declarative_choice(self):
@@ -2213,10 +2320,8 @@ class ScenarioRun:
             if (starting is not None and isinstance(index, int) and index != starting
                     and facts.get("next_mission_idx") is None
                     and not (state or {}).get("presentation")):
-                self.last_fault_at = time.monotonic()
-                self.note_entered_missions()
-                self.events.event("declarative_campaign_handoff", peer=host.name,
-                                  from_mission=starting, to_mission=index)
+                self.handoff_indices.add(index)
+                self.record_campaign_handoff(state, host, starting, index, "declarative")
                 return
             # No suggestion yet: the session is still ending the mission or
             # rebuilding Sherwood. Wait for the game's fact, never re-end.
@@ -2276,6 +2381,16 @@ class ScenarioRun:
                     f"after action {actions}")
             state, step = decision
             facts = state.get("campaign") or {}
+            # A one-accessible-mission campaign hands the party straight to the
+            # next mission after the debriefing: no map, no `awaiting_choice`,
+            # no `campaign_choice` event. Record the live from/to indices so
+            # `campaign-choice` stays observable, then leave the new mission
+            # untouched for the walk's own end step.
+            if self.direct_handoff_at(state, step, facts):
+                index = facts["current_mission"]
+                self.handoff_indices.add(index)
+                self.record_campaign_handoff(state, host, self.walk_last_idx, index, "walk")
+                continue
             self.events.event("campaign_walk_step", peer=host.name, action=step["action"],
                               frame=state.get("frame"), mission_idx=facts.get("current_mission"),
                               awaiting_choice=facts.get("awaiting_choice"))
@@ -2570,6 +2685,10 @@ class ScenarioRun:
                 index = facts.get("current_mission")
                 if (isinstance(index, int) and index > target
                         and facts.get("next_mission_idx") is None):
+                    if index not in self.handoff_indices:
+                        self.handoff_indices.add(index)
+                        self.record_campaign_handoff(
+                            state, host, self.walk_last_idx, index, "walk")
                     return index
                 if self.walk_decision_ready(state or {}, step):
                     decision = (state, step)
@@ -2580,6 +2699,12 @@ class ScenarioRun:
                     f"{self.id}: no resumed-walk decision within {BARRIER_DEADLINE_S}s "
                     f"after action {actions}")
             state, step = decision
+            facts = (state.get("campaign") or {})
+            if self.direct_handoff_at(state, step, facts):
+                index = facts["current_mission"]
+                self.handoff_indices.add(index)
+                self.record_campaign_handoff(state, host, self.walk_last_idx, index, "walk")
+                continue
             self.walk_act(state, step, host)
             self.walk_last_idx = ((state.get("campaign") or {}).get("current_mission"))
             self.last_fault_at = time.monotonic()

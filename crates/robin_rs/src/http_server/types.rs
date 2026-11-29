@@ -46,8 +46,14 @@ pub(crate) struct CampaignFacts {
     pub(crate) suggested_choice: Option<usize>,
     /// Whether the canonical H12 completion boundary has been crossed.
     pub(crate) complete: bool,
-    /// Size of the campaign's mission catalogue.
+    /// Size of the campaign's mission catalogue. Includes optional and
+    /// mutually exclusive missions a full H12 playthrough never enters, so
+    /// this is not the count a process proof may require the seats to enter.
     pub(crate) mission_count: usize,
+    /// Missions the game actually completed on this campaign path. This is
+    /// the count `mission(count_from_campaign=true)` must use: the walk stops
+    /// at the engine's H12 boundary, not at the end of the catalogue.
+    pub(crate) completed_mission_count: usize,
     /// Whether the game is on the HQ map waiting for a committed choice.
     pub(crate) awaiting_choice: bool,
 }

@@ -215,9 +215,13 @@ presentation kind is an explicit driver error. It adds a mode and two assertions
 to schema 5 rather than reinterpreting any earlier scenario: `campaign` says the host published
 `complete` from the engine's canonical boundary and a peer published no facts,
 and `campaign-choice` says each recorded choice equals both the suggestion and
-the mission entered next, with exactly one game event. `mission` may name
-`count_from_campaign: true` instead of `count`, taking the count from the game's
-own catalogue. The `--campaign-walk` flag restricts this suite to rows with a
+the mission entered next, with exactly one game event; a recorded direct
+handoff proves the pair of live indices and the entered mission instead of a
+choice map that never opened. `mission` may name `count_from_campaign: true`
+instead of `count`, taking the count from `campaign.completed_mission_count`
+— the missions the game actually completed — not from `campaign.mission_count`,
+which is the whole catalogue including optional and mutually exclusive entries
+a full H12 playthrough never enters. The `--campaign-walk` flag restricts this suite to rows with a
 `walk` binding; a full corpus run executes the same binding without the flag.
 
 `campaign-choice: {"peer": 0}` adds the same host-authoritative decision to a
@@ -226,8 +230,12 @@ pages, the driver waits for `/state.campaign.awaiting_choice` and commits only
 the game's `suggested_choice` with `CampaignSelectNextMission`; it never names
 a mission index or ends a mission twice. When the game hands the party straight
 to a different published mission (a campaign with one accessible mission opens
-no map), the step records that handoff instead of inventing a choice. The step
-is inherited through
+no map), the step records that handoff instead of inventing a choice. The
+imperative `walk: full-campaign` mode records the same direct handoff from the
+live from/to indices when the game skips the map, so H39/H40's `campaign-choice`
+stays observable without a hardcoded mission order. Live H36 evidence confirms
+the need: all 1389 host samples report `awaiting_choice: false` while the game
+hands off from mission 21 to mission 30. The step is inherited through
 `extends` (H36's children carry it) and cannot coexist with a `walk` binding,
 which already owns its own choices.
 

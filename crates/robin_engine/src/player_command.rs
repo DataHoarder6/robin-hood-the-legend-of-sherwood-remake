@@ -1237,15 +1237,6 @@ pub enum PlayerCommand {
         #[serde(default)]
         campaign_run_nonce: Option<u64>,
     },
-    /// Attach the host's achievement eligibility decision to the exact
-    /// campaign attempt appended by `ApplyQuitMissionUpdates`. Rides the
-    /// deterministic command stream so a late-input rollback replays the
-    /// same hashed mutation on every seat (D21 / #128).
-    AttestMissionAchievementResults {
-        key: crate::campaign_history::MissionAttemptKey,
-        policy: crate::achievement::AchievementUnlockPolicy,
-        context: crate::achievement::AchievementRunContext,
-    },
     /// Player confirmed the quit-mission popup.  Sets `quit_won`
     /// when the mission was already marked won (first-time-mission-
     /// won banner path) or `quit_interrupted` otherwise (normal
@@ -1548,6 +1539,16 @@ pub enum PlayerCommand {
     CampaignPurchaseSkill {
         character_idx: u16,
         node: crate::campaign::SkillNode,
+    },
+    /// Attach the host's achievement eligibility decision to the exact
+    /// campaign attempt appended by `ApplyQuitMissionUpdates`. Rides the
+    /// deterministic command stream so a late-input rollback replays the
+    /// same hashed mutation on every seat (D21 / #128). Appended last to
+    /// preserve every existing bitcode/wire variant index.
+    AttestMissionAchievementResults {
+        key: crate::campaign_history::MissionAttemptKey,
+        policy: crate::achievement::AchievementUnlockPolicy,
+        context: crate::achievement::AchievementRunContext,
     },
 }
 

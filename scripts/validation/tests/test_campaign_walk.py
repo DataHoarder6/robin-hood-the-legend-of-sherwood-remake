@@ -34,6 +34,7 @@ def campaign_facts(**overrides):
         "suggested_choice": None,
         "complete": False,
         "mission_count": 12,
+        "completed_mission_count": 3,
         "awaiting_choice": False,
         "sherwood_mission_idx": 0,
     }
@@ -217,12 +218,42 @@ class CampaignProofEvaluatorTest(unittest.TestCase):
         ok, _, _ = suite.evaluate_expectation(expectation, self.record(choices=[off_map]))
         self.assertFalse(ok)
 
-    def test_mission_count_comes_from_the_published_catalogue(self):
+    def test_a_recorded_direct_handoff_proves_campaign_choice_honestly(self):
+        expectation = {"assert": "campaign-choice", "peers": [0]}
+        handoff = {
+            "seat": 0, "kind": "handoff", "mission_idx": 30, "from_mission": 21,
+            "suggested_choice": None, "entered_idx": 30,
+            "game_event_count": 0, "game_event_seat": None,
+            "screen": {"map": "nottingham", "current_mission": 30,
+                       "sherwood_mission_idx": 21, "next_mission_idx": None,
+                       "awaiting_choice": False, "accessible": []},
+        }
+        ok, detail, _ = suite.evaluate_expectation(expectation,
+                                                   self.record(choices=[handoff]))
+        self.assertTrue(ok, detail)
+        # An invented order, a fabricated event, or an HQ screen that never
+        # published awaiting_choice cannot satisfy the handoff proof.
+        for field, bad in (("entered_idx", 31), ("from_mission", 30),
+                           ("game_event_count", 1), ("mission_idx", 31)):
+            broken = dict(handoff, **{field: bad})
+            ok, _, _ = suite.evaluate_expectation(expectation,
+                                                  self.record(choices=[broken]))
+            self.assertFalse(ok, field)
+        lying = dict(handoff, screen=dict(handoff["screen"], awaiting_choice=True))
+        ok, _, _ = suite.evaluate_expectation(expectation,
+                                              self.record(choices=[lying]))
+        self.assertFalse(ok)
+
+    def test_mission_count_comes_from_completed_missions_not_the_catalogue(self):
         expectation = {"assert": "mission", "peers": [0, 1], "count_from_campaign": True}
         record = self.record(mission_count=3)
+        # The catalogue has three entries, but the game completed only two:
+        # one mission is optional and never entered on this H12 path.
         record["trace"] = [
             ({"seat": seat, "role": "host" if seat == 0 else "client"},
-             {"map": name, "campaign": campaign_facts(current_mission=index, mission_count=3)
+             {"map": name,
+              "campaign": campaign_facts(current_mission=index, mission_count=3,
+                                         completed_mission_count=2)
               if seat == 0 else None})
             for seat in (0, 1)
             for index, name in enumerate(("sherwood", "leicester", "nottingham"))
@@ -230,8 +261,16 @@ class CampaignProofEvaluatorTest(unittest.TestCase):
         record["latest"] = {0: {"map": "nottingham"}, 1: {"map": "nottingham"}}
         ok, detail, observed = suite.evaluate_expectation(expectation, record)
         self.assertTrue(ok, detail)
-        self.assertEqual(observed["count"], 3)
-        self.assertEqual(observed["source"], "campaign.mission_count")
+        self.assertEqual(observed["count"], 2)
+        self.assertEqual(observed["source"], "campaign.completed_mission_count")
+        # A catalogue-only count must not silently stand in for the completed
+        # count: the row would then claim more missions than the game played.
+        absent = campaign_facts(current_mission=1, mission_count=3)
+        del absent["completed_mission_count"]
+        record["trace"] = [(peer, dict(sample, campaign=absent))
+                           for peer, sample in record["trace"]]
+        ok, _, _ = suite.evaluate_expectation(expectation, record)
+        self.assertFalse(ok)
 
 
 class H39BindingTest(unittest.TestCase):
@@ -547,6 +586,38 @@ class HashChainEvaluatorTest(unittest.TestCase):
         for later in (75, 100, 125):
             self.assertNotIn(f"desync at tick {later}", detail)
             self.assertNotIn(f"transition tick {later}", detail)
+
+    def test_a_desync_on_the_first_sample_is_attributed_not_dropped(self):
+        # A session cut/rejoin starts a fresh counter series. A desync already
+        # visible on that series' first sample has no earlier sample to compare
+        # against, but it must still name a disagreeing tick rather than be
+        # silently ignored.
+        trace = [hash_chain_sample(1, frame, compared=frame,
+                                   desync=1 if frame == 0 else 2,
+                                   generation=0 if frame < 75 else 75)
+                 for frame in (0, 25, 50, 75, 100, 125)]
+        record = {"trace": trace, "peers": [{"seat": 1, "role": "client"}],
+                  "texts": {}}
+        ok, detail, observed = suite.evaluate_expectation(self.expectation, record)
+        self.assertFalse(ok, detail)
+        self.assertEqual(observed["first_disagreeing_tick"], 0)
+        self.assertEqual(observed["unattributed_first_sample"], {1: [0]})
+        self.assertIn("first sample of a counter series", detail)
+        # A counter drop mid-run also starts a new series: the increase after
+        # the cut is attributed, not hidden behind the old cumulative value.
+        trace = [hash_chain_sample(1, frame, compared=frame,
+                                   desync=(0 if frame == 0 else
+                                           3 if frame == 25 else
+                                           0 if frame == 50 else
+                                           1 if frame == 75 else 1),
+                                   generation=0 if frame < 100 else 100)
+                 for frame in (0, 25, 50, 75, 100, 125)]
+        record["trace"] = trace
+        ok, detail, observed = suite.evaluate_expectation(self.expectation, record)
+        self.assertFalse(ok, detail)
+        self.assertEqual(observed["first_disagreeing_tick"], 25)
+        self.assertIn("desync at tick 75", detail)
+        self.assertEqual(observed["unattributed_first_sample"], {})
 
     def test_a_wide_step_with_enough_frame_advance_is_tolerated(self):
         # The cadence tolerance already used by `hash_cadence`: a step wider
@@ -1088,6 +1159,7 @@ class DeclarativeCampaignChoiceTest(unittest.TestCase):
         run.expanded = {"campaign-choice": {"peer": 0}}
         run.resolves, run.terminal_pending, run.faults = [], [], []
         run.walk_last_idx, run.choices, run.trace = None, [], []
+        run.handoff_indices = set()
         run.events_cursor = 0
         run.note_entered_missions = mock.Mock()
         run.dispatch_faults = mock.Mock()
@@ -1112,6 +1184,34 @@ class DeclarativeCampaignChoiceTest(unittest.TestCase):
                                   {"CampaignSelectNextMission": {"mission_idx": 5}})])
         self.assertEqual(run.choices[0]["suggested_choice"], 5)
         self.assertEqual(run.choices[0]["mission_idx"], 5)
+
+    def test_the_imperative_walk_records_a_direct_handoff_without_a_command(self):
+        """H39/H40's walk must make a no-map handoff observable to campaign-choice."""
+        facts = campaign_facts(current_mission=30, awaiting_choice=False,
+                               suggested_choice=None, sherwood_mission_idx=21)
+        sample = state(facts, map="nottingham", frame=200)
+        run, host, posts = self.driver(sample)
+        run.expanded = {"walk": "full-campaign"}
+        run.walk_last_idx = 21
+        run.trace = [({"seat": 0, "role": "host"}, sample)]
+        step = suite.campaign_walk_step(sample, "won")
+        self.assertEqual(step["action"], "end_mission")
+        self.assertTrue(run.direct_handoff_at(sample, step, facts))
+        run.handoff_indices.add(30)
+        run.record_campaign_handoff(sample, host, 21, 30, "walk")
+        self.assertEqual(posts, [])
+        self.assertEqual(run.choices[0]["kind"], "handoff")
+        self.assertEqual(run.choices[0]["mission_idx"], 30)
+        self.assertEqual(run.choices[0]["from_mission"], 21)
+        self.assertFalse(run.direct_handoff_at(sample, step, facts))
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("walk_campaign_handoff", names)
+        record = {"campaign_choices": run.choices, "trace": [], "latest": {},
+                  "texts": {}, "peers": [{"seat": 0, "role": "host"}]}
+        ok, detail, _ = suite.evaluate_expectation(
+            {"assert": "campaign-choice", "peers": [0]},
+            dict(record, campaign_choices=[dict(run.choices[0], entered_idx=30)]))
+        self.assertTrue(ok, detail)
 
     def test_a_game_handoff_without_a_choice_satisfies_the_step(self):
         """A campaign with one accessible mission may not open a choice map."""

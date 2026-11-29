@@ -190,6 +190,14 @@ fn campaign_state(
         suggested_choice,
         complete,
         mission_count: campaign.missions.len(),
+        // H12 ends the campaign before the whole catalogue (optional and
+        // mutually exclusive missions are never entered), so the proof is
+        // checked against what the game actually completed, not catalogue size.
+        completed_mission_count: campaign
+            .missions
+            .iter()
+            .filter(|mission| mission.status == robin_engine::mission::MissionStatus::Won)
+            .count(),
         awaiting_choice,
     };
     Some(serde_json::to_value(facts).expect("campaign facts serialize"))
@@ -893,6 +901,7 @@ mod tests {
             "suggested_choice": null,
             "complete": false,
             "mission_count": 1,
+            "completed_mission_count": 0,
             "awaiting_choice": false,
             "sherwood_mission_idx": 0,
         })
@@ -1104,6 +1113,7 @@ mod tests {
                 "suggested_choice": 1,
                 "complete": false,
                 "mission_count": 3,
+                "completed_mission_count": 0,
                 "awaiting_choice": true,
                 "sherwood_mission_idx": 0,
             })

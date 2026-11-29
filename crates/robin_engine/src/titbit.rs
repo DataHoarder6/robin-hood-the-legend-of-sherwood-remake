@@ -750,24 +750,6 @@ impl TitbitManager {
             .sort_by(|a, b| display_order_cmp(a.display_order, b.display_order));
     }
 
-    /// Advance the manager's frame-driven display clocks without running the
-    /// full titbit update. Used on a frozen (already-terminated) mission frame:
-    /// the display phase is part of the deterministic state hash, so it must
-    /// stay a function of the absolute frame rather than freeze at the frame
-    /// the terminal command happened to arrive (D21 / #128).
-    pub fn advance_display_clocks(&mut self) {
-        if self.blink_counter == 0 {
-            self.blink_counter = TIME_BLINK_ON;
-        } else {
-            self.blink_counter -= 1;
-        }
-        self.dotted_start += 1.0;
-        if self.dotted_start > DISTANCE_DOT {
-            self.dotted_start -= DISTANCE_DOT;
-        }
-        self.current_index = 0;
-    }
-
     /// Per-frame update: advance animations, expire finished titbits.
     ///
     /// Callbacks supply entity queries:
