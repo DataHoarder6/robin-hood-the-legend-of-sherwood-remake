@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "netProtocol": 76,
+  "netProtocol": 77,
   "replaySchema": 81,
   "ticketSchema": 4,
   "joinCodePrefix": "rhmp3-",

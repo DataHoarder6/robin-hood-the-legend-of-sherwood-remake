@@ -3104,3 +3104,13 @@ Evidence, the strings and the ids are in
   barrier evicts and auto-resumes past a peer that never does, so one frozen
   install cannot hold the session. P is reserved for this toggle and Esc keeps
   its local menu: that menu still cannot stop a shared clock.
+
+- **Signed matchmaking announcements.** A host signs every lobby announcement
+  and start signal with the persistent game identity key whose public half is
+  the advertised endpoint id. Peers verify that signature against the id in
+  the listing before the game ever appears in the browser: unsigned, altered,
+  or wrong-key announcements are dropped with a warning, so a gossip peer can
+  neither advertise a game under another endpoint nor redirect a joined seat's
+  connect address. The signature binds the mission, rules, player count, host
+  content and network protocol version as well as the id. The wire protocol
+  moves to version 77; older clients cannot join a newer session.

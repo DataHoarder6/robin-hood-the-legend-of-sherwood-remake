@@ -14,9 +14,11 @@
 //! configuration is ever exchanged.
 
 use super::MultiplayerError;
+use ed25519_dalek::Signer as _;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, endpoint::presets};
 #[cfg(not(target_arch = "wasm32"))]
 use iroh::{RelayMode, RelayUrl};
+use robin_run_protocol::Signature64;
 
 /// ALPN for game-session connections (`--server` / `--connect`).
 pub const GAME_ALPN: &[u8] = b"robinhood/game/0";
@@ -33,6 +35,17 @@ pub fn game_secret_key() -> Result<SecretKey, MultiplayerError> {
 #[cfg(not(target_arch = "wasm32"))]
 fn secret_key_from_seed(seed: [u8; 32]) -> SecretKey {
     SecretKey::from_bytes(&seed)
+}
+
+/// Sign an already domain-separated claim with a game identity key.
+///
+/// Iroh's secret key is the raw Ed25519 seed of the durable install identity
+/// (see the native test below), so the signature verifies with the public key
+/// carried by the same key's [`EndpointId`]. This is what lets a peer check an
+/// advertised game id without any out-of-band key exchange.
+pub fn sign_game_identity_claim(key: &SecretKey, claim: &[u8]) -> Signature64 {
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&key.to_bytes());
+    Signature64::from_bytes(signing_key.sign(claim).to_bytes())
 }
 
 /// The joining client's durable transport key, domain-separated from the
@@ -175,6 +188,29 @@ mod tests {
         assert_eq!(
             key.public().as_bytes(),
             signing_key.verifying_key().as_bytes()
+        );
+    }
+
+    #[test]
+    fn game_identity_claim_verifies_under_the_advertised_endpoint_id() {
+        let key = secret_key_from_seed([0x11; 32]);
+        let claim = b"domain separated matchmaking claim";
+        let signature = sign_game_identity_claim(&key, claim);
+        let endpoint = key.public();
+        let public = robin_run_protocol::PublicKey32::from_bytes(*endpoint.as_bytes());
+        assert!(
+            robin_run_protocol::authentication::verify_ed25519_strict_typed(
+                &public, &signature, claim,
+            )
+            .is_ok()
+        );
+        assert!(
+            robin_run_protocol::authentication::verify_ed25519_strict_typed(
+                &public,
+                &signature,
+                b"other claim",
+            )
+            .is_err()
         );
     }
 

@@ -14,10 +14,20 @@
 //! actual game session through the normal `--server` / `--connect`
 //! path against the host's game endpoint id.
 //!
-//! TODO: announcements are unauthenticated — any peer could announce
-//! a game under another host's endpoint id.  Sign announcements with
-//! the game identity key if this ever matters.
+//! Hosts sign each announcement and start signal with the durable game
+//! identity key whose public half is the advertised endpoint id. Peers verify
+//! that signature against the id in the listing, so a gossip peer cannot
+//! publish a game under, or redirect a joined seat to, another endpoint.
+//! Join/Leave remain unauthenticated presence hints — TODO: sign them with the
+//! joining key if a peer faking a seat request ever matters.
 
+#[cfg(not(target_arch = "wasm32"))]
+use iroh::EndpointId;
+#[cfg(not(target_arch = "wasm32"))]
+use robin_run_protocol::{
+    CanonicalError, PublicKey32, Signature64, authentication::verify_ed25519_strict_typed,
+    canonical::domain_separated_bytes,
+};
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{Receiver, Sender};
@@ -107,8 +117,12 @@ fn default_expected_players() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum TopicMsg {
-    /// Host: my game exists, in this state, with this many players.
-    Announce { game: GameListing },
+    /// Host: my game exists, in this state, with this many players. The
+    /// signature is by the key whose public half is `game.id`.
+    Announce {
+        game: GameListing,
+        signature: Signature64,
+    },
     /// Joiner: I want a seat in this game (repeated while waiting).
     Join {
         game_id: String,
@@ -123,8 +137,13 @@ enum TopicMsg {
         #[serde(default)]
         peer_id: String,
     },
-    /// Host: the game starts — connect and be ready at `start_at`.
-    Start { game: JoinedGame },
+    /// Host: the game starts — connect and be ready at `start_at`. Signed by
+    /// the key named by `game.game_id` so the connect address cannot be
+    /// redirected by another peer.
+    Start {
+        game: JoinedGame,
+        signature: Signature64,
+    },
 }
 
 /// Each refresh must have a distinct content hash: gossip suppresses repeated
@@ -149,6 +168,142 @@ fn encode_topic_broadcast(message: &TopicMsg) -> Result<Vec<u8>, serde_json::Err
         message: message.clone(),
         nonce: rand::random(),
     })
+}
+
+// Separate domains keep a valid announcement signature from being reused as a
+// start signal (or vice versa). Both end in the NUL `domain_separated_bytes`
+// requires, and both bind the network protocol so a signature from a client on
+// another protocol cannot be replayed into this version's lobby.
+#[cfg(not(target_arch = "wasm32"))]
+const ANNOUNCEMENT_DOMAIN: &[u8] = b"robinhood/matchmaking/announcement/v1\0";
+#[cfg(not(target_arch = "wasm32"))]
+const START_DOMAIN: &[u8] = b"robinhood/matchmaking/start/v1\0";
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Serialize)]
+struct AnnouncementClaim<'a> {
+    net_protocol: u32,
+    game: &'a GameListing,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Serialize)]
+struct StartClaim<'a> {
+    net_protocol: u32,
+    game: &'a JoinedGame,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn announcement_bytes(game: &GameListing) -> Result<Vec<u8>, CanonicalError> {
+    domain_separated_bytes(
+        ANNOUNCEMENT_DOMAIN,
+        &AnnouncementClaim {
+            net_protocol: robin_engine::multiplayer::NET_PROTOCOL_VERSION,
+            game,
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_bytes(game: &JoinedGame) -> Result<Vec<u8>, CanonicalError> {
+    domain_separated_bytes(
+        START_DOMAIN,
+        &StartClaim {
+            net_protocol: robin_engine::multiplayer::NET_PROTOCOL_VERSION,
+            game,
+        },
+    )
+}
+
+/// Sign a claim with a supplied game identity key. Production signs with the
+/// install's durable key; tests pass generated keys to model other endpoints.
+#[cfg(not(target_arch = "wasm32"))]
+fn sign_announcement_with(
+    game: &GameListing,
+    key: &iroh::SecretKey,
+) -> Result<Signature64, CanonicalError> {
+    Ok(super::identity::sign_game_identity_claim(
+        key,
+        &announcement_bytes(game)?,
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sign_start_with(
+    game: &JoinedGame,
+    key: &iroh::SecretKey,
+) -> Result<Signature64, CanonicalError> {
+    Ok(super::identity::sign_game_identity_claim(
+        key,
+        &start_bytes(game)?,
+    ))
+}
+
+/// Build a signed announcement. An identity that cannot sign is an error: an
+/// unsigned listing would be rejected by every peer, so never send one.
+#[cfg(not(target_arch = "wasm32"))]
+fn signed_announcement(game: &GameListing) -> Result<TopicMsg, String> {
+    let key = super::identity::game_secret_key().map_err(|error| error.to_string())?;
+    let signature = sign_announcement_with(game, &key)
+        .map_err(|error| format!("canonical announcement bytes: {error}"))?;
+    Ok(TopicMsg::Announce {
+        game: game.clone(),
+        signature,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn signed_start(game: &JoinedGame) -> Result<TopicMsg, String> {
+    let key = super::identity::game_secret_key().map_err(|error| error.to_string())?;
+    let signature =
+        sign_start_with(game, &key).map_err(|error| format!("canonical start bytes: {error}"))?;
+    Ok(TopicMsg::Start {
+        game: game.clone(),
+        signature,
+    })
+}
+
+/// The advertised id *is* the signing key's public half. A signature that
+/// verifies under a different key is a forgery, even if every other field is
+/// copied from a genuine listing.
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_announcement(game: &GameListing, signature: &Signature64) -> Result<(), String> {
+    let endpoint = game
+        .id
+        .parse::<EndpointId>()
+        .map_err(|error| format!("invalid advertised endpoint id `{}`: {error}", game.id))?;
+    let key = PublicKey32::from_bytes(*endpoint.as_bytes());
+    let claim = announcement_bytes(game)
+        .map_err(|error| format!("canonical announcement bytes: {error}"))?;
+    verify_ed25519_strict_typed(&key, signature, &claim)
+        .map_err(|error| format!("announcement signature for `{}`: {error}", game.id))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_start(game: &JoinedGame, signature: &Signature64) -> Result<(), String> {
+    let endpoint = game
+        .game_id
+        .parse::<EndpointId>()
+        .map_err(|error| format!("invalid start game endpoint id `{}`: {error}", game.game_id))?;
+    let key = PublicKey32::from_bytes(*endpoint.as_bytes());
+    let claim = start_bytes(game).map_err(|error| format!("canonical start bytes: {error}"))?;
+    verify_ed25519_strict_typed(&key, signature, &claim)
+        .map_err(|error| format!("start signature for `{}`: {error}", game.game_id))
+}
+
+/// Decode a gossip payload and authenticate every signed message before any
+/// of it can enter the worker's soft state. Unsigned, altered and
+/// wrong-key messages are refused here, not merely hidden in the UI.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_verified_topic_msg(bytes: &[u8]) -> Result<TopicMsg, String> {
+    let message: TopicMsg = serde_json::from_slice(bytes)
+        .map_err(|error| format!("decode matchmaking message: {error}"))?;
+    match &message {
+        TopicMsg::Announce { game, signature } => verify_announcement(game, signature)?,
+        TopicMsg::Start { game, signature } => verify_start(game, signature)?,
+        TopicMsg::Join { .. } | TopicMsg::Leave { .. } => {}
+    }
+    Ok(message)
 }
 
 #[derive(Debug, Clone)]
@@ -563,13 +718,34 @@ mod native {
             }
         }
 
+        /// Sign and broadcast a host announcement. A key that cannot sign is
+        /// reported instead of silently emitting a listing no peer will trust.
+        async fn announce(&self, game: &GameListing) {
+            match signed_announcement(game) {
+                Ok(message) => self.broadcast(&message).await,
+                Err(error) => {
+                    tracing::error!("sign matchmaking announcement: {error}");
+                    let _ = self.events.send(MatchmakingEvent::Error(error));
+                }
+            }
+        }
+
+        /// Sign and broadcast the start signal: its connect address is the
+        /// endpoint id the verified announcement already advertised.
+        async fn start_signal(&self, game: &JoinedGame) {
+            match signed_start(game) {
+                Ok(message) => self.broadcast(&message).await,
+                Err(error) => tracing::error!("sign matchmaking start signal: {error}"),
+            }
+        }
+
         async fn handle_gossip_event(&mut self, event: iroh_gossip::api::Event) {
             use iroh_gossip::api::Event;
             match event {
-                Event::Received(msg) => match serde_json::from_slice::<TopicMsg>(&msg.content) {
+                Event::Received(msg) => match decode_verified_topic_msg(&msg.content) {
                     Ok(msg) => self.handle_topic_msg(msg),
                     Err(e) => {
-                        tracing::debug!("undecodable matchmaking message: {e}");
+                        tracing::warn!("rejected matchmaking message: {e}");
                     }
                 },
                 Event::NeighborUp(_) => {
@@ -594,7 +770,7 @@ mod native {
 
         fn handle_topic_msg(&mut self, msg: TopicMsg) {
             match msg {
-                TopicMsg::Announce { game } => {
+                TopicMsg::Announce { game, signature: _ } => {
                     if !listing_is_launchable(&game) {
                         return;
                     }
@@ -655,7 +831,7 @@ mod native {
                         joiners.remove(&joiner_id);
                     }
                 }
-                TopicMsg::Start { game } => {
+                TopicMsg::Start { game, signature: _ } => {
                     if let Role::Joined { game_id } = &self.role
                         && *game_id == game.game_id
                     {
@@ -674,8 +850,7 @@ mod native {
                     {
                         game.coop = rules;
                         let game = game.clone();
-                        self.broadcast(&TopicMsg::Announce { game: game.clone() })
-                            .await;
+                        self.announce(&game).await;
                         let _ = self.events.send(MatchmakingEvent::GameUpdated(game));
                     }
                 }
@@ -709,8 +884,7 @@ mod native {
                         start_requested: None,
                         started: None,
                     };
-                    self.broadcast(&TopicMsg::Announce { game: game.clone() })
-                        .await;
+                    self.announce(&game).await;
                     self.last_broadcast = Instant::now();
                     let _ = self.events.send(MatchmakingEvent::Created(game));
                 }
@@ -811,12 +985,9 @@ mod native {
                     // (gossip is fire-and-forget); the periodic
                     // started-state Announce is the fallback path.
                     for _ in 0..3 {
-                        self.broadcast(&TopicMsg::Start {
-                            game: joined.clone(),
-                        })
-                        .await;
+                        self.start_signal(&joined).await;
                     }
-                    self.broadcast(&TopicMsg::Announce { game: announce }).await;
+                    self.announce(&announce).await;
                     self.last_broadcast = Instant::now();
                     let _ = self.events.send(MatchmakingEvent::Started(joined));
                 }
@@ -866,11 +1037,20 @@ mod native {
                                 .events
                                 .send(MatchmakingEvent::GameUpdated(game.clone()));
                         }
-                        outgoing.push(TopicMsg::Announce { game: game.clone() });
+                        match signed_announcement(game) {
+                            Ok(message) => outgoing.push(message),
+                            Err(error) => {
+                                tracing::error!("sign matchmaking announcement: {error}");
+                                let _ = self.events.send(MatchmakingEvent::Error(error));
+                            }
+                        }
                         if let Some(joined) = started {
-                            outgoing.push(TopicMsg::Start {
-                                game: joined.clone(),
-                            });
+                            match signed_start(joined) {
+                                Ok(message) => outgoing.push(message),
+                                Err(error) => {
+                                    tracing::error!("sign matchmaking start signal: {error}");
+                                }
+                            }
                         }
                     }
                     Role::Joined { game_id } => {
@@ -1087,29 +1267,170 @@ mod tests {
 
     #[test]
     fn topic_messages_roundtrip_json() {
-        let listing = GameListing {
-            coop: Default::default(),
-            id: "abc".into(),
-            mission_id: 3,
-            mission_name: "Dem_Lei_MP".into(),
-            host_content: None,
-            host: "robin".into(),
-            players: 2,
-            max_players: 5,
-            state: "waiting".into(),
-            start_at_epoch_ms: None,
-        };
+        let key = signing_key(0x21);
+        let listing = listing_advertising(&key);
         let announce = TopicMsg::Announce {
             game: listing.clone(),
+            signature: sign_listing(&listing, &key),
         };
         let bytes = serde_json::to_vec(&announce).expect("encode");
-        match serde_json::from_slice::<TopicMsg>(&bytes).expect("decode") {
-            TopicMsg::Announce { game } => {
+        match verified_decode(&bytes).expect("decode") {
+            TopicMsg::Announce { game, .. } => {
                 assert_eq!(game.id, listing.id);
-                assert_eq!(game.players, 2);
+                assert_eq!(game.players, 1);
             }
             other => panic!("wrong variant {other:?}"),
         }
+    }
+
+    // The advertised endpoint id is the host's durable game identity. These
+    // fixtures exercise the claim that no peer can publish or redirect a game
+    // under an endpoint whose key it does not hold.
+    fn signing_key(byte: u8) -> iroh::SecretKey {
+        iroh::SecretKey::from_bytes(&[byte; 32])
+    }
+
+    fn listing_advertising(key: &iroh::SecretKey) -> GameListing {
+        GameListing {
+            coop: Default::default(),
+            id: key.public().to_string(),
+            mission_id: 7,
+            mission_name: "Dem_Lei_MP".into(),
+            host_content: None,
+            host: "honest host".into(),
+            players: 1,
+            max_players: 5,
+            state: "waiting".into(),
+            start_at_epoch_ms: None,
+        }
+    }
+
+    fn sign_listing(game: &GameListing, key: &iroh::SecretKey) -> robin_run_protocol::Signature64 {
+        super::sign_announcement_with(game, key).expect("sign test listing")
+    }
+
+    fn joined_for(game: &GameListing) -> JoinedGame {
+        JoinedGame {
+            coop: game.coop.clone(),
+            game_id: game.id.clone(),
+            mission_id: game.mission_id,
+            mission_name: game.mission_name.clone(),
+            host_content: game.host_content.clone(),
+            connect_addr: game.id.clone(),
+            expected_players: game.players,
+            start_at_epoch_ms: game.start_at_epoch_ms,
+        }
+    }
+
+    fn sign_joined(joined: &JoinedGame, key: &iroh::SecretKey) -> robin_run_protocol::Signature64 {
+        super::sign_start_with(joined, key).expect("sign test start")
+    }
+
+    fn verified_decode(bytes: &[u8]) -> Result<TopicMsg, String> {
+        super::decode_verified_topic_msg(bytes)
+    }
+
+    #[test]
+    fn honest_announcement_is_accepted_when_signature_matches_advertised_id() {
+        let key = signing_key(1);
+        let game = listing_advertising(&key);
+        let signature = sign_listing(&game, &key);
+        let bytes = encode_topic_broadcast(&TopicMsg::Announce {
+            game: game.clone(),
+            signature,
+        })
+        .expect("encode");
+        match verified_decode(&bytes).expect("honest announcement passes verification") {
+            TopicMsg::Announce {
+                game: decoded,
+                signature: decoded_signature,
+            } => {
+                assert_eq!(decoded.id, game.id);
+                assert_eq!(decoded_signature, signature);
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+    }
+
+    #[test]
+    fn forged_announcement_under_another_endpoint_id_is_rejected() {
+        let host = signing_key(1);
+        let victim = signing_key(2);
+        let game = listing_advertising(&host);
+        let signature = sign_listing(&game, &host);
+        let mut forged = game;
+        forged.id = victim.public().to_string();
+        let bytes = encode_topic_broadcast(&TopicMsg::Announce {
+            game: forged,
+            signature,
+        })
+        .expect("encode");
+        let error = verified_decode(&bytes).expect_err("listing signed by another key must fail");
+        assert!(
+            error.contains("signature"),
+            "expected a signature failure, got {error}"
+        );
+    }
+
+    #[test]
+    fn announcement_signature_binds_every_advertised_field() {
+        let key = signing_key(3);
+        let game = listing_advertising(&key);
+        let signature = sign_listing(&game, &key);
+        for mutate in [
+            |g: &mut GameListing| g.mission_id += 1,
+            |g: &mut GameListing| g.players += 1,
+            |g: &mut GameListing| g.state = "started".into(),
+            |g: &mut GameListing| g.host.push('!'),
+            |g: &mut GameListing| g.start_at_epoch_ms = Some(1),
+        ] {
+            let mut altered = game.clone();
+            mutate(&mut altered);
+            let bytes = encode_topic_broadcast(&TopicMsg::Announce {
+                game: altered,
+                signature,
+            })
+            .expect("encode");
+            assert!(
+                verified_decode(&bytes).is_err(),
+                "altered listing was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn unsigned_announcement_is_rejected() {
+        let key = signing_key(4);
+        let game = listing_advertising(&key);
+        let mut value = serde_json::to_value(&TopicMsg::Announce {
+            game: game.clone(),
+            signature: sign_listing(&game, &key),
+        })
+        .expect("json");
+        value.as_object_mut().expect("object").remove("signature");
+        let bytes = serde_json::to_vec(&value).expect("encode");
+        assert!(
+            verified_decode(&bytes).is_err(),
+            "unsigned listing was accepted"
+        );
+    }
+
+    #[test]
+    fn forged_start_cannot_redirect_a_joined_game() {
+        let host = signing_key(5);
+        let victim = signing_key(6);
+        let mut joined = joined_for(&listing_advertising(&host));
+        let signature = sign_joined(&joined, &host);
+        joined.connect_addr = victim.public().to_string();
+        let bytes = encode_topic_broadcast(&TopicMsg::Start {
+            game: joined,
+            signature,
+        })
+        .expect("encode");
+        assert!(
+            verified_decode(&bytes).is_err(),
+            "a start signal redirecting a joined game was accepted"
+        );
     }
 
     #[test]

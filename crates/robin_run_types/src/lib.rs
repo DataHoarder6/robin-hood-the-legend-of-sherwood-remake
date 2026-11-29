@@ -187,7 +187,9 @@ pub const REPLAY_SCHEMA_VERSION: u32 = 81;
 /// in peer snapshots and the deterministic command stream.
 /// Protocol 75 carries the host-authoritative cooperative-pause decision and
 /// the seat acknowledgements that bound its barrier.
-pub const NET_PROTOCOL_VERSION: u32 = 76;
+/// Protocol 77 signs matchmaking announcements and start signals with the
+/// host's game identity key; unsigned or wrong-key listings are ignored.
+pub const NET_PROTOCOL_VERSION: u32 = 77;
 
 pub use artifact::ArtifactRefV1;
 pub use canonical::{
