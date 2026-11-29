@@ -3688,3 +3688,183 @@ fn missing_waypoint_script_is_a_recoverable_content_error() {
     assert!(error.contains("path 0, wp 0"));
     assert!(error.contains("matching level and script files"));
 }
+
+/// D21 / #128: the host stalls on `LeaveMissionNow` while a predicting seat
+/// runs ahead, so several replicated inputs arrive together and are spliced
+/// into earlier frames by one rollback. Frame 50's hash comparison is
+/// invalidated by that chain, and frame 75 is where the seats used to
+/// disagree. This pins the engine side of that shape: a host whose commands
+/// land at their target frames and a seat that predicts past them and then
+/// replays the corrected journal must reach the same full `EngineInner`
+/// state hash at the comparison frame. The process-row precondition — never
+/// *posting* a replicated command while the cursors are apart — is owned by
+/// `scripts/validation/multiplayer_e2e.py::ScenarioRun::wait_for_cursors`.
+#[test]
+fn leave_echo_converges_after_batched_late_inputs_at_the_comparison_frame() {
+    use crate::coordinates::MapPoint;
+    use crate::player_command::{PlayerId, PlayerInput};
+    use crate::sim_timeline::{CommandJournal, SimSnapshot, replay_journal_to_frame};
+
+    let (mut base, assets) = frame_api_fixture();
+    for _ in 0..41 {
+        base.advance_frame(&assets, SimulationFrameInput::default())
+            .expect("advance to checkpoint");
+    }
+    let checkpoint = SimSnapshot::new(41, &base);
+
+    // Five orientation echoes plus the lock toggle and the replicated leave
+    // decision, all stamped at the frames the stalled host would have sent
+    // them. The predicting seat has already consumed frames 42..51 when the
+    // batch arrives.
+    let mut commands: Vec<(u32, PlayerInput)> = Vec::new();
+    for frame in 42..=47 {
+        commands.push((
+            frame,
+            PlayerInput::new(
+                PlayerId::HOST,
+                PlayerCommand::PerformOrientation {
+                    mouse_map: MapPoint::new(673.0 + frame as f32, 2162.0),
+                },
+            ),
+        ));
+    }
+    commands.push((45, PlayerInput::host(PlayerCommand::SetLockAlt(true))));
+    commands.push((46, PlayerInput::host(PlayerCommand::QuitMissionRequested)));
+
+    let mut forward = base.clone();
+    let mut by_frame: std::collections::BTreeMap<u32, Vec<PlayerInput>> =
+        std::collections::BTreeMap::new();
+    for (frame, input) in &commands {
+        by_frame.entry(*frame).or_default().push(input.clone());
+    }
+    for frame in 42..=75 {
+        let inputs = by_frame.remove(&frame).unwrap_or_default();
+        forward
+            .advance_frame(&assets, SimulationFrameInput::from_player_inputs(inputs))
+            .expect("forward frame");
+    }
+
+    let mut journal = CommandJournal::default();
+    for frame in 41..=75 {
+        journal.record_frame(frame, SimulationFrameInput::default());
+    }
+    for (frame, input) in commands {
+        assert!(journal.append_input(frame, input));
+    }
+    let (restored, _) = replay_journal_to_frame(checkpoint, &assets, 75, &journal)
+        .expect("replay corrected journal");
+    let forward_hash = crate::replay::state_hash(&forward);
+    let replayed_hash = crate::replay::state_hash(&restored.engine);
+    assert_eq!(
+        forward_hash, replayed_hash,
+        "a batched late leave echo must not desync the comparison frame \
+         (forward={forward_hash:016x}, replayed={replayed_hash:016x})"
+    );
+}
+
+/// D24 / #110: after the mission-1 to mission-2 generation handoff the two
+/// seats both publish `PerformOrientation` every frame. The first desync in
+/// the evidence follows a one-frame rollback at absolute frame 175, and the
+/// per-field diff showed the divergence in sequence/order allocation rather
+/// than campaign or achievement state. This is the named engine regression
+/// the row requires: two seats' replicated orientation commands applied at
+/// their target frame on one engine and a frame late on the other must still
+/// reach the same full state hash at frame 175. An earlier single-PC version
+/// was green, so this keeps both seats and both players' command stream;
+/// the remaining process-level claim still needs H36's gated evidence.
+#[test]
+fn two_seat_orientation_late_rewind_matches_at_frame_175() {
+    use crate::coordinates::MapPoint;
+    use crate::element::{ActorPc, Entity, PcData};
+    use crate::player_command::{PlayerId, PlayerInput};
+    use crate::profiles::Action;
+
+    fn fixture() -> (Engine, LevelAssets) {
+        let (mut engine, mut assets) = frame_api_fixture();
+        let profiles = std::sync::Arc::make_mut(&mut assets.profile_manager);
+        profiles
+            .characters
+            .push(crate::profiles::CharacterProfile::default());
+        profiles
+            .characters
+            .push(crate::profiles::CharacterProfile::default());
+        while engine.inner.players.seats.len() < 2 {
+            engine
+                .inner
+                .players
+                .seats
+                .push(crate::engine::SeatState::default());
+        }
+        for seat in 0..2 {
+            let pc = engine.inner.add_test_entity(Entity::Pc(ActorPc {
+                element: Default::default(),
+                actor: Default::default(),
+                human: Default::default(),
+                pc: PcData::default(),
+            }));
+            engine.inner.world.pc_ids.push(pc);
+            engine.inner.players.seats[seat].selection.push(pc);
+            engine.inner.players.seats[seat].selected_action = Action::Bow;
+        }
+        engine.finish_mission_bootstrap(MissionBootstrapCompletion::StartClock);
+        (engine, assets)
+    }
+
+    const TARGET: u32 = 175;
+    let commands: Vec<(u32, PlayerInput)> = (0..2)
+        .map(|seat| {
+            (
+                TARGET,
+                PlayerInput::new(
+                    PlayerId(seat),
+                    PlayerCommand::PerformOrientation {
+                        mouse_map: MapPoint::new(673.0 + seat as f32, 2162.0),
+                    },
+                ),
+            )
+        })
+        .collect();
+    let (mut forward, assets) = fixture();
+    let (mut replayed, _) = fixture();
+    for _ in 0..TARGET - 1 {
+        forward
+            .advance_frame(&assets, SimulationFrameInput::default())
+            .expect("forward frame before orientation");
+        replayed
+            .advance_frame(&assets, SimulationFrameInput::default())
+            .expect("replay frame before orientation");
+    }
+    forward
+        .advance_frame(
+            &assets,
+            SimulationFrameInput::from_player_inputs(
+                commands.iter().map(|(_, c)| c.clone()).collect(),
+            ),
+        )
+        .expect("host applies both orientation commands at the target frame");
+    replayed
+        .advance_frame(&assets, SimulationFrameInput::default())
+        .expect("predicting seat's frame before the late echoes");
+    replayed
+        .advance_frame(
+            &assets,
+            SimulationFrameInput::from_player_inputs(
+                commands.into_iter().map(|(_, c)| c).collect(),
+            ),
+        )
+        .expect("predicting seat replays both echoes a frame late");
+    // The forward seat has applied the command at 175 and stopped; the
+    // predicting seat consumed frame 176 before replaying it. Advance the
+    // forward tick once more so both hashes name the same absolute frame.
+    forward
+        .advance_frame(&assets, SimulationFrameInput::default())
+        .expect("forward seat's matching frame 176");
+
+    let forward_hash = crate::replay::state_hash(&forward);
+    let replayed_hash = crate::replay::state_hash(&replayed);
+    assert_eq!(
+        forward_hash, replayed_hash,
+        "two seats' late orientation echoes must not desync at frame 175 \
+         (forward={forward_hash:016x}, replayed={replayed_hash:016x})"
+    );
+}

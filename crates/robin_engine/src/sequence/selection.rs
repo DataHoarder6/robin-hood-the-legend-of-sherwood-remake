@@ -385,6 +385,17 @@ impl SequenceManager {
     /// seat back at the forward tick's allocator state; the shared
     /// `launch_element` path is then deterministic on both seats and each
     /// reclaimed fallback is re-homed with its state intact.
+    ///
+    /// TODO(D24): a PC busy with a real order has no target-frame `Wait`, so
+    /// no anchor is found and the late launch keeps fresh ids. The frame-175
+    /// process diff saw sequence/order churn, but the named engine regression
+    /// `two_seat_orientation_late_rewind_matches_at_frame_175` is green when
+    /// both seats are compared at one absolute frame, and the host replay has
+    /// no snapshot at 175. Do not generalise the anchor rule on a 14-frame
+    /// comparison: the process-level divergence is currently pinned on the
+    /// driver posting replicated commands while frame cursors are apart
+    /// (`ScenarioRun::wait_for_cursors`), not on this allocator. See
+    /// `docs/slop/d24-frame175-state-diff.md`.
     pub(crate) fn rewind_latest_wait_slots(&mut self, owners: &[EntityId]) -> Vec<Sequence> {
         assert!(!owners.is_empty(), "cannot rewind no wait slots");
 

@@ -100,3 +100,51 @@ be justified from a 14-frame-gap comparison, and a speculative sequence patch
 would repeat D21 round 2's failed attempt. **D24 stays open.** No hash cadence,
 desync count or assertion was weakened; the named failing regression the row
 requires still has to be written before any fix is proposed.
+
+## v0.10.0: named regression and the driver-side cause
+
+The row's named engine regression is now
+`two_seat_orientation_late_rewind_matches_at_frame_175` in
+`crates/robin_engine/src/engine/rollback_safe/tests.rs`: two seats' replicated
+`PerformOrientation` commands are applied at target frame 175 on one engine
+and a frame late on the other, both are advanced to the same absolute frame,
+and their full `EngineInner::state_hash` values must match. Its earlier
+single-PC shape was green, so the final test keeps both seats and both players'
+command stream. The companion `leave_echo_converges_after_batched_late_inputs_at_the_comparison_frame`
+pins #128's five-late-input rollback chain at frame 75. Both are green on the
+engine suite: the engine's replay from a checkpoint is deterministic for these
+command shapes, so they pin convergence but do not reproduce the process
+divergence.
+
+The process divergence is instead explained by command *injection*: the driver
+posted the replicated `QuitMissionRequested` (H38/#128) and the walk's mission
+result and campaign choice (D24) from `/state` samples without checking both
+seats' frame cursors. A client predicting frames ahead receives those echoes
+late, rewinds, and replays them into a different order/sequence allocation —
+exactly the shape the frame-175 diff observed. `dispatch_faults` already held
+`command`/`script-win` to zero skew; `ScenarioRun::wait_for_cursors` now holds
+the same precondition for every replicated POST, with a named deadline. Three
+Python regressions were RED before the fix and are green after it
+(`ReplicatedInputSkewTest` in `scripts/validation/tests/test_campaign_walk.py`).
+H36 additionally declares a continuous hash chain and zero `multiplayer DESYNC:`
+lines, so a desync that recovers can no longer pass its row.
+
+**Isolated H38 recheck (v10 driver, prebuilt binary):** run on `minipc` from
+`~/build/robin/v10-desync-proof` with `--only H38 --jobs 1`, binary
+`~/h36-final-tree-e2e/bin/robin` and data `~/Games/robin-hood/game`; evidence
+`minipc:~/v10-H38-evidence/H38/1/`. The driver's leave confirmation and
+zero-skew preconditions were active. Verdict **`hang`**: 28 `multiplayer DESYNC:`
+lines in `logs/peer1.log`, first at frame 500 after a one-frame rollback
+(`earliest=475 target=476 replayed=1`), then 750 and 1725. The handoff was
+recorded (`declarative_campaign_handoff 21 -> 30`) and the debriefing resolved.
+So the driver fix removes a real late-input source but does **not** close the
+process row: the game's own per-frame orientation echoes arrive late under
+skew the driver cannot control, and the engine regressions above converge on
+synthetic fixtures without reproducing that load.
+
+**Remaining risk:** no same-frame host snapshot at 175 exists in the evidence,
+so this is a driver-side root cause inferred from the command path, not a
+state-level proof. The gated two-seat H36/H38/H39/H40 process rows at the exact
+integration tree are still owed; D24 stays open until those summaries and
+`hashes.json` are recorded. `docs/DEFECTS.md` keeps the row open and no
+assertion was weakened.
