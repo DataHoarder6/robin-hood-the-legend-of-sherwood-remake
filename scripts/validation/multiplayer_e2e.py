@@ -1883,8 +1883,8 @@ class ScenarioRun:
         A joining seat can run frames ahead of the host. Posting a host-authored
         command while that skew is open makes it a late input on the client; its
         rollback replay can still diverge from the host's forward tick (D12 /
-        #83). Waiting for zero skew before injection is a test precondition on
-        the driver, not a weakening of `hash-equal`.
+        #83, D21/D24). Waiting for zero skew before injection is a test
+        precondition on the driver, not a weakening of `hash-equal`.
         """
         frames = [
             (self.latest.get(peer.seat) or {}).get("frame")
@@ -1895,6 +1895,30 @@ class ScenarioRun:
         if len(frames) < 2:
             return False
         return max(frames) - min(frames) <= max_skew
+
+    def wait_for_cursors(self, description):
+        """Poll until both live seats publish the same frame cursor.
+
+        Every replicated `PlayerCommand` the driver posts is stamped with the
+        host's frame and echoed to the client. When the client is predicting
+        frames ahead, the echo lands as a late input: the client rewinds and
+        replays, and the frame-75 LeaveMissionNow comparison (#128) and the
+        frame-175 mission-2 walk (D24) desynced on exactly that shape.
+        `dispatch_faults` already holds `command` / `script-win` to this
+        precondition; the other replicated POSTs must hold it too. A seat that
+        never catches up raises a named deadline instead of posting anyway.
+        """
+        deadline = time.monotonic() + BARRIER_DEADLINE_S
+        while time.monotonic() < deadline:
+            if self.cursors_aligned():
+                return
+            self.poll()
+            time.sleep(0.1)
+        frames = ", ".join(
+            f"seat {peer.seat}={(self.latest.get(peer.seat) or {}).get('frame')}"
+            for peer in self.peers if peer.alive())
+        raise ScenarioDeadline(
+            f"frame cursors stayed apart while waiting to {description}: {frames}")
 
     def dispatch_faults(self):
         for fault in list(self.faults):
@@ -1996,12 +2020,19 @@ class ScenarioRun:
         while time.monotonic() < deadline:
             self.poll()
             frame = (self.latest.get(peer.seat) or {}).get("frame")
-            if frame is not None and (start is None or frame >= start + 2):
+            # The leave is replicated: a predicting client that receives it
+            # after advancing its own frame rewinds and replays it. Wait for
+            # the same zero-skew precondition `dispatch_faults` applies to
+            # injected commands (#128 / D24), so the echo lands at one frame
+            # on both seats instead of becoming a late input.
+            if (frame is not None and (start is None or frame >= start + 2)
+                    and self.cursors_aligned()):
                 break
             time.sleep(0.1)
         else:
             raise ScenarioDeadline(
-                f"{peer.name}: the frame did not advance after the win prompt")
+                f"{peer.name}: the frame did not advance after the win prompt, "
+                "or the seats' cursors did not align for the leave confirmation")
         self.post(peer, name, "/command", "QuitMissionRequested",
                   "player leave confirmation")
 
@@ -2124,6 +2155,12 @@ class ScenarioRun:
         """Issue the one HTTP request the current decision calls for."""
         action = step["action"]
         if action == "end_mission":
+            # The walk ends a mission at an arbitrary published index. The
+            # host's result and the leave echo are replicated commands; if the
+            # client is frames ahead they become late inputs and its rollback
+            # can diverge from the host's forward tick (D24's frame-175
+            # sequence/order churn). Join the cursors before injecting them.
+            self.wait_for_cursors(f"end mission {step['result']} in the campaign walk")
             self.post(host, "mission_result", "/mission-result",
                       {"result": step["result"]}, f"campaign walk end {step['result']}")
             if step["result"] == "won":
@@ -2164,6 +2201,10 @@ class ScenarioRun:
                 f"(published HQ index {hq_index}): {facts}")
         index = step["mission_idx"]
         body = {"CampaignSelectNextMission": {"mission_idx": index}}
+        # The selection is a host-authored replicated command too. A client
+        # that is still predicting ahead when it arrives replays it late, so
+        # the new generation can start from divergent sequence allocation.
+        self.wait_for_cursors(f"commit campaign choice {index}")
         self.post(host, "command", "/command", body, f"campaign walk choose {index}")
         choice = {
             "seat": host.seat,

@@ -961,8 +961,8 @@ class WonMissionResultConfirmationTest(unittest.TestCase):
     def driver(self):
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         run.latest = {0: {"frame": 100}, 1: {"frame": 100}}
-        host = types.SimpleNamespace(seat=0, name="host")
-        run.peers = [host, types.SimpleNamespace(seat=1, name="peer1")]
+        host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
+        run.peers = [host, types.SimpleNamespace(seat=1, name="peer1", alive=lambda: True)]
         run.events = types.SimpleNamespace(event=mock.Mock())
         posts = []
         run.post = mock.Mock(side_effect=lambda peer, name, path, body, description:
@@ -1153,8 +1153,8 @@ class DeclarativeCampaignChoiceTest(unittest.TestCase):
     def driver(self, sample):
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         run.latest = {0: sample, 1: state(None, frame=sample["frame"])}
-        host = types.SimpleNamespace(seat=0, name="host")
-        run.peers = [host, types.SimpleNamespace(seat=1, name="peer1")]
+        host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
+        run.peers = [host, types.SimpleNamespace(seat=1, name="peer1", alive=lambda: True)]
         run.events = types.SimpleNamespace(event=mock.Mock())
         run.expanded = {"campaign-choice": {"peer": 0}}
         run.resolves, run.terminal_pending, run.faults = [], [], []
@@ -1262,6 +1262,82 @@ class DeclarativeCampaignChoiceTest(unittest.TestCase):
         self.assertEqual(posts, [("command", "/command",
                                   {"CampaignSelectNextMission": {"mission_idx": 5}})])
         self.assertGreaterEqual(run.poll.call_count, 2)
+
+
+class ReplicatedInputSkewTest(unittest.TestCase):
+    """#128 / D24: a replicated command posted while the seats' frame cursors
+    are apart is a late input on the predicting seat. Its rollback chain is
+    what invalidated H38's frame-50 hash comparison and desynced the campaign
+    walk after the mission-1 to mission-2 handoff (frame 175). Every driver
+    surface that posts a replicated command must wait for zero skew first,
+    exactly as `dispatch_faults` already does for `command` / `script-win`.
+    """
+
+    def driver(self, host_frame=100, peer_frame=103, advance=(2, 1)):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        run.latest = {0: {"frame": host_frame}, 1: {"frame": peer_frame}}
+        run.peers = [types.SimpleNamespace(seat=0, name="host", alive=lambda: True),
+                     types.SimpleNamespace(seat=1, name="peer1", alive=lambda: True)]
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        posts = []
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body, run.cursors_aligned()))
+            return {"ok": True}
+
+        run.post = mock.Mock(side_effect=post)
+
+        def poll():
+            # The host catches up one frame per poll: the skew closes over
+            # several samples, as it does when a stalled host resumes.
+            run.latest[0]["frame"] += advance[0]
+            run.latest[1]["frame"] += advance[1]
+
+        run.poll = mock.Mock(side_effect=poll)
+        return run, run.peers[0], posts
+
+    def test_a_leave_confirmation_waits_until_both_cursors_are_aligned(self):
+        run, host, posts = self.driver()
+        with mock.patch.object(suite.time, "sleep"):
+            run.confirm_win_leave(host, "script_win_leave")
+        self.assertEqual(len(posts), 1)
+        self.assertTrue(posts[0][3],
+                        "the replicated leave was posted while the client was ahead")
+        self.assertEqual(posts[0][:3],
+                         ("script_win_leave", "/command", "QuitMissionRequested"))
+
+    def test_a_walk_mission_result_waits_until_both_cursors_are_aligned(self):
+        run, host, posts = self.driver()
+        with mock.patch.object(suite.time, "sleep"):
+            run.walk_act(state(), {"action": "end_mission", "result": "aborted"}, host)
+        self.assertEqual(len(posts), 1)
+        self.assertTrue(posts[0][3],
+                        "the walk result was posted while the client was ahead")
+        self.assertEqual(posts[0][:3],
+                         ("mission_result", "/mission-result", {"result": "aborted"}))
+
+    def test_an_aligned_pair_posts_after_the_win_frame_only(self):
+        run, host, posts = self.driver(100, 100, advance=(2, 2))
+        with mock.patch.object(suite.time, "sleep"):
+            run.confirm_win_leave(host, "script_win_leave")
+        # One poll advances the frame past the win prompt; no extra wait for
+        # cursor alignment is needed when the pair was already together.
+        self.assertEqual(run.poll.call_count, 1)
+        self.assertEqual(posts[-1][:3],
+                         ("script_win_leave", "/command", "QuitMissionRequested"))
+
+
+class H36DesyncBindingTest(unittest.TestCase):
+    """H36 is the continuous campaign row; a recovered desync is still a desync."""
+
+    def test_H36_declares_zero_desync_and_a_hash_chain(self):
+        defaults, scenarios = scenario_corpus.load_corpus()
+        contract = scenario_corpus.load_contract()
+        self.assertEqual(scenario_corpus.validate(defaults, scenarios, contract), [])
+        tokens = {scenario_corpus.canonical(item)
+                  for item in scenarios["H36"][1]["expect"]}
+        self.assertIn("log(absent=multiplayer DESYNC:,count=0)", tokens)
+        self.assertIn("hash-chain(every=25,include_transitions=true)", tokens)
 
 
 if __name__ == "__main__":

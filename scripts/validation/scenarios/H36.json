@@ -55,6 +55,16 @@
       "every": 25
     },
     {
+      "assert": "hash-chain",
+      "every": 25,
+      "include_transitions": true
+    },
+    {
+      "assert": "log",
+      "absent": "multiplayer DESYNC:",
+      "count": 0
+    },
+    {
       "assert": "exit",
       "peers": [
         0,
