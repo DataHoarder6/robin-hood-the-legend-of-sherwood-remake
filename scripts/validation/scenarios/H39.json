@@ -16,6 +16,7 @@
   "expect": [
     { "assert": "campaign", "peers": [0] },
     { "assert": "campaign-choice", "peers": [0] },
+    { "assert": "hash-chain", "every": 25, "include_transitions": true },
     { "assert": "mission", "peers": [0, 1], "count_from_campaign": true },
     { "assert": "log", "absent": "multiplayer DESYNC:", "count": 0 },
     { "assert": "log", "absent": "multiplayer: session failed:", "count": 0 }

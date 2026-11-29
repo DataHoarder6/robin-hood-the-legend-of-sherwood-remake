@@ -445,6 +445,83 @@ class RejoinEvaluatorTest(unittest.TestCase):
         self.assertFalse(ok, detail)
 
 
+def hash_chain_sample(seat, frame, *, compared, desync=0, generation=0, role=None):
+    """One `/state` sample with a compared hash boundary (a chain tick)."""
+    multiplayer = {
+        "admission": "running",
+        "desync_count": desync,
+        "begin_sim_frame": generation,
+        "last_compared_hash_frame": compared,
+    }
+    return ({"seat": seat, "role": role or ("host" if seat == 0 else "client")},
+            state(None, frame=frame, multiplayer=multiplayer))
+
+
+def hash_chain_record(*, desync_at=None, transition_at=75):
+    """One whole-run trace: a 25-frame chain with a snapshot transition at 75.
+
+    The host publishes no compared hash; only the joining client does. A new
+    simulation generation begins at `transition_at`, which is the run's
+    transition snapshot. `desync_at` plants an engine desync at one tick.
+    """
+    trace = []
+    for frame in (0, 25, 50, 75, 100, 125):
+        generation = 0 if frame < transition_at else transition_at
+        trace.append(({"seat": 0, "role": "host"},
+                      state(None, frame=frame, multiplayer={
+                          "admission": "running", "desync_count": 0,
+                          "begin_sim_frame": generation})))
+        trace.append(hash_chain_sample(1, frame, compared=frame,
+                                       desync=1 if desync_at == frame else 0,
+                                       generation=generation))
+    return {"trace": trace, "latest": trace[-1][1],
+            "peers": [{"seat": 0, "role": "host"}, {"seat": 1, "role": "client"}],
+            "texts": {}, "rejoins": []}
+
+
+class HashChainEvaluatorTest(unittest.TestCase):
+    """One continuous hash chain across the whole run, transitions included."""
+
+    expectation = {"assert": "hash-chain", "every": 25, "include_transitions": True}
+
+    def test_a_continuous_chain_including_the_transition_passes(self):
+        ok, detail, observed = suite.evaluate_expectation(
+            self.expectation, hash_chain_record())
+        self.assertTrue(ok, detail)
+        self.assertEqual(observed["ticks"], [0, 25, 50, 75, 100, 125])
+        self.assertGreaterEqual(observed["transitions"], 1)
+        self.assertIsNone(observed["first_disagreeing_tick"])
+
+    def test_a_mid_run_mismatch_names_the_first_disagreeing_tick(self):
+        ok, detail, observed = suite.evaluate_expectation(
+            self.expectation, hash_chain_record(desync_at=50))
+        self.assertFalse(ok, detail)
+        self.assertEqual(observed["first_disagreeing_tick"], 50)
+        self.assertIn("tick 50", detail)
+
+    def test_a_mismatch_at_a_transition_snapshot_is_in_the_chain(self):
+        ok, detail, observed = suite.evaluate_expectation(
+            self.expectation, hash_chain_record(desync_at=75))
+        self.assertFalse(ok, detail)
+        self.assertEqual(observed["first_disagreeing_tick"], 75)
+        self.assertTrue(observed["transitions"] >= 1)
+        self.assertIn("transition tick 75", detail)
+
+    def test_hash_chain_token_is_verbatim(self):
+        self.assertEqual(scenario_corpus.canonical(self.expectation),
+                         "hash-chain(every=25,include_transitions=true)")
+
+    def test_the_full_walk_rows_bind_the_hash_chain(self):
+        contract = scenario_corpus.load_contract()
+        defaults, scenarios = scenario_corpus.load_corpus()
+        self.assertEqual(scenario_corpus.validate(defaults, scenarios, contract), [])
+        token = scenario_corpus.canonical(self.expectation)
+        for identifier in ("H39", "H40"):
+            expanded = scenario_corpus.expanded(identifier, scenarios, defaults, contract)
+            self.assertIn(token, {scenario_corpus.canonical(item)
+                                  for item in expanded["expect"]}, identifier)
+
+
 class H40BindingTest(unittest.TestCase):
     def test_H40_is_accepted_and_binds_the_mid_campaign_rejoin_prover(self):
         contract = scenario_corpus.load_contract()

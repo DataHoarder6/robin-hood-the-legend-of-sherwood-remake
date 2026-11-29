@@ -122,6 +122,11 @@ RESTART_IDENTITY = ("same", "fresh")
 # key is an unknown field.
 EXPECT_FIELDS = {
     "hash-equal": ({"peers", "every"}, set()),
+    # The whole-run chain: no peers field because the claim is about the whole
+    # session, every simulation generation and its transition snapshots;
+    # `include_transitions` defaults to true, so no row can pass on a per-row
+    # reset that omits the handoff.
+    "hash-chain": ({"every"}, {"include_transitions"}),
     "hash-diverged": ({"peers"}, set()),
     "barrier": ({"barrier", "state"}, set()),
     "transition": ({"payload", "acked", "committed"}, set()),
@@ -231,6 +236,9 @@ def canonical(expectation):
     modulo whitespace, so a verb's shape is defined once, here.
     """
     verb = expectation["assert"]
+    if verb == "hash-chain":
+        return (f"hash-chain(every={expectation['every']},include_transitions="
+                f"{str(expectation.get('include_transitions', True)).lower()})")
     if verb in ("hash-equal", "hash-diverged", "transition-id-equal"):
         tail = seats(expectation["peers"])
         if verb == "hash-equal":
@@ -851,6 +859,12 @@ class Checker:
                     self.fail(at, f"unknown barrier {expectation['barrier']!r}")
                 if expectation["state"] not in BARRIER_STATES:
                     self.fail(at, f"unknown barrier state {expectation['state']!r}")
+            elif verb == "hash-chain":
+                if not _is_int(expectation["every"], 1):
+                    self.fail(at, "every must be a positive integer")
+                if ("include_transitions" in expectation
+                        and not isinstance(expectation["include_transitions"], bool)):
+                    self.fail(at, "include_transitions must be a boolean")
             elif verb in ("hash-equal", "hash-diverged", "transition-id-equal", "exit"):
                 self.seats(f"{at}.peers", expectation["peers"], seats)
                 if verb == "hash-equal" and not _is_int(expectation["every"], 1):
