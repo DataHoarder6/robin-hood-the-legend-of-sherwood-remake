@@ -1315,6 +1315,22 @@ A list of which additional features we have added, which ones we might still wan
   mission launching is unavailable in this pause-side view. Escape returns to
   the originating menu without changing the active mission or campaign.
 
+- **Freely walkable world-space Hall of Deeds:** the campaign manager's Walk
+  the Hall action (or `H`) replaces the modal exhibit grid with projected
+  world-space alcoves. WASD or arrow keys move a visitor, the camera follows,
+  and Enter inspects the nearby exhibit; clicking and double-clicking also
+  select or open exhibits. It is browse-only from every entry point and never
+  commits a mission or touches campaign rewards. The original modal grid keeps
+  its keyboard and pointer flow. See [campaign history](slop/CAMPAIGN_HISTORY.md#freely-walkable-world-space-hall-of-deeds).
+
+- **Localized campaign manager and save recovery:** campaign tabs, mission
+  status and kind words, history captions, outcomes, recording states, hall
+  hints, and the save-store recovery sentence come from the port text
+  catalogue. German translations are embedded for the shipped German locale;
+  other untranslated locales use the catalogue's complete English rows. The
+  recovery guidance keeps the exact backend diagnostic and its no-files-reset
+  guarantee in every language.
+
 
 - **Leaderboard boards and custom gameplay settings.** The server publishes
   boards as plain configuration: edition, mission list, metrics and a
@@ -2323,8 +2339,6 @@ A list of which additional features we have added, which ones we might still wan
 - Add a method to unhorse horsed soldiers without killing them; no-kill runs
   are annoying with horses.
   - Add an option for Merry Men to knock people out instead of killing them.
-- A freely walkable world-space Sherwood Hall of Deeds (the modal exhibit
-  grid is implemented).
 
 ### Code Quality
 

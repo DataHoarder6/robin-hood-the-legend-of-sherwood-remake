@@ -2,9 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::localization::PortTextKey;
 use robin_engine::achievement::{AchievementAggregationSummary, AchievementSet};
 use robin_engine::campaign::Campaign;
 use robin_engine::campaign_history::{MissionAttempt, MissionAttemptOutcome};
+use robin_engine::coordinates::{MapPoint, MapSize};
 use robin_engine::mission::{MissionEligibilityFailure, MissionStatus};
 use robin_engine::profiles::{MissionLocation, MissionProfile, MissionType, ProfileManager};
 use serde::{Deserialize, Serialize};
@@ -34,13 +36,20 @@ pub enum MissionProgressState {
 
 impl MissionProgressState {
     pub fn label(self) -> &'static str {
+        crate::localization::port_text(None, self.text_key())
+    }
+
+    /// Locale-independent identity of the label. Presentation owners resolve
+    /// it through the active locale; `label()` is the explicit English form
+    /// used by logs and fixtures.
+    pub fn text_key(self) -> PortTextKey {
         match self {
-            Self::Locked => "Locked",
-            Self::Available => "Available",
-            Self::InProgress => "In progress",
-            Self::Completed => "Completed",
-            Self::Lost => "Lost",
-            Self::Expired => "Expired",
+            Self::Locked => PortTextKey::StatusLocked,
+            Self::Available => PortTextKey::StatusAvailable,
+            Self::InProgress => PortTextKey::StatusInProgress,
+            Self::Completed => PortTextKey::StatusCompleted,
+            Self::Lost => PortTextKey::StatusLost,
+            Self::Expired => PortTextKey::StatusExpired,
         }
     }
 }
@@ -86,14 +95,18 @@ impl MissionKind {
     }
 
     pub fn label(self) -> &'static str {
+        crate::localization::port_text(None, self.text_key())
+    }
+
+    pub fn text_key(self) -> PortTextKey {
         match self {
-            Self::Story => "Story",
-            Self::Optional => "Optional",
-            Self::Ambush => "Ambush",
-            Self::Training => "Training",
-            Self::CampaignEvent => "Campaign event",
-            Self::Epilogue => "Epilogue",
-            Self::Unavailable => "Archived / unavailable",
+            Self::Story => PortTextKey::KindStory,
+            Self::Optional => PortTextKey::KindOptional,
+            Self::Ambush => PortTextKey::KindAmbush,
+            Self::Training => PortTextKey::KindTraining,
+            Self::CampaignEvent => PortTextKey::KindCampaignEvent,
+            Self::Epilogue => PortTextKey::KindEpilogue,
+            Self::Unavailable => PortTextKey::KindArchived,
         }
     }
 
@@ -134,10 +147,14 @@ impl MissionAvailability {
     }
 
     pub fn label(self) -> &'static str {
+        crate::localization::port_text(None, self.text_key())
+    }
+
+    pub fn text_key(self) -> PortTextKey {
         match self {
-            Self::Ready => "Ready to start",
-            Self::Completed => "Completed - replay",
-            Self::Locked => "Locked",
+            Self::Ready => PortTextKey::AvailabilityReady,
+            Self::Completed => PortTextKey::AvailabilityCompletedReplay,
+            Self::Locked => PortTextKey::StatusLocked,
         }
     }
 
@@ -749,6 +766,111 @@ impl ExhibitGridNavigator {
         let next_col = (col as isize + dx).clamp(0, self.columns as isize - 1) as usize;
         let next_row = (row as isize + dy).clamp(0, max_row as isize) as usize;
         self.selected = (next_row * self.columns + next_col).min(self.len - 1);
+    }
+}
+
+/// World-space plan of the walkable Sherwood Hall of Deeds.
+///
+/// Unlike the 1024×768 modal grid, these are projected map coordinates. The
+/// camera follows a freely moving visitor and exhibits are addressed by their
+/// distance from the visitor, just as world interaction targets are. The
+/// layout is a pure function of the ordered campaign graph, so the same
+/// mission always occupies the same alcove on every player's machine.
+const HALL_COLUMNS: usize = 4;
+const HALL_COLUMN_SPACING: f32 = 360.0;
+const HALL_ROW_SPACING: f32 = 240.0;
+const HALL_WALL_MARGIN: f32 = 100.0;
+/// How close a visitor must stand before an exhibit can be inspected.
+pub(crate) const HALL_EXHIBIT_REACH: f32 = 150.0;
+const HALL_WALK_SPEED_PER_SECOND: f32 = 300.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WorldHallExhibit {
+    /// Index into `CampaignProgressGraph::nodes`.
+    pub node_index: usize,
+    pub position: MapPoint,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WorldHallLayout {
+    pub size: MapSize,
+    pub entrance: MapPoint,
+    pub exhibits: Vec<WorldHallExhibit>,
+}
+
+impl WorldHallLayout {
+    pub(crate) fn new(exhibit_count: usize) -> Self {
+        let rows = exhibit_count.div_ceil(HALL_COLUMNS).max(1);
+        let size = MapSize::new(
+            HALL_WALL_MARGIN * 2.0 + HALL_COLUMN_SPACING * HALL_COLUMNS as f32,
+            (HALL_WALL_MARGIN * 2.0 + HALL_ROW_SPACING * rows as f32)
+                .max(HALL_ROW_SPACING * 4.0 + HALL_WALL_MARGIN * 2.0),
+        );
+        let exhibits = (0..exhibit_count)
+            .map(|node_index| {
+                let row = node_index / HALL_COLUMNS;
+                let column = node_index % HALL_COLUMNS;
+                WorldHallExhibit {
+                    node_index,
+                    position: MapPoint::new(
+                        HALL_WALL_MARGIN + 60.0 + column as f32 * HALL_COLUMN_SPACING,
+                        HALL_WALL_MARGIN + 40.0 + row as f32 * HALL_ROW_SPACING,
+                    ),
+                }
+            })
+            .collect();
+        Self {
+            size,
+            entrance: MapPoint::new(HALL_WALL_MARGIN / 2.0, size.y - HALL_WALL_MARGIN / 2.0),
+            exhibits,
+        }
+    }
+
+    /// The closest exhibit within interaction reach, or `None` when the
+    /// visitor is still walking between alcoves. Ties keep the lower index.
+    pub(crate) fn exhibit_at(&self, point: MapPoint) -> Option<usize> {
+        let mut best = None;
+        for exhibit in &self.exhibits {
+            let dx = exhibit.position.x - point.x;
+            let dy = exhibit.position.y - point.y;
+            let distance = dx * dx + dy * dy;
+            if distance > HALL_EXHIBIT_REACH * HALL_EXHIBIT_REACH {
+                continue;
+            }
+            if best.is_none_or(|(_, previous)| distance < previous) {
+                best = Some((exhibit.node_index, distance));
+            }
+        }
+        best.map(|(index, _)| index)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WorldHallWalker {
+    pub position: MapPoint,
+}
+
+impl WorldHallWalker {
+    pub(crate) fn at(entrance: MapPoint) -> Self {
+        Self { position: entrance }
+    }
+
+    /// Move with normalised diagonal speed and stop at the hall walls. Input
+    /// is a unitless direction because keyboard/gamepad axes supply only a
+    /// direction; elapsed time is host presentation time, never simulation
+    /// time, so walking here cannot affect an active mission.
+    pub(crate) fn advance(&mut self, dx: f32, dy: f32, elapsed_ms: u32, size: MapSize) {
+        let length = dx.hypot(dy);
+        if length <= f32::EPSILON || elapsed_ms == 0 {
+            return;
+        }
+        let step = HALL_WALK_SPEED_PER_SECOND * elapsed_ms as f32 / 1000.0 / length;
+        let min_x = HALL_WALL_MARGIN / 3.0;
+        let min_y = HALL_WALL_MARGIN / 3.0;
+        let max_x = (size.x - min_x).max(min_x);
+        let max_y = (size.y - min_y).max(min_y);
+        self.position.x = (self.position.x + dx * step).clamp(min_x, max_x);
+        self.position.y = (self.position.y + dy * step).clamp(min_y, max_y);
     }
 }
 
@@ -1501,5 +1623,71 @@ mod tests {
         let hidden = node.summary(false);
         assert!(hidden.contains("2 attempts"));
         assert!(!hidden.contains("badge"));
+    }
+
+    #[test]
+    fn world_hall_exhibits_have_stable_distinct_alcoves() {
+        let layout = WorldHallLayout::new(11);
+        assert_eq!(layout.exhibits.len(), 11);
+        let positions: std::collections::BTreeSet<(i32, i32)> = layout
+            .exhibits
+            .iter()
+            .map(|exhibit| (exhibit.position.x as i32, exhibit.position.y as i32))
+            .collect();
+        assert_eq!(positions.len(), 11);
+        for exhibit in &layout.exhibits {
+            assert!(layout.size.x > exhibit.position.x);
+            assert!(layout.size.y > exhibit.position.y);
+            assert_eq!(
+                layout.exhibit_at(exhibit.position),
+                Some(exhibit.node_index)
+            );
+        }
+        assert_eq!(WorldHallLayout::new(11), layout);
+    }
+
+    #[test]
+    fn walking_stays_inside_the_hall_and_reaches_only_nearby_exhibits() {
+        let layout = WorldHallLayout::new(2);
+        assert_eq!(layout.exhibit_at(layout.entrance), None);
+        let mut walker = WorldHallWalker::at(layout.entrance);
+        walker.advance(1.0, -1.0, 100, layout.size);
+        let diagonal = HALL_WALK_SPEED_PER_SECOND / 10.0;
+        assert!((walker.position.x - layout.entrance.x - diagonal / 2.0_f32.sqrt()).abs() < 0.01);
+        assert!((walker.position.y - layout.entrance.y + diagonal / 2.0_f32.sqrt()).abs() < 0.01);
+        for _ in 0..200 {
+            walker.advance(-1.0, 0.0, 100, layout.size);
+        }
+        assert!(walker.position.x >= HALL_WALL_MARGIN / 3.0 - 0.001);
+        assert!(layout.exhibit_at(MapPoint::new(-1000.0, -1000.0)).is_none());
+    }
+
+    #[test]
+    fn status_text_keys_cover_every_presentation_state() {
+        use crate::localization::port_text;
+        for state in [
+            MissionProgressState::Locked,
+            MissionProgressState::Available,
+            MissionProgressState::InProgress,
+            MissionProgressState::Completed,
+            MissionProgressState::Lost,
+            MissionProgressState::Expired,
+        ] {
+            let german = port_text(Some("de-DE"), state.text_key());
+            assert_eq!(state.label(), port_text(None, state.text_key()));
+            assert!(!german.is_empty());
+            assert_ne!(german, state.label());
+        }
+        for kind in [
+            MissionKind::Story,
+            MissionKind::Optional,
+            MissionKind::Ambush,
+            MissionKind::Training,
+            MissionKind::CampaignEvent,
+            MissionKind::Epilogue,
+            MissionKind::Unavailable,
+        ] {
+            assert_eq!(kind.label(), port_text(None, kind.text_key()));
+        }
     }
 }

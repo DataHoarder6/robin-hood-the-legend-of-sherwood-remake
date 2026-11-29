@@ -135,6 +135,25 @@ impl ViewportState {
         }
     }
 
+    /// Camera for a presentation-only world-space scene, such as the
+    /// walkable Sherwood Hall of Deeds. Unlike a mission camera this never
+    /// reads simulation state; the caller advances the focus as the visitor
+    /// walks and re-centres it each frame.
+    pub fn for_presentation_world(
+        screen: ScreenSize,
+        level: MapSize,
+        focus: MapPoint,
+        zoom: f32,
+    ) -> Self {
+        let mut viewport = Self::new(screen.x, screen.y);
+        viewport.set_level_size(level.x, level.y);
+        viewport.zoom_factor = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        viewport.old_zoom_factor = viewport.zoom_factor;
+        viewport.player_zoom_factor = viewport.zoom_factor;
+        viewport.center_on_point(focus);
+        viewport
+    }
+
     pub fn set_screen_size(&mut self, width: f32, height: f32) {
         self.screen_size = ScreenSize::new(width, height);
         self.clip_view();
@@ -1863,6 +1882,23 @@ mod viewport_touch_tests {
                 "{name}: beyond the padded target is a miss"
             );
         }
+    }
+
+    #[test]
+    fn presentation_world_camera_follows_the_focus() {
+        let level = MapSize::new(1640.0, 1200.0);
+        let screen = ScreenSize::new(960.0, 520.0);
+        // Interior focus: a camera at the hall entrance is intentionally
+        // clamped by the level bounds, so it cannot centre the focus there.
+        let focus = MapPoint::new(800.0, 500.0);
+        let mut viewport = ViewportState::for_presentation_world(screen, level, focus, 0.75);
+        let center = viewport.map_to_screen(focus).expect("focus is visible");
+        assert!((center.x - screen.x * 0.5).abs() < 1.0);
+        let next = MapPoint::new(900.0, 600.0);
+        viewport.center_on_point(next);
+        let moved = viewport.map_to_screen(next).expect("new focus is visible");
+        assert!((moved.x - screen.x * 0.5).abs() < 1.0);
+        assert!(viewport.zoom_factor >= MIN_ZOOM && viewport.zoom_factor <= MAX_ZOOM);
     }
 
     /// A point no padded target owns stays a world point; the gate does not

@@ -37,6 +37,7 @@ use crate::ingame_menu::widget_bridge::{
     self, AnimatedScreenIo, ModalCursor, ModalInputState, ModalScreenIo, ScreenFrame, ScreenKey,
 };
 use crate::ingame_menu::yesno::show_yesno;
+use crate::localization::PortTextKey;
 use crate::renderer::BLIT_SOURCE_TRANSPARENT;
 use crate::renderer::Renderer;
 use crate::savegame::SaveGameManager;
@@ -460,8 +461,14 @@ fn main_menu_layout(
     }
     buttons.extend([
         (resources.menu_text.get(MT_BTN_LOAD), ClickAction::LoadGame),
-        // TODO: Localize this label with the campaign history UI.
-        ("Campaign Manager".to_string(), ClickAction::CampaignManager),
+        (
+            crate::localization::port_text(
+                resources.menu_text.presentation_locale(),
+                PortTextKey::CampaignManagerTitle,
+            )
+            .to_owned(),
+            ClickAction::CampaignManager,
+        ),
         ("Custom Missions".to_string(), ClickAction::CustomMissions),
     ]);
     buttons.extend([

@@ -66,8 +66,8 @@ progression.
 graph, and the Sherwood Hall of Deeds modal exhibit grid. Arrow keys navigate
 between exhibits; Enter inspects/launches an available mission or starts an
 isolated replay of a completed one. Classic Map exposes the same history and
-practice flow through its History & Practice action. The freely walkable,
-world-space Hall remains deferred.
+practice flow through its History & Practice action. The modal grid stays the
+default presentation.
 
 During any mission, including before reaching Sherwood, **Escape → Campaign
 Manager** opens the same progress tree and Hall of Deeds. Tab switches views;
@@ -79,6 +79,25 @@ The main menu also has a **Campaign Manager** entry, using the same browse-only
 UI. It reads the selected player's latest resumable checkpoint; players without
 one see a fresh campaign and their lifetime history. Escape returns to the main
 menu. Viewing the campaign does not start a mission or apply a save.
+
+## Freely walkable world-space Hall of Deeds
+
+The campaign manager's **Walk the Hall** action (or `H`) swaps the fixed
+exhibit cards for a projected world-space hall. A visitor moves freely with
+WASD or the arrow keys; the camera follows them through a grid-floored hall
+whose alcoves are placed at deterministic projected map coordinates, one per
+campaign graph node. Exhibits are addressed by distance: standing within
+interaction range shows the nearby mission and its availability, and Enter
+opens the same Mission Details screen used by the modal grid. Clicking an
+exhibit selects it; double-click opens its details without requiring a walk.
+`H` or Escape returns to the modal grid, and a second Escape leaves the
+manager. Every entry point is browse-only in the hall: it cannot commit a
+mission, change a checkpoint, or alter a live session. The world-space hall
+uses the same immutable attempt records and localized labels as the grid.
+
+TODO: author real hall level art and world props; the current floor grid and
+plinths are code-native presentation geometry. TODO: add a touch virtual
+joystick for walking; touch can select exhibits but cannot move the visitor.
 
 
 ## Campaign manager UI and offscreen captures

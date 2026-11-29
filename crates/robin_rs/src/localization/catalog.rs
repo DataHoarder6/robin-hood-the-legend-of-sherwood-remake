@@ -228,9 +228,85 @@ mod tests {
         ("OptionalEnglishFallback", &["en"]),
     ];
 
+    /// Campaign-manager labels, status words, history captions and recovery
+    /// guidance. The shipping menu tables contain none of these rows, so the
+    /// catalogue is their only translated source.
+    const CAMPAIGN_LANGUAGES: &[&str] = &[
+        "CampaignManagerTitle",
+        "CampaignTab",
+        "HallOfDeedsTab",
+        "AchievementsTab",
+        "MissionDetailsTab",
+        "WalkableHallTab",
+        "BackButton",
+        "PreviousButton",
+        "NextButton",
+        "InspectButton",
+        "DetailsButton",
+        "LeaderboardButton",
+        "FullCampaignBoardButton",
+        "CampaignHintDetails",
+        "CampaignHintAchievements",
+        "CampaignHintGallery",
+        "CampaignHintTree",
+        "StatusLocked",
+        "StatusAvailable",
+        "StatusInProgress",
+        "StatusCompleted",
+        "StatusLost",
+        "StatusExpired",
+        "AvailabilityReady",
+        "AvailabilityCompletedReplay",
+        "KindStory",
+        "KindOptional",
+        "KindAmbush",
+        "KindTraining",
+        "KindCampaignEvent",
+        "KindEpilogue",
+        "KindArchived",
+        "KindEvent",
+        "KindUnplayed",
+        "HistoryAllAttempts",
+        "HistoryWins",
+        "HistoryCurrentCampaign",
+        "HistoryAttempts",
+        "HistoryBest",
+        "HistoryScore",
+        "HistoryDateUnknown",
+        "HistoryTimeUnknown",
+        "HistoryKindCampaign",
+        "HistoryKindPractice",
+        "HistoryNoRecording",
+        "HistorySubmitted",
+        "HistoryNotSubmitted",
+        "HistorySeeStatus",
+        "HistoryNoPlays",
+        "HistoryOfferedHere",
+        "HistoryEntryRequirements",
+        "HistoryMissionBriefing",
+        "HistoryBriefingMissing",
+        "SummaryNoDescription",
+        "SummaryNoMissions",
+        "SummaryBrowseOnly",
+        "SummaryPracticeReplay",
+        "SummaryInspectMission",
+        "SummaryViewDetails",
+        "SummaryEarned",
+        "SummaryNotEarned",
+        "HallWalkHint",
+        "HallNearExhibit",
+        "HallEnterHint",
+        "HallExitHint",
+        "HallNoExhibits",
+        "SaveRecoveryGuidance",
+    ];
+
     #[test]
     fn basic_keys_keep_every_language() {
-        assert_eq!(CATALOG.basic.len(), BASIC_LANGUAGES.len());
+        assert_eq!(
+            CATALOG.basic.len(),
+            BASIC_LANGUAGES.len() + CAMPAIGN_LANGUAGES.len()
+        );
         for (key, languages) in BASIC_LANGUAGES {
             let row = CATALOG
                 .basic
@@ -240,6 +316,131 @@ mod tests {
             for language in *languages {
                 assert!(row.contains_key(*language), "{key} lost {language}");
             }
+        }
+        for key in CAMPAIGN_LANGUAGES {
+            let row = CATALOG
+                .basic
+                .get(*key)
+                .unwrap_or_else(|| panic!("catalogue lost {key}"));
+            assert_eq!(row.len(), 2, "{key}");
+            assert_eq!(row["en"], text(Some("en-US"), campaign_key(key)));
+            assert_eq!(row["de"], text(Some("de-DE"), campaign_key(key)));
+        }
+    }
+
+    /// A catalogue row name is the `PortTextKey` variant name. The test keys
+    /// below exhaust the campaign additions; keeping the name mapping here
+    /// prevents a renamed variant from silently falling back to English.
+    fn campaign_key(name: &str) -> PortTextKey {
+        match name {
+            "CampaignManagerTitle" => PortTextKey::CampaignManagerTitle,
+            "CampaignTab" => PortTextKey::CampaignTab,
+            "HallOfDeedsTab" => PortTextKey::HallOfDeedsTab,
+            "AchievementsTab" => PortTextKey::AchievementsTab,
+            "MissionDetailsTab" => PortTextKey::MissionDetailsTab,
+            "WalkableHallTab" => PortTextKey::WalkableHallTab,
+            "BackButton" => PortTextKey::BackButton,
+            "PreviousButton" => PortTextKey::PreviousButton,
+            "NextButton" => PortTextKey::NextButton,
+            "InspectButton" => PortTextKey::InspectButton,
+            "DetailsButton" => PortTextKey::DetailsButton,
+            "LeaderboardButton" => PortTextKey::LeaderboardButton,
+            "FullCampaignBoardButton" => PortTextKey::FullCampaignBoardButton,
+            "CampaignHintDetails" => PortTextKey::CampaignHintDetails,
+            "CampaignHintAchievements" => PortTextKey::CampaignHintAchievements,
+            "CampaignHintGallery" => PortTextKey::CampaignHintGallery,
+            "CampaignHintTree" => PortTextKey::CampaignHintTree,
+            "StatusLocked" => PortTextKey::StatusLocked,
+            "StatusAvailable" => PortTextKey::StatusAvailable,
+            "StatusInProgress" => PortTextKey::StatusInProgress,
+            "StatusCompleted" => PortTextKey::StatusCompleted,
+            "StatusLost" => PortTextKey::StatusLost,
+            "StatusExpired" => PortTextKey::StatusExpired,
+            "AvailabilityReady" => PortTextKey::AvailabilityReady,
+            "AvailabilityCompletedReplay" => PortTextKey::AvailabilityCompletedReplay,
+            "KindStory" => PortTextKey::KindStory,
+            "KindOptional" => PortTextKey::KindOptional,
+            "KindAmbush" => PortTextKey::KindAmbush,
+            "KindTraining" => PortTextKey::KindTraining,
+            "KindCampaignEvent" => PortTextKey::KindCampaignEvent,
+            "KindEpilogue" => PortTextKey::KindEpilogue,
+            "KindArchived" => PortTextKey::KindArchived,
+            "KindEvent" => PortTextKey::KindEvent,
+            "KindUnplayed" => PortTextKey::KindUnplayed,
+            "HistoryAllAttempts" => PortTextKey::HistoryAllAttempts,
+            "HistoryWins" => PortTextKey::HistoryWins,
+            "HistoryCurrentCampaign" => PortTextKey::HistoryCurrentCampaign,
+            "HistoryAttempts" => PortTextKey::HistoryAttempts,
+            "HistoryBest" => PortTextKey::HistoryBest,
+            "HistoryScore" => PortTextKey::HistoryScore,
+            "HistoryDateUnknown" => PortTextKey::HistoryDateUnknown,
+            "HistoryTimeUnknown" => PortTextKey::HistoryTimeUnknown,
+            "HistoryKindCampaign" => PortTextKey::HistoryKindCampaign,
+            "HistoryKindPractice" => PortTextKey::HistoryKindPractice,
+            "HistoryNoRecording" => PortTextKey::HistoryNoRecording,
+            "HistorySubmitted" => PortTextKey::HistorySubmitted,
+            "HistoryNotSubmitted" => PortTextKey::HistoryNotSubmitted,
+            "HistorySeeStatus" => PortTextKey::HistorySeeStatus,
+            "HistoryNoPlays" => PortTextKey::HistoryNoPlays,
+            "HistoryOfferedHere" => PortTextKey::HistoryOfferedHere,
+            "HistoryEntryRequirements" => PortTextKey::HistoryEntryRequirements,
+            "HistoryMissionBriefing" => PortTextKey::HistoryMissionBriefing,
+            "HistoryBriefingMissing" => PortTextKey::HistoryBriefingMissing,
+            "SummaryNoDescription" => PortTextKey::SummaryNoDescription,
+            "SummaryNoMissions" => PortTextKey::SummaryNoMissions,
+            "SummaryBrowseOnly" => PortTextKey::SummaryBrowseOnly,
+            "SummaryPracticeReplay" => PortTextKey::SummaryPracticeReplay,
+            "SummaryInspectMission" => PortTextKey::SummaryInspectMission,
+            "SummaryViewDetails" => PortTextKey::SummaryViewDetails,
+            "SummaryEarned" => PortTextKey::SummaryEarned,
+            "SummaryNotEarned" => PortTextKey::SummaryNotEarned,
+            "HallWalkHint" => PortTextKey::HallWalkHint,
+            "HallNearExhibit" => PortTextKey::HallNearExhibit,
+            "HallEnterHint" => PortTextKey::HallEnterHint,
+            "HallExitHint" => PortTextKey::HallExitHint,
+            "HallNoExhibits" => PortTextKey::HallNoExhibits,
+            "SaveRecoveryGuidance" => PortTextKey::SaveRecoveryGuidance,
+            other => panic!("no PortTextKey for campaign catalogue row {other}"),
+        }
+    }
+
+    #[test]
+    fn campaign_text_has_translations_and_english_fallback() {
+        for key in CAMPAIGN_LANGUAGES {
+            let key = campaign_key(key);
+            assert!(!text(Some("en"), key).is_empty(), "{key:?}");
+            assert!(!text(Some("de"), key).is_empty(), "{key:?}");
+            assert_eq!(text(Some("fr"), key), text(None, key), "{key:?}");
+            assert_eq!(text(Some("untranslated"), key), text(None, key), "{key:?}");
+        }
+        // Shortcut labels legitimately keep their letter in every language;
+        // the translated sentences and status words must not fall back.
+        assert_eq!(
+            text(Some("de-DE"), PortTextKey::CampaignManagerTitle),
+            "Kampagnenverwaltung"
+        );
+        assert_eq!(
+            text(Some("de-DE"), PortTextKey::StatusInProgress),
+            "In Bearbeitung"
+        );
+        assert_eq!(
+            text(Some("de-DE"), PortTextKey::HistoryKindPractice),
+            "Übung"
+        );
+        assert_eq!(
+            text(Some("de-DE"), PortTextKey::HallWalkHint),
+            "WASD / Pfeiltasten: laufen / Eingabe: nahes Exponat ansehen / H oder Esc: verlassen"
+        );
+    }
+
+    #[test]
+    fn recovery_guidance_keeps_its_named_placeholders() {
+        for locale in [None, Some("de-DE")] {
+            let guidance = text(locale, PortTextKey::SaveRecoveryGuidance);
+            for placeholder in ["{retry}", "{quit}", "{error}"] {
+                assert!(guidance.contains(placeholder), "{locale:?} {placeholder}");
+            }
+            assert!(!guidance.contains("{unknown}"));
         }
     }
 

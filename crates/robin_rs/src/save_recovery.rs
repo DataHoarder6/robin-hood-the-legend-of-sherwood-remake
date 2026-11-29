@@ -10,6 +10,7 @@ use crate::ingame_menu::resources::{
     IngameMenuResources, MT_BTN_CANCEL, MT_BTN_OK, MT_BTN_QUIT_GAME,
 };
 use crate::ingame_menu::widget_bridge::{self, ModalCursor, ModalInputState};
+use crate::localization::PortTextKey;
 use crate::renderer::Renderer;
 use crate::savegame::SaveGameManager;
 use crate::window::GameWindow;
@@ -143,14 +144,21 @@ async fn choose_recovery(
                 h: 340,
             },
         );
-        // The engine has no localized Retry/save-recovery sentence yet. Other
-        // labels reuse its localized Cancel/Quit entries; diagnostics are
-        // intentionally exact backend text, not a guessed repair suggestion.
-        // TODO(i18n): give recovery guidance its own translated menu-text entry.
-        let message = format!(
-            "Saves are unavailable. Repair the reported problem, then select {}. {} leaves this launch without saving. No files will be reset. Scroll with Up/Down or mouse wheel.\n\n{error}",
-            dialog.labels[0], dialog.labels[1]
-        );
+        // Buttons reuse the engine's localized Cancel/Quit entries; the
+        // guidance sentence itself is port-owned catalogue text so every
+        // language states the same no-files-reset guarantee. The diagnostic
+        // stays the backend's exact text, never a guessed repair suggestion.
+        let detail = error.to_string();
+        let message = context
+            .format_port_text(
+                PortTextKey::SaveRecoveryGuidance,
+                &[
+                    ("retry", dialog.labels[0].as_str()),
+                    ("quit", dialog.labels[1].as_str()),
+                    ("error", detail.as_str()),
+                ],
+            )
+            .expect("save recovery guidance has a complete localized template");
         draw_diagnostic(renderer, resources, transform, &message, &mut dialog.scroll);
         widget_bridge::draw_frame_buttons(renderer, resources, transform, &dialog.frame);
         if let Some(cursor) = cursor {

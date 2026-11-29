@@ -21,6 +21,7 @@
 use crate::gfx_types::Keycode;
 
 use crate::gfx_types::GameEvent;
+use crate::localization::PortTextKey;
 use crate::renderer::Renderer;
 use crate::ui::UiState;
 use crate::widget::FrameWnd;
@@ -127,10 +128,13 @@ impl PauseMenu {
         if sherwood_trading_available {
             entries.push((PAUSE_BTN_SHERWOOD_TRADING, trading_txt, true));
         }
-        // TODO: Localize the campaign manager label with the history UI.
         entries.push((
             PAUSE_BTN_CAMPAIGN_MANAGER,
-            "Campaign Manager".to_string(),
+            crate::localization::port_text(
+                resources.menu_text.presentation_locale(),
+                PortTextKey::CampaignManagerTitle,
+            )
+            .to_owned(),
             true,
         ));
         entries.extend([

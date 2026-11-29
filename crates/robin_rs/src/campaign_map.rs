@@ -5,14 +5,16 @@
 
 use crate::campaign_progress::{
     CampaignProgressGraph, ExhibitGridNavigator, MissionAvailability, MissionKind,
-    MissionProgressState,
+    MissionProgressState, WorldHallLayout, WorldHallWalker,
 };
 use crate::gfx_types::{GameEvent, Keycode};
 use crate::host::ApplicationContext;
+use crate::host::ViewportState;
 use crate::ingame_menu::blazon_set;
 use crate::ingame_menu::layout::{self, MenuTransform, TextAlign};
 use crate::ingame_menu::resources::{IngameMenuResources, MenuSurface};
 use crate::ingame_menu::widget_bridge::{self, ModalCursor, ModalInputState};
+use crate::localization::PortTextKey;
 use crate::menu::{CampaignMapState, LOCATION_POSITIONS, mission_location_from_index};
 use crate::native_font::{self, Font};
 use crate::renderer::Renderer;
@@ -33,6 +35,15 @@ use robin_engine::widget_state as engine_widget_state;
 
 const MAP_W: i32 = 640;
 const MAP_H: i32 = 480;
+/// Viewport carved out of the 1024×768 campaign canvas for the walkable hall.
+const HALL_VIEW_W: i32 = 960;
+const HALL_VIEW_H: i32 = 520;
+const HALL_ORIGIN_X: i32 = 32;
+const HALL_ORIGIN_Y: i32 = 176;
+const HALL_UP: u8 = 1;
+const HALL_DOWN: u8 = 2;
+const HALL_LEFT: u8 = 4;
+const HALL_RIGHT: u8 = 8;
 const CLOSE_WIDGET_ID: u32 = 10_000;
 const MAP_BACKGROUND_WIDGET_ID: u32 = 10_001;
 const STATUS_WIDGET_ID: u32 = 10_002;
@@ -120,6 +131,268 @@ pub(crate) enum CampaignMapChoice {
     /// caller should leave `campaign_map_active = true` and re-enter
     /// `show_campaign_map` on the next frame.
     Redisplay,
+}
+
+/// One snapshot of every port-owned sentence the campaign manager draws.
+/// Resolving once per entry avoids locale lookups inside the render loop and
+/// keeps the active language consistent across a whole frame.
+#[derive(Debug, Clone, Copy)]
+struct CampaignLabels {
+    title: &'static str,
+    campaign_tab: &'static str,
+    hall_tab: &'static str,
+    achievements_tab: &'static str,
+    details_tab: &'static str,
+    walk_tab: &'static str,
+    back: &'static str,
+    previous: &'static str,
+    next: &'static str,
+    inspect: &'static str,
+    details: &'static str,
+    leaderboard: &'static str,
+    full_board: &'static str,
+    hint_details: &'static str,
+    hint_achievements: &'static str,
+    hint_gallery: &'static str,
+    hint_tree: &'static str,
+    locked: &'static str,
+    available: &'static str,
+    in_progress: &'static str,
+    completed: &'static str,
+    lost: &'static str,
+    expired: &'static str,
+    ready: &'static str,
+    completed_replay: &'static str,
+    kind_story: &'static str,
+    kind_optional: &'static str,
+    kind_ambush: &'static str,
+    kind_training: &'static str,
+    kind_event: &'static str,
+    kind_epilogue: &'static str,
+    kind_archived: &'static str,
+    kind_event_short: &'static str,
+    kind_unplayed: &'static str,
+    all_attempts: &'static str,
+    wins: &'static str,
+    current_campaign: &'static str,
+    attempts: &'static str,
+    best: &'static str,
+    score: &'static str,
+    date_unknown: &'static str,
+    time_unknown: &'static str,
+    history_campaign: &'static str,
+    history_practice: &'static str,
+    no_recording: &'static str,
+    submitted: &'static str,
+    not_submitted: &'static str,
+    see_status: &'static str,
+    no_plays: &'static str,
+    offered_here: &'static str,
+    entry_requirements: &'static str,
+    mission_briefing: &'static str,
+    briefing_missing: &'static str,
+    no_description: &'static str,
+    no_missions: &'static str,
+    browse_only: &'static str,
+    practice_replay: &'static str,
+    inspect_mission: &'static str,
+    view_details: &'static str,
+    earned: &'static str,
+    not_earned: &'static str,
+    hall_walk_hint: &'static str,
+    hall_near: &'static str,
+    hall_enter: &'static str,
+    hall_exit: &'static str,
+    hall_no_exhibits: &'static str,
+}
+
+fn localized(context: &ApplicationContext, key: PortTextKey) -> &'static str {
+    match context.port_text(key) {
+        Ok(text) => text,
+        Err(error) => {
+            // A missing localization service is a host failure, not a reason
+            // to invent text. The catalogue's English row is the documented
+            // fallback for every locale, including an uninitialised one.
+            tracing::debug!("campaign manager using English fallback: {error}");
+            crate::localization::port_text(None, key)
+        }
+    }
+}
+
+macro_rules! campaign_labels {
+    ($resolve:expr; $($field:ident => $key:ident),+ $(,)?) => {
+        Self { $($field: $resolve(PortTextKey::$key)),+ }
+    };
+}
+
+impl CampaignLabels {
+    fn from_context(context: &ApplicationContext) -> Self {
+        let resolve = |key| localized(context, key);
+        campaign_labels!(resolve;
+            title => CampaignManagerTitle,
+            campaign_tab => CampaignTab,
+            hall_tab => HallOfDeedsTab,
+            achievements_tab => AchievementsTab,
+            details_tab => MissionDetailsTab,
+            walk_tab => WalkableHallTab,
+            back => BackButton,
+            previous => PreviousButton,
+            next => NextButton,
+            inspect => InspectButton,
+            details => DetailsButton,
+            leaderboard => LeaderboardButton,
+            full_board => FullCampaignBoardButton,
+            hint_details => CampaignHintDetails,
+            hint_achievements => CampaignHintAchievements,
+            hint_gallery => CampaignHintGallery,
+            hint_tree => CampaignHintTree,
+            locked => StatusLocked,
+            available => StatusAvailable,
+            in_progress => StatusInProgress,
+            completed => StatusCompleted,
+            lost => StatusLost,
+            expired => StatusExpired,
+            ready => AvailabilityReady,
+            completed_replay => AvailabilityCompletedReplay,
+            kind_story => KindStory,
+            kind_optional => KindOptional,
+            kind_ambush => KindAmbush,
+            kind_training => KindTraining,
+            kind_event => KindCampaignEvent,
+            kind_epilogue => KindEpilogue,
+            kind_archived => KindArchived,
+            kind_event_short => KindEvent,
+            kind_unplayed => KindUnplayed,
+            all_attempts => HistoryAllAttempts,
+            wins => HistoryWins,
+            current_campaign => HistoryCurrentCampaign,
+            attempts => HistoryAttempts,
+            best => HistoryBest,
+            score => HistoryScore,
+            date_unknown => HistoryDateUnknown,
+            time_unknown => HistoryTimeUnknown,
+            history_campaign => HistoryKindCampaign,
+            history_practice => HistoryKindPractice,
+            no_recording => HistoryNoRecording,
+            submitted => HistorySubmitted,
+            not_submitted => HistoryNotSubmitted,
+            see_status => HistorySeeStatus,
+            no_plays => HistoryNoPlays,
+            offered_here => HistoryOfferedHere,
+            entry_requirements => HistoryEntryRequirements,
+            mission_briefing => HistoryMissionBriefing,
+            briefing_missing => HistoryBriefingMissing,
+            no_description => SummaryNoDescription,
+            no_missions => SummaryNoMissions,
+            browse_only => SummaryBrowseOnly,
+            practice_replay => SummaryPracticeReplay,
+            inspect_mission => SummaryInspectMission,
+            view_details => SummaryViewDetails,
+            earned => SummaryEarned,
+            not_earned => SummaryNotEarned,
+            hall_walk_hint => HallWalkHint,
+            hall_near => HallNearExhibit,
+            hall_enter => HallEnterHint,
+            hall_exit => HallExitHint,
+            hall_no_exhibits => HallNoExhibits,
+        )
+    }
+
+    #[cfg(test)]
+    fn english() -> Self {
+        let resolve = |key| crate::localization::port_text(None, key);
+        campaign_labels!(resolve;
+            title => CampaignManagerTitle,
+            campaign_tab => CampaignTab,
+            hall_tab => HallOfDeedsTab,
+            achievements_tab => AchievementsTab,
+            details_tab => MissionDetailsTab,
+            walk_tab => WalkableHallTab,
+            back => BackButton,
+            previous => PreviousButton,
+            next => NextButton,
+            inspect => InspectButton,
+            details => DetailsButton,
+            leaderboard => LeaderboardButton,
+            full_board => FullCampaignBoardButton,
+            hint_details => CampaignHintDetails,
+            hint_achievements => CampaignHintAchievements,
+            hint_gallery => CampaignHintGallery,
+            hint_tree => CampaignHintTree,
+            locked => StatusLocked,
+            available => StatusAvailable,
+            in_progress => StatusInProgress,
+            completed => StatusCompleted,
+            lost => StatusLost,
+            expired => StatusExpired,
+            ready => AvailabilityReady,
+            completed_replay => AvailabilityCompletedReplay,
+            kind_story => KindStory,
+            kind_optional => KindOptional,
+            kind_ambush => KindAmbush,
+            kind_training => KindTraining,
+            kind_event => KindCampaignEvent,
+            kind_epilogue => KindEpilogue,
+            kind_archived => KindArchived,
+            kind_event_short => KindEvent,
+            kind_unplayed => KindUnplayed,
+            all_attempts => HistoryAllAttempts,
+            wins => HistoryWins,
+            current_campaign => HistoryCurrentCampaign,
+            attempts => HistoryAttempts,
+            best => HistoryBest,
+            score => HistoryScore,
+            date_unknown => HistoryDateUnknown,
+            time_unknown => HistoryTimeUnknown,
+            history_campaign => HistoryKindCampaign,
+            history_practice => HistoryKindPractice,
+            no_recording => HistoryNoRecording,
+            submitted => HistorySubmitted,
+            not_submitted => HistoryNotSubmitted,
+            see_status => HistorySeeStatus,
+            no_plays => HistoryNoPlays,
+            offered_here => HistoryOfferedHere,
+            entry_requirements => HistoryEntryRequirements,
+            mission_briefing => HistoryMissionBriefing,
+            briefing_missing => HistoryBriefingMissing,
+            no_description => SummaryNoDescription,
+            no_missions => SummaryNoMissions,
+            browse_only => SummaryBrowseOnly,
+            practice_replay => SummaryPracticeReplay,
+            inspect_mission => SummaryInspectMission,
+            view_details => SummaryViewDetails,
+            earned => SummaryEarned,
+            not_earned => SummaryNotEarned,
+            hall_walk_hint => HallWalkHint,
+            hall_near => HallNearExhibit,
+            hall_enter => HallEnterHint,
+            hall_exit => HallExitHint,
+            hall_no_exhibits => HallNoExhibits,
+        )
+    }
+
+    fn status(&self, state: MissionProgressState) -> &'static str {
+        match state {
+            MissionProgressState::Locked => self.locked,
+            MissionProgressState::Available => self.available,
+            MissionProgressState::InProgress => self.in_progress,
+            MissionProgressState::Completed => self.completed,
+            MissionProgressState::Lost => self.lost,
+            MissionProgressState::Expired => self.expired,
+        }
+    }
+
+    fn kind(&self, kind: MissionKind) -> &'static str {
+        match kind {
+            MissionKind::Story => self.kind_story,
+            MissionKind::Optional => self.kind_optional,
+            MissionKind::Ambush => self.kind_ambush,
+            MissionKind::Training => self.kind_training,
+            MissionKind::CampaignEvent => self.kind_event,
+            MissionKind::Epilogue => self.kind_epilogue,
+            MissionKind::Unavailable => self.kind_archived,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +510,17 @@ pub(crate) struct CampaignMapModalState {
     scroll_views: [ScrollView; 5],
     selected_play: usize,
     replay_status: String,
+    /// Port-owned sentences for one frame, resolved through the active locale.
+    labels: CampaignLabels,
+    /// The walkable world-space Hall is a client presentation mode. The
+    /// modal exhibit grid remains the default and keeps its original keys.
+    walkable_hall: bool,
+    hall_layout: WorldHallLayout,
+    hall_walker: WorldHallWalker,
+    /// Bit 0 up, 1 down, 2 left, 3 right. Held keys move the visitor between
+    /// frames, so walking is continuous rather than one cell per key press.
+    hall_held: u8,
+    hall_last_tick_ms: u32,
     #[cfg(not(target_arch = "wasm32"))]
     registration: Option<crate::leaderboard_registration::RegistrationHandle>,
     /// Only native builds poll leaderboard submissions from the campaign map.
@@ -323,6 +607,8 @@ impl CampaignMapModalState {
             scroll_views: campaign_scroll_views(&assets),
             assets,
             frame,
+            hall_layout: WorldHallLayout::new(graph.nodes.len()),
+            hall_walker: WorldHallWalker::at(WorldHallLayout::new(graph.nodes.len()).entrance),
             graph,
             presentation,
             exhibit_grid,
@@ -335,6 +621,10 @@ impl CampaignMapModalState {
             details_open: false,
             selected_play: 0,
             replay_status: String::new(),
+            labels: CampaignLabels::from_context(application_context),
+            walkable_hall: false,
+            hall_held: 0,
+            hall_last_tick_ms: crate::window::process_uptime_ms(),
             #[cfg(not(target_arch = "wasm32"))]
             registration: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -414,6 +704,8 @@ impl CampaignMapModalState {
             assets,
             frame: FrameWnd::default(),
             exhibit_grid: ExhibitGridNavigator::new(graph.nodes.len(), selected_progress),
+            hall_layout: WorldHallLayout::new(graph.nodes.len()),
+            hall_walker: WorldHallWalker::at(WorldHallLayout::new(graph.nodes.len()).entrance),
             graph,
             presentation: match view_config.campaign_presentation {
                 CampaignPresentationMode::ClassicMap => CampaignPresentationMode::ProgressTree,
@@ -428,6 +720,10 @@ impl CampaignMapModalState {
             details_open: false,
             selected_play: 0,
             replay_status: String::new(),
+            labels: CampaignLabels::from_context(application_context),
+            walkable_hall: false,
+            hall_held: 0,
+            hall_last_tick_ms: crate::window::process_uptime_ms(),
             #[cfg(not(target_arch = "wasm32"))]
             registration: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -457,27 +753,43 @@ impl CampaignMapModalState {
         );
         let exit_requested = events.iter().any(|event| matches!(event, GameEvent::Quit));
         let choice = self.handle_events(events, transform, true);
+        self.advance_hall();
         layout::enter_modal_gpu_phase(renderer);
-        render_campaign_progress(
-            renderer,
-            transform,
-            &self.graph,
-            &self.assets,
-            ProgressViewState {
-                selected: self.selected_progress,
-                presentation: self.presentation,
-                show_achievement_badges: self.show_achievement_badges,
-                lifetime_totals: self.lifetime_totals,
-                browsing: true,
-                achievement_overview: self.achievement_overview,
-                details_scroll: self.details_offset(),
-                history_scroll: self.scroll_views[HISTORY_VIEW].offset(),
-                selected_play: self.selected_play,
-            },
-            &self.replay_status,
-            Some(&self.scroll_views),
-            Some(&self.recording_index),
-        );
+        if self.walkable_hall {
+            render_walkable_hall(
+                renderer,
+                transform,
+                &self.graph,
+                &self.assets,
+                self.progress_view(true),
+                &self.labels,
+                &self.hall_layout,
+                self.hall_walker,
+                self.hall_camera(),
+            );
+        } else {
+            render_campaign_progress(
+                renderer,
+                transform,
+                &self.graph,
+                &self.assets,
+                ProgressViewState {
+                    selected: self.selected_progress,
+                    presentation: self.presentation,
+                    show_achievement_badges: self.show_achievement_badges,
+                    lifetime_totals: self.lifetime_totals,
+                    browsing: true,
+                    achievement_overview: self.achievement_overview,
+                    details_scroll: self.details_offset(),
+                    history_scroll: self.scroll_views[HISTORY_VIEW].offset(),
+                    selected_play: self.selected_play,
+                },
+                &self.labels,
+                &self.replay_status,
+                Some(&self.scroll_views),
+                Some(&self.recording_index),
+            );
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.draw_registration(renderer, transform);
         if let Some(cursor) = cursor {
@@ -521,6 +833,7 @@ impl CampaignMapModalState {
             )
         };
         let final_choice = self.handle_events(events, input_transform, false);
+        self.advance_hall();
         let transform = if self.presentation == CampaignPresentationMode::ClassicMap {
             transform
         } else {
@@ -541,26 +854,41 @@ impl CampaignMapModalState {
                 self,
             ),
             CampaignPresentationMode::ProgressTree | CampaignPresentationMode::SherwoodMuseum => {
-                render_campaign_progress(
-                    renderer,
-                    transform,
-                    &self.graph,
-                    &self.assets,
-                    ProgressViewState {
-                        selected: self.selected_progress,
-                        presentation: self.presentation,
-                        show_achievement_badges: self.show_achievement_badges,
-                        lifetime_totals: self.lifetime_totals,
-                        browsing: false,
-                        achievement_overview: self.achievement_overview,
-                        details_scroll: self.details_offset(),
-                        history_scroll: self.scroll_views[HISTORY_VIEW].offset(),
-                        selected_play: self.selected_play,
-                    },
-                    &self.replay_status,
-                    Some(&self.scroll_views),
-                    Some(&self.recording_index),
-                )
+                if self.walkable_hall {
+                    render_walkable_hall(
+                        renderer,
+                        transform,
+                        &self.graph,
+                        &self.assets,
+                        self.progress_view(false),
+                        &self.labels,
+                        &self.hall_layout,
+                        self.hall_walker,
+                        self.hall_camera(),
+                    );
+                } else {
+                    render_campaign_progress(
+                        renderer,
+                        transform,
+                        &self.graph,
+                        &self.assets,
+                        ProgressViewState {
+                            selected: self.selected_progress,
+                            presentation: self.presentation,
+                            show_achievement_badges: self.show_achievement_badges,
+                            lifetime_totals: self.lifetime_totals,
+                            browsing: false,
+                            achievement_overview: self.achievement_overview,
+                            details_scroll: self.details_offset(),
+                            history_scroll: self.scroll_views[HISTORY_VIEW].offset(),
+                            selected_play: self.selected_play,
+                        },
+                        &self.labels,
+                        &self.replay_status,
+                        Some(&self.scroll_views),
+                        Some(&self.recording_index),
+                    )
+                }
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -582,9 +910,170 @@ impl CampaignMapModalState {
             .is_some_and(|start| now_ms.wrapping_sub(start) >= 500)
     }
 
+    fn hall_camera(&self) -> ViewportState {
+        ViewportState::for_presentation_world(
+            engine_coordinates::ScreenSize::new(HALL_VIEW_W as f32, HALL_VIEW_H as f32),
+            self.hall_layout.size,
+            self.hall_walker.position,
+            0.9,
+        )
+    }
+
+    /// Advance the visitor using host elapsed time. This is presentation
+    /// state only: no campaign value, reward, or simulation frame changes.
+    fn advance_hall(&mut self) {
+        let now = crate::window::process_uptime_ms();
+        let elapsed = now.wrapping_sub(self.hall_last_tick_ms).min(100);
+        self.hall_last_tick_ms = now;
+        if !self.walkable_hall {
+            return;
+        }
+        let dx = f32::from((self.hall_held & HALL_RIGHT != 0) as u8)
+            - f32::from((self.hall_held & HALL_LEFT != 0) as u8);
+        let dy = f32::from((self.hall_held & HALL_DOWN != 0) as u8)
+            - f32::from((self.hall_held & HALL_UP != 0) as u8);
+        self.hall_walker
+            .advance(dx, dy, elapsed, self.hall_layout.size);
+    }
+
+    fn enter_hall(&mut self) {
+        if self.graph.nodes.is_empty() {
+            return;
+        }
+        self.walkable_hall = true;
+        self.details_open = false;
+        self.achievement_overview = false;
+        self.replay_status.clear();
+        self.hall_held = 0;
+        self.hall_last_tick_ms = crate::window::process_uptime_ms();
+    }
+
+    fn leave_hall(&mut self) {
+        self.walkable_hall = false;
+        self.hall_held = 0;
+    }
+
+    fn open_nearby_exhibit(&mut self) -> bool {
+        let Some(index) = self
+            .hall_layout
+            .exhibit_at(self.hall_walker.position)
+            .filter(|index| *index < self.graph.nodes.len())
+        else {
+            return false;
+        };
+        self.open_exhibit(index)
+    }
+
+    fn open_exhibit(&mut self, index: usize) -> bool {
+        if index >= self.graph.nodes.len() {
+            return false;
+        }
+        self.selected_progress = index;
+        self.exhibit_grid = ExhibitGridNavigator::new(self.graph.nodes.len(), index);
+        self.selected_play = 0;
+        self.scroll_views[HISTORY_VIEW].reset();
+        self.scroll_views[TEXT_VIEW].reset();
+        self.replay_status.clear();
+        self.leave_hall();
+        self.details_open = true;
+        self.sync_scroll_views(true);
+        true
+    }
+
+    /// Hall input runs before every other campaign-manager routing so WASD
+    /// never leaks into the modal grid while the visitor is walking.
+    fn handle_hall_event(
+        &mut self,
+        event: &GameEvent,
+        transform: MenuTransform,
+    ) -> Option<EventFlow> {
+        if !self.walkable_hall {
+            return None;
+        }
+        let direction = |keycode| match keycode {
+            Keycode::Up | Keycode::Char(b'w') => Some(HALL_UP),
+            Keycode::Down | Keycode::Char(b's') => Some(HALL_DOWN),
+            Keycode::Left | Keycode::Char(b'a') => Some(HALL_LEFT),
+            Keycode::Right | Keycode::Char(b'd') => Some(HALL_RIGHT),
+            _ => None,
+        };
+        match event {
+            GameEvent::KeyDown { keycode, .. } => match keycode {
+                Keycode::Char(b'h') => {
+                    self.leave_hall();
+                    Some(EventFlow::Skip)
+                }
+                Keycode::Escape => {
+                    self.leave_hall();
+                    Some(EventFlow::Skip)
+                }
+                Keycode::Return | Keycode::KpEnter | Keycode::Space => {
+                    self.open_nearby_exhibit();
+                    Some(EventFlow::Skip)
+                }
+                _ => match direction(*keycode) {
+                    Some(bit) => {
+                        self.hall_held |= bit;
+                        Some(EventFlow::Skip)
+                    }
+                    None => None,
+                },
+            },
+            GameEvent::KeyUp { keycode, .. } => direction(*keycode).map(|bit| {
+                self.hall_held &= !bit;
+                EventFlow::Skip
+            }),
+            GameEvent::MouseDown(x, y, 1, clicks) => {
+                let (vx, vy) = transform.from_screen(*x, *y);
+                self.input.virt_x = vx as f32;
+                self.input.virt_y = vy as f32;
+                // Header chrome stays reachable from the hall, including the
+                // tab that returns to the modal grid and the Back button.
+                if (76..116).contains(&vy) || (128..160).contains(&vy) {
+                    return None;
+                }
+                let (px, py) = (vx - HALL_ORIGIN_X, vy - HALL_ORIGIN_Y);
+                let inside = (0..HALL_VIEW_W).contains(&px) && (0..HALL_VIEW_H).contains(&py);
+                if !inside {
+                    return Some(EventFlow::Skip);
+                }
+                let camera = self.hall_camera();
+                let world = camera
+                    .screen_to_map(engine_coordinates::ScreenPoint::new(px as f32, py as f32));
+                if let Some(index) = world
+                    .and_then(|point| self.hall_layout.exhibit_at(point))
+                    .filter(|index| *index < self.graph.nodes.len())
+                {
+                    self.selected_progress = index;
+                    self.exhibit_grid = ExhibitGridNavigator::new(self.graph.nodes.len(), index);
+                    if *clicks >= 2 {
+                        self.open_exhibit(index);
+                    }
+                }
+                Some(EventFlow::Skip)
+            }
+            GameEvent::Quit => None,
+            _ => Some(EventFlow::Skip),
+        }
+    }
+
     fn details_offset(&self) -> Option<usize> {
         self.details_open
             .then(|| self.scroll_views[TEXT_VIEW].offset())
+    }
+
+    fn progress_view(&self, browsing: bool) -> ProgressViewState {
+        ProgressViewState {
+            selected: self.selected_progress,
+            presentation: self.presentation,
+            show_achievement_badges: self.show_achievement_badges,
+            lifetime_totals: self.lifetime_totals,
+            browsing,
+            achievement_overview: self.achievement_overview,
+            details_scroll: self.details_offset(),
+            history_scroll: self.scroll_views[HISTORY_VIEW].offset(),
+            selected_play: self.selected_play,
+        }
     }
 
     fn sync_scroll_views(&mut self, reveal: bool) {
@@ -612,8 +1101,9 @@ impl CampaignMapModalState {
                     .progress_font
                     .as_ref()
                     .expect("mission details font");
-                text_view
-                    .set_total(detail_lines(node, font, text_view.content_width() - 32).count());
+                text_view.set_total(
+                    detail_lines(node, font, text_view.content_width() - 32, &self.labels).count(),
+                );
             }
             if reveal || initialize {
                 self.scroll_views[TREE_VIEW].reveal(node.depth);
@@ -1033,6 +1523,18 @@ impl CampaignMapModalState {
 
         self.sync_scroll_views(false);
         for event in events {
+            // Walking owns every key until the visitor leaves the hall; only
+            // header chrome stays reachable so the tabs and Back keep working.
+            if let Some(flow) = self.handle_hall_event(&event, transform) {
+                if matches!(flow, EventFlow::Finish(_)) {
+                    final_choice = match flow {
+                        EventFlow::Finish(choice) => Some(choice),
+                        _ => unreachable!(),
+                    };
+                    break;
+                }
+                continue;
+            }
             // Campaign manager predates the shared modal widget bridge, so
             // normalize controller navigation here before its keyboard-only
             // event routing. This also makes B consistently close details or
@@ -1108,6 +1610,16 @@ impl CampaignMapModalState {
 
     /// Key arms keep the original guard order; only `KeyDown` reaches here.
     fn handle_key_down(&mut self, keycode: Keycode, browsing: bool) -> EventFlow {
+        if keycode == Keycode::Char(b'h')
+            && self.presentation != CampaignPresentationMode::ClassicMap
+        {
+            if self.walkable_hall {
+                self.leave_hall();
+            } else {
+                self.enter_hall();
+            }
+            return EventFlow::Skip;
+        }
         match keycode {
             Keycode::Char(b'r' | b'd' | b'b')
                 if self.presentation != CampaignPresentationMode::ClassicMap =>
@@ -1121,6 +1633,7 @@ impl CampaignMapModalState {
             }
             Keycode::Escape => return EventFlow::Finish(CampaignMapChoice::Quit),
             Keycode::Tab => {
+                self.leave_hall();
                 self.achievement_overview = false;
                 self.details_open = false;
                 self.selected_play = 0;
@@ -1314,6 +1827,14 @@ impl CampaignMapModalState {
     ) -> Option<EventFlow> {
         if (76..116).contains(&vy) {
             return Some(self.handle_progress_tab_click(vx));
+        }
+        if (128..160).contains(&vy) && (700..992).contains(&vx) {
+            if self.walkable_hall {
+                self.leave_hall();
+            } else {
+                self.enter_hall();
+            }
+            return Some(EventFlow::Skip);
         }
         if (490..526).contains(&vy) && !self.achievement_overview && !self.details_open {
             if (588..804).contains(&vx) {
@@ -1870,6 +2391,7 @@ fn render_campaign_progress(
     graph: &CampaignProgressGraph,
     assets: &CampaignMapAssets,
     view: ProgressViewState,
+    labels: &CampaignLabels,
     replay_status: &str,
     scroll_views: Option<&[ScrollView; 5]>,
     recording_index: Option<&crate::mission_replays::RecordingIndex>,
@@ -1904,8 +2426,9 @@ fn render_campaign_progress(
             if let Some(offset) = details_scroll {
                 let text_view = &mut capture_views[TEXT_VIEW];
                 let font = assets.progress_font.as_ref().expect("mission details font");
-                text_view
-                    .set_total(detail_lines(node, font, text_view.content_width() - 32).count());
+                text_view.set_total(
+                    detail_lines(node, font, text_view.content_width() - 32, labels).count(),
+                );
                 capture_views[TEXT_VIEW].set_offset(offset);
             }
         }
@@ -1917,7 +2440,7 @@ fn render_campaign_progress(
         GALLERY_VIEW
     }]
     .offset();
-    render_progress_header(renderer, transform, graph, assets, view);
+    render_progress_header(renderer, transform, graph, assets, view, labels);
     let font = assets
         .progress_font
         .as_ref()
@@ -1927,7 +2450,7 @@ fn render_campaign_progress(
         renderer,
         font,
         transform,
-        "Full campaign board (F)",
+        labels.full_board,
         (32, 712, 308, 36),
         false,
     );
@@ -1936,15 +2459,7 @@ fn render_campaign_progress(
         return;
     }
     if graph.nodes.is_empty() {
-        progress_text(
-            renderer,
-            font,
-            transform,
-            "No campaign missions in this content.",
-            32,
-            184,
-            960,
-        );
+        progress_text(renderer, font, transform, labels.no_missions, 32, 184, 960);
         return;
     }
     let node = &graph.nodes[selected];
@@ -1956,13 +2471,23 @@ fn render_campaign_progress(
             assets,
             views,
             selected_play,
+            labels,
             replay_status,
             recording_index,
         );
         return;
     }
-    render_progress_cards(renderer, transform, graph, assets, view, views, card_offset);
-    render_progress_summary(renderer, transform, graph, assets, view);
+    render_progress_cards(
+        renderer,
+        transform,
+        graph,
+        assets,
+        view,
+        labels,
+        views,
+        card_offset,
+    );
+    render_progress_summary(renderer, transform, graph, assets, view, labels);
     if !replay_status.is_empty() {
         progress_rect(renderer, transform, (350, 712, 478, 40), (12, 20, 13));
         progress_text(renderer, font, transform, replay_status, 356, 722, 470);
@@ -1975,6 +2500,7 @@ fn render_progress_header(
     graph: &CampaignProgressGraph,
     assets: &CampaignMapAssets,
     view: ProgressViewState,
+    labels: &CampaignLabels,
 ) {
     let ProgressViewState {
         presentation,
@@ -2002,15 +2528,7 @@ fn render_progress_header(
         .as_ref()
         .expect("campaign title font");
     let gallery = presentation == CampaignPresentationMode::SherwoodMuseum;
-    progress_text(
-        renderer,
-        title_font,
-        transform,
-        "Campaign Manager",
-        32,
-        30,
-        560,
-    );
+    progress_text(renderer, title_font, transform, labels.title, 32, 30, 560);
     progress_text(
         renderer,
         font,
@@ -2038,7 +2556,7 @@ fn render_progress_header(
         renderer,
         font,
         transform,
-        "Campaign",
+        labels.campaign_tab,
         (32, 76, 176, 40),
         presentation == CampaignPresentationMode::ProgressTree
             && !achievement_overview
@@ -2048,7 +2566,7 @@ fn render_progress_header(
         renderer,
         font,
         transform,
-        "Hall of Deeds",
+        labels.hall_tab,
         (220, 76, 208, 40),
         presentation == CampaignPresentationMode::SherwoodMuseum
             && !achievement_overview
@@ -2059,7 +2577,7 @@ fn render_progress_header(
             renderer,
             font,
             transform,
-            "Achievements",
+            labels.achievements_tab,
             (440, 76, 208, 40),
             achievement_overview,
         );
@@ -2068,27 +2586,44 @@ fn render_progress_header(
         renderer,
         font,
         transform,
-        "Mission Details",
+        labels.details_tab,
         (660, 76, 208, 40),
         details_scroll.is_some(),
     );
-    progress_button(renderer, font, transform, "Back", (884, 76, 108, 40), false);
+    progress_button(
+        renderer,
+        font,
+        transform,
+        labels.back,
+        (884, 76, 108, 40),
+        false,
+    );
+    // The hint row also owns the entry point to the freely walkable hall,
+    // so the modal grid and the world-space view share one header.
     progress_text(
         renderer,
         font,
         transform,
         if details_scroll.is_some() {
-            "Briefing, requirements and recorded plays / Left and Right: select mission"
+            labels.hint_details
         } else if achievement_overview {
-            "Permanent achievements for this player"
+            labels.hint_achievements
         } else if gallery {
-            "Mission badges and best results across all attempts"
+            labels.hint_gallery
         } else {
-            "Story route above / side missions below / D: mission details"
+            labels.hint_tree
         },
         32,
         132,
-        960,
+        660,
+    );
+    progress_button(
+        renderer,
+        font,
+        transform,
+        labels.walk_tab,
+        (700, 128, 292, 30),
+        false,
     );
     progress_rect(renderer, transform, (32, 162, 960, 1), (70, 79, 59));
 }
@@ -2214,6 +2749,7 @@ fn render_progress_cards(
     graph: &CampaignProgressGraph,
     assets: &CampaignMapAssets,
     view: ProgressViewState,
+    labels: &CampaignLabels,
     views: &[ScrollView; 5],
     card_offset: usize,
 ) {
@@ -2247,12 +2783,12 @@ fn render_progress_cards(
     for (index, entry, rect) in visible_progress_cards(graph, presentation, selected, card_offset) {
         let (x, y, w, h) = rect;
         let (status, mut color) = match entry.state {
-            MissionProgressState::Completed => ("Completed", (102, 157, 101)),
-            MissionProgressState::Available => ("Available", (193, 163, 78)),
-            MissionProgressState::InProgress => ("In progress", (193, 163, 78)),
-            MissionProgressState::Lost => ("Lost", (174, 102, 81)),
-            MissionProgressState::Expired => ("Expired", (139, 121, 103)),
-            MissionProgressState::Locked => ("Locked", (99, 112, 101)),
+            MissionProgressState::Completed => (labels.completed, (102, 157, 101)),
+            MissionProgressState::Available => (labels.available, (193, 163, 78)),
+            MissionProgressState::InProgress => (labels.in_progress, (193, 163, 78)),
+            MissionProgressState::Lost => (labels.lost, (174, 102, 81)),
+            MissionProgressState::Expired => (labels.expired, (139, 121, 103)),
+            MissionProgressState::Locked => (labels.locked, (99, 112, 101)),
         };
         if gallery {
             color = if entry.lifetime_win_count != 0 {
@@ -2298,15 +2834,15 @@ fn render_progress_cards(
             );
         }
         let kind = match entry.kind {
-            MissionKind::CampaignEvent => "Event",
-            MissionKind::Unavailable => "Archived",
-            kind => kind.label(),
+            MissionKind::CampaignEvent => labels.kind_event_short,
+            MissionKind::Unavailable => labels.kind_archived,
+            kind => labels.kind(kind),
         };
         let status = if gallery {
             if entry.lifetime_attempt_count == 0 {
-                format!("{kind} / Unplayed")
+                format!("{kind} / {}", labels.kind_unplayed)
             } else {
-                format!("{kind} / {} wins", entry.lifetime_win_count)
+                format!("{kind} / {} {}", entry.lifetime_win_count, labels.wins)
             }
         } else {
             format!("{kind} / {status}")
@@ -2322,7 +2858,7 @@ fn render_progress_cards(
         renderer,
         font,
         transform,
-        "Previous",
+        labels.previous,
         (32, 490, 176, 36),
         false,
     );
@@ -2330,7 +2866,7 @@ fn render_progress_cards(
         renderer,
         font,
         transform,
-        "Next",
+        labels.next,
         (816, 490, 176, 36),
         false,
     );
@@ -2338,7 +2874,7 @@ fn render_progress_cards(
         renderer,
         font,
         transform,
-        "Details (D)",
+        labels.details,
         (588, 490, 216, 36),
         false,
     );
@@ -2346,7 +2882,7 @@ fn render_progress_cards(
         renderer,
         font,
         transform,
-        "Leaderboard (L)",
+        labels.leaderboard,
         (222, 490, 352, 36),
         false,
     );
@@ -2358,6 +2894,7 @@ fn render_progress_summary(
     graph: &CampaignProgressGraph,
     assets: &CampaignMapAssets,
     view: ProgressViewState,
+    labels: &CampaignLabels,
 ) {
     let ProgressViewState {
         selected,
@@ -2377,28 +2914,36 @@ fn render_progress_summary(
         renderer,
         font,
         transform,
-        &format!("{} / {}", node.name, node.kind.label()),
+        &format!("{} / {}", node.name, labels.kind(node.kind)),
         32,
         550,
         960,
     );
     let mut record = format!(
-        "All attempts: {} / Wins: {}",
-        node.lifetime_attempt_count, node.lifetime_win_count
+        "{}: {} / {}: {}",
+        labels.all_attempts, node.lifetime_attempt_count, labels.wins, node.lifetime_win_count
     );
     if let Some(seconds) = node.best.fastest_win_seconds {
-        record.push_str(&format!(" / Best: {}m {:02}s", seconds / 60, seconds % 60));
+        record.push_str(&format!(
+            " / {}: {}m {:02}s",
+            labels.best,
+            seconds / 60,
+            seconds % 60
+        ));
     }
     if let Some(score) = node.best.highest_score {
-        record.push_str(&format!(" / Score: {score}"));
+        record.push_str(&format!(" / {}: {score}", labels.score));
     }
     let stats = if gallery {
         record
     } else {
         format!(
-            "Current campaign: {} / Attempts: {} / Wins: {}",
-            node.state.label(),
+            "{}: {} / {}: {} / {}: {}",
+            labels.current_campaign,
+            labels.status(node.state),
+            labels.attempts,
             node.attempt_count,
+            labels.wins,
             node.win_count
         )
     };
@@ -2410,7 +2955,7 @@ fn render_progress_summary(
         node.description
             .as_deref()
             .or(node.briefing.as_deref())
-            .unwrap_or("No mission description is available in this content."),
+            .unwrap_or(labels.no_description),
         32,
         616,
         960,
@@ -2443,7 +2988,11 @@ fn render_progress_summary(
                 &format!(
                     "{}: {}",
                     badge.label,
-                    if badge.earned { "earned" } else { "not earned" }
+                    if badge.earned {
+                        labels.earned
+                    } else {
+                        labels.not_earned
+                    }
                 ),
                 x + 18,
                 y,
@@ -2452,13 +3001,13 @@ fn render_progress_summary(
         }
     }
     let action = if browsing {
-        "Browse only / launch missions from Sherwood"
+        labels.browse_only
     } else if node.history_replay {
-        "Practice replay / campaign rewards unchanged"
+        labels.practice_replay
     } else if node.selectable {
-        "Double-click to inspect mission"
+        labels.inspect_mission
     } else {
-        "D: view mission details"
+        labels.view_details
     };
     progress_text(renderer, font, transform, action, 356, 722, 476);
     if !browsing && node.selectable {
@@ -2466,7 +3015,7 @@ fn render_progress_summary(
             renderer,
             font,
             transform,
-            "Inspect",
+            labels.inspect,
             (840, 712, 152, 40),
             false,
         );
@@ -2481,6 +3030,177 @@ fn render_progress_summary(
             132,
             448,
         );
+    }
+}
+
+/// The freely walkable world-space Hall of Deeds. Exhibits are projected map
+/// positions, not grid cards; the camera follows the visitor and only the
+/// exhibits inside the viewport are drawn. Inspecting is proximity-based and
+/// opens the same mission-details screen used by the modal gallery.
+fn render_walkable_hall(
+    renderer: &mut Renderer,
+    transform: MenuTransform,
+    graph: &CampaignProgressGraph,
+    assets: &CampaignMapAssets,
+    view: ProgressViewState,
+    labels: &CampaignLabels,
+    layout: &WorldHallLayout,
+    walker: WorldHallWalker,
+    camera: ViewportState,
+) {
+    render_progress_header(renderer, transform, graph, assets, view, labels);
+    let font = assets
+        .progress_font
+        .as_ref()
+        .expect("campaign manager needs a readable font");
+    progress_rect(
+        renderer,
+        transform,
+        (
+            HALL_ORIGIN_X - 2,
+            HALL_ORIGIN_Y - 2,
+            HALL_VIEW_W + 4,
+            HALL_VIEW_H + 4,
+        ),
+        (157, 137, 81),
+    );
+    progress_rect(
+        renderer,
+        transform,
+        (HALL_ORIGIN_X, HALL_ORIGIN_Y, HALL_VIEW_W, HALL_VIEW_H),
+        (6, 13, 8),
+    );
+    // A projected floor grid makes the camera motion legible without any
+    // mission asset dependency.
+    for x in (0..=layout.size.x as i32).step_by(120) {
+        let top = camera.map_to_screen(engine_coordinates::MapPoint::new(x as f32, 0.0));
+        let bottom =
+            camera.map_to_screen(engine_coordinates::MapPoint::new(x as f32, layout.size.y));
+        if let (Some(top), Some(bottom)) = (top, bottom) {
+            renderer.render_gpu_line(
+                transform.origin_x + HALL_ORIGIN_X + top.x as i32,
+                transform.origin_y + HALL_ORIGIN_Y + top.y as i32,
+                transform.origin_x + HALL_ORIGIN_X + bottom.x as i32,
+                transform.origin_y + HALL_ORIGIN_Y + bottom.y as i32,
+                [24, 37, 24],
+            );
+        }
+    }
+    for y in (0..=layout.size.y as i32).step_by(120) {
+        let left = camera.map_to_screen(engine_coordinates::MapPoint::new(0.0, y as f32));
+        let right =
+            camera.map_to_screen(engine_coordinates::MapPoint::new(layout.size.x, y as f32));
+        if let (Some(left), Some(right)) = (left, right) {
+            renderer.render_gpu_line(
+                transform.origin_x + HALL_ORIGIN_X + left.x as i32,
+                transform.origin_y + HALL_ORIGIN_Y + left.y as i32,
+                transform.origin_x + HALL_ORIGIN_X + right.x as i32,
+                transform.origin_y + HALL_ORIGIN_Y + right.y as i32,
+                [24, 37, 24],
+            );
+        }
+    }
+    let nearby = layout.exhibit_at(walker.position);
+    for exhibit in &layout.exhibits {
+        let Some(node) = graph.nodes.get(exhibit.node_index) else {
+            continue;
+        };
+        let Some(point) = camera.map_to_screen(exhibit.position) else {
+            continue;
+        };
+        let x = HALL_ORIGIN_X + point.x as i32;
+        let y = HALL_ORIGIN_Y + point.y as i32;
+        let color = if node.lifetime_win_count != 0 {
+            (102, 157, 101)
+        } else if node.lifetime_attempt_count != 0 {
+            (193, 163, 78)
+        } else {
+            (99, 112, 101)
+        };
+        let highlighted =
+            Some(exhibit.node_index) == nearby || Some(exhibit.node_index) == Some(view.selected);
+        progress_rect(
+            renderer,
+            transform,
+            (x - 84, y - 32, 168, 64),
+            if highlighted {
+                (30, 40, 19)
+            } else {
+                (12, 20, 14)
+            },
+        );
+        progress_rect(renderer, transform, (x - 84, y - 32, 4, 64), color);
+        progress_text(renderer, font, transform, &node.name, x - 76, y - 28, 150);
+        progress_text(
+            renderer,
+            font,
+            transform,
+            &format!("{} / {}", labels.kind(node.kind), labels.status(node.state)),
+            x - 76,
+            y + 2,
+            150,
+        );
+    }
+    if layout.exhibits.is_empty() {
+        progress_text(
+            renderer,
+            font,
+            transform,
+            labels.hall_no_exhibits,
+            48,
+            200,
+            900,
+        );
+    }
+    // The visitor is drawn last so plinths never cover them.
+    if let Some(point) = camera.map_to_screen(walker.position) {
+        let x = transform.origin_x + HALL_ORIGIN_X + point.x as i32;
+        let y = transform.origin_y + HALL_ORIGIN_Y + point.y as i32;
+        renderer.render_gpu_rect(x - 7, y - 14, 14, 14, [245, 210, 95, 255]);
+        renderer.render_gpu_rect(x - 4, y, 8, 14, [194, 165, 88, 255]);
+    }
+    progress_text(
+        renderer,
+        font,
+        transform,
+        labels.hall_walk_hint,
+        32,
+        722,
+        700,
+    );
+    if let Some(index) = nearby {
+        let name = graph
+            .nodes
+            .get(index)
+            .map(|node| node.name.as_str())
+            .unwrap_or("");
+        let availability = graph
+            .nodes
+            .get(index)
+            .map(|node| {
+                if node.selectable {
+                    labels.ready
+                } else if node.history_replay {
+                    labels.completed_replay
+                } else {
+                    labels.locked
+                }
+            })
+            .unwrap_or(labels.locked);
+        progress_text(
+            renderer,
+            font,
+            transform,
+            &format!(
+                "{}: {} ({}) / {}",
+                labels.hall_near, name, availability, labels.hall_enter
+            ),
+            650,
+            722,
+            342,
+        );
+    } else {
+        progress_text(renderer, font, transform, labels.hall_exit, 700, 722, 292);
     }
 }
 
@@ -2611,8 +3331,9 @@ fn detail_lines<'a>(
     node: &'a crate::campaign_progress::CampaignProgressNode,
     font: &'a Font,
     width: i32,
+    labels: &'a CampaignLabels,
 ) -> impl Iterator<Item = String> + 'a {
-    detail_sections(node).flat_map(move |text| {
+    detail_sections(node, labels).flat_map(move |text| {
         let blank_line = text.is_empty().then(String::new);
         let wrapped = (!text.is_empty())
             .then(|| layout::wrap_text_for_box_font(font, text, width, usize::MAX));
@@ -2625,21 +3346,22 @@ fn detail_lines<'a>(
     })
 }
 
-fn detail_sections(
-    node: &crate::campaign_progress::CampaignProgressNode,
-) -> impl Iterator<Item = &str> {
-    let requirements = std::iter::once("This mission is currently offered in Sherwood.")
+fn detail_sections<'a>(
+    node: &'a crate::campaign_progress::CampaignProgressNode,
+    labels: &'a CampaignLabels,
+) -> impl Iterator<Item = &'a str> + 'a {
+    let requirements = std::iter::once(labels.offered_here)
         .filter(move |_| node.availability_notes.is_empty())
         .chain(node.availability_notes.iter().map(String::as_str));
-    std::iter::once("ENTRY REQUIREMENTS")
+    std::iter::once(labels.entry_requirements)
         .chain(requirements)
         .chain([
             "",
-            "MISSION BRIEFING",
+            labels.mission_briefing,
             node.briefing
                 .as_deref()
                 .or(node.description.as_deref())
-                .unwrap_or("No mission briefing is available in this content."),
+                .unwrap_or(labels.briefing_missing),
         ])
 }
 
@@ -2661,6 +3383,7 @@ fn render_mission_details(
     assets: &CampaignMapAssets,
     views: &[ScrollView; 5],
     selected_play: usize,
+    labels: &CampaignLabels,
     status: &str,
     recording_index: Option<&crate::mission_replays::RecordingIndex>,
 ) {
@@ -2670,7 +3393,7 @@ fn render_mission_details(
         renderer,
         font,
         transform,
-        "Leaderboard (L)",
+        labels.leaderboard,
         (738, 176, 254, 36),
         false,
     );
@@ -2678,14 +3401,14 @@ fn render_mission_details(
         renderer,
         font,
         transform,
-        &format!("{} / {}", node.kind.label(), node.state.label()),
+        &format!("{} / {}", labels.kind(node.kind), labels.status(node.state)),
         32,
         218,
         512,
     );
     progress_rect(renderer, transform, (32, 254, 512, 408), (12, 20, 13));
     let text_view = &views[TEXT_VIEW];
-    let lines = detail_lines(node, font, text_view.content_width() - 32);
+    let lines = detail_lines(node, font, text_view.content_width() - 32, labels);
     let text_scroll = text_view.offset();
     for (row, text) in lines
         .skip(text_scroll)
@@ -2707,21 +3430,13 @@ fn render_mission_details(
         renderer,
         font,
         transform,
-        &format!("Previous plays ({})", node.plays.len()),
+        &format!("{} ({})", labels.all_attempts, node.plays.len()),
         560,
         218,
         432,
     );
     if node.plays.is_empty() {
-        progress_text(
-            renderer,
-            font,
-            transform,
-            "No previous plays recorded.",
-            572,
-            280,
-            408,
-        );
+        progress_text(renderer, font, transform, labels.no_plays, 572, 280, 408);
     }
     let history_view = &views[HISTORY_VIEW];
     let history_scroll = history_view.offset();
@@ -2742,15 +3457,17 @@ fn render_mission_details(
             .completed_at_unix_seconds()
             .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
             .map(|date| date.strftime("%Y-%m-%d %H:%M UTC").to_string())
-            .unwrap_or_else(|| "Date not recorded".into());
+            .unwrap_or_else(|| labels.date_unknown.to_owned());
         let duration = play
             .attempt
             .duration_seconds()
             .map(|s| format!("{}m {:02}s", s / 60, s % 60))
-            .unwrap_or_else(|| "Time unknown".into());
+            .unwrap_or_else(|| labels.time_unknown.to_owned());
         let kind = match play.attempt.kind() {
-            robin_engine::campaign_history::MissionAttemptKind::Campaign => "Campaign",
-            robin_engine::campaign_history::MissionAttemptKind::HistoryReplay => "Practice",
+            robin_engine::campaign_history::MissionAttemptKind::Campaign => labels.history_campaign,
+            robin_engine::campaign_history::MissionAttemptKind::HistoryReplay => {
+                labels.history_practice
+            }
         };
         let enhanced = play
             .attempt
@@ -2780,13 +3497,13 @@ fn render_mission_details(
                     .as_deref()
                     .and_then(|path| recording_index.map(|index| index.submission_info(path)))
                     .map(|info| if info.url.is_some() {
-                        "Submitted"
+                        labels.submitted
                     } else if info.can_submit {
-                        "Not submitted"
+                        labels.not_submitted
                     } else {
-                        "See status"
+                        labels.see_status
                     })
-                    .unwrap_or("No recording")
+                    .unwrap_or(labels.no_recording)
             ),
             572,
             y + 36,
@@ -3625,6 +4342,78 @@ mod browser_tests {
     use robin_engine::{mission::Mission, profiles::MissionProfile};
 
     #[test]
+    fn walkable_hall_opens_from_the_manager_and_is_browse_only() {
+        let mut state = browser();
+        let transform = progress_transform(1024, 768);
+        assert_eq!(
+            state.handle_events(vec![key(Keycode::Char(b'h'))], transform, true),
+            None
+        );
+        assert!(state.walkable_hall);
+        // Enter at the entrance reaches no exhibit and never launches a mission.
+        assert_eq!(
+            state.handle_events(vec![key(Keycode::Return)], transform, true),
+            None
+        );
+        assert!(!state.details_open);
+
+        state.hall_walker.position = state.hall_layout.exhibits[1].position;
+        assert_eq!(
+            state.handle_events(vec![key(Keycode::Return)], transform, true),
+            None
+        );
+        assert!(state.details_open);
+        assert!(!state.walkable_hall);
+        assert_eq!(state.selected_progress, 1);
+        assert_eq!(
+            state.handle_events(vec![key(Keycode::Return)], transform, true),
+            None,
+            "the walkable hall never commits a mission, even from the menu"
+        );
+    }
+
+    #[test]
+    fn holding_a_direction_moves_the_visitor_and_escape_returns_to_the_grid() {
+        let mut state = browser();
+        let transform = progress_transform(1024, 768);
+        state.enter_hall();
+        let start = state.hall_walker.position;
+        assert_eq!(
+            state.handle_events(vec![key(Keycode::Right)], transform, true),
+            None
+        );
+        assert_eq!(state.hall_held, HALL_RIGHT);
+        state.hall_last_tick_ms = state.hall_last_tick_ms.wrapping_sub(100);
+        state.advance_hall();
+        assert!(state.hall_walker.position.x > start.x);
+        assert_eq!(
+            state.handle_events(
+                vec![GameEvent::KeyUp {
+                    keycode: Keycode::Right,
+                    physical_key: None,
+                }],
+                transform,
+                true
+            ),
+            None
+        );
+        assert_eq!(state.hall_held, 0);
+        let stopped = state.hall_walker.position;
+        state.advance_hall();
+        assert_eq!(state.hall_walker.position, stopped);
+        assert_eq!(
+            state.handle_events(vec![key(Keycode::Escape)], transform, true),
+            None
+        );
+        assert!(!state.walkable_hall);
+        assert_eq!(
+            state.handle_events(vec![key(Keycode::Escape)], transform, true),
+            Some(CampaignMapChoice::Quit),
+            "the first Escape leaves the hall; the next leaves the manager"
+        );
+    }
+
+    #[test]
     fn attack_artwork_lookup_preserves_catalogue_slots_and_missing_surfaces() {
         let mut assets = CampaignMapAssets {
             attacks: std::array::from_fn(|index| {
@@ -3696,7 +4485,7 @@ mod browser_tests {
         let font = state.assets.progress_font.as_ref().unwrap();
         let width = state.scroll_views[TEXT_VIEW].content_width() - 32;
         let mut expected = Vec::new();
-        for section in detail_sections(node) {
+        for section in detail_sections(node, &CampaignLabels::english()) {
             if section.is_empty() {
                 expected.push(String::new());
             } else {
@@ -3710,13 +4499,16 @@ mod browser_tests {
         }
         assert!(expected.len() > DETAIL_VISIBLE_LINES);
         assert_eq!(
-            detail_lines(node, font, width).collect::<Vec<_>>(),
+            detail_lines(node, font, width, &CampaignLabels::english()).collect::<Vec<_>>(),
             expected
         );
-        assert_eq!(detail_lines(node, font, width).count(), expected.len());
+        assert_eq!(
+            detail_lines(node, font, width, &CampaignLabels::english()).count(),
+            expected.len()
+        );
         for offset in [0, 1, 5, expected.len() - 1, expected.len()] {
             assert_eq!(
-                detail_lines(node, font, width)
+                detail_lines(node, font, width, &CampaignLabels::english())
                     .skip(offset)
                     .take(DETAIL_VISIBLE_LINES)
                     .collect::<Vec<_>>(),
@@ -3736,8 +4528,9 @@ mod browser_tests {
         let node = &mut state.graph.nodes[0];
         node.briefing = Some("A long mission briefing with many words. ".repeat(40));
         let font = state.assets.progress_font.as_ref().unwrap();
-        let narrow = detail_lines(node, font, 120).collect::<Vec<_>>();
-        let wide = detail_lines(node, font, 480).collect::<Vec<_>>();
+        let labels = CampaignLabels::english();
+        let narrow = detail_lines(node, font, 120, &labels).collect::<Vec<_>>();
+        let wide = detail_lines(node, font, 480, &labels).collect::<Vec<_>>();
         assert!(narrow.len() > wide.len());
         for (width, lines) in [(120, narrow), (480, wide)] {
             for line in lines {
@@ -3753,7 +4546,8 @@ mod browser_tests {
         node.availability_notes = vec!["First requirement".into(), "".into(), "条件".into()];
         node.description = Some("Description".into());
         node.briefing = Some("Briefing 雪".into());
-        let sections: Vec<_> = detail_sections(node).collect();
+        let labels = CampaignLabels::english();
+        let sections: Vec<_> = detail_sections(node, &labels).collect();
         assert_eq!(
             sections,
             [
@@ -3776,7 +4570,7 @@ mod browser_tests {
         node.availability_notes.clear();
         node.briefing = Some(String::new());
         assert_eq!(
-            detail_sections(node).collect::<Vec<_>>(),
+            detail_sections(node, &CampaignLabels::english()).collect::<Vec<_>>(),
             [
                 "ENTRY REQUIREMENTS",
                 "This mission is currently offered in Sherwood.",
@@ -3786,10 +4580,13 @@ mod browser_tests {
             ]
         );
         node.briefing = None;
-        assert_eq!(detail_sections(node).last(), Some("Description"));
+        assert_eq!(
+            detail_sections(node, &CampaignLabels::english()).last(),
+            Some("Description")
+        );
         node.description = None;
         assert_eq!(
-            detail_sections(node).last(),
+            detail_sections(node, &CampaignLabels::english()).last(),
             Some("No mission briefing is available in this content.")
         );
     }
@@ -4003,7 +4800,8 @@ mod browser_tests {
                 detail_lines(
                     &state.graph.nodes[0],
                     state.assets.progress_font.as_ref().unwrap(),
-                    state.scroll_views[TEXT_VIEW].content_width() - 32
+                    state.scroll_views[TEXT_VIEW].content_width() - 32,
+                    &state.labels,
                 )
                 .count()
                     - DETAIL_VISIBLE_LINES
@@ -4160,6 +4958,8 @@ mod browser_tests {
             scroll_views: campaign_scroll_views(&CampaignMapAssets::default()),
             frame: FrameWnd::default(),
             exhibit_grid: ExhibitGridNavigator::new(graph.nodes.len(), 0),
+            hall_layout: WorldHallLayout::new(graph.nodes.len()),
+            hall_walker: WorldHallWalker::at(WorldHallLayout::new(graph.nodes.len()).entrance),
             graph,
             presentation: CampaignPresentationMode::ProgressTree,
             input: ModalInputState::new(),
@@ -4171,6 +4971,10 @@ mod browser_tests {
             details_open: false,
             selected_play: 0,
             replay_status: String::new(),
+            labels: CampaignLabels::english(),
+            walkable_hall: false,
+            hall_held: 0,
+            hall_last_tick_ms: 0,
             #[cfg(not(target_arch = "wasm32"))]
             registration: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -4584,6 +5388,8 @@ mod availability_tests {
             scroll_views: campaign_scroll_views(&assets),
             frame,
             exhibit_grid: ExhibitGridNavigator::new(graph.nodes.len(), 0),
+            hall_layout: WorldHallLayout::new(graph.nodes.len()),
+            hall_walker: WorldHallWalker::at(WorldHallLayout::new(graph.nodes.len()).entrance),
             graph,
             presentation: CampaignPresentationMode::ClassicMap,
             input: ModalInputState::new(),
@@ -4595,6 +5401,10 @@ mod availability_tests {
             details_open: false,
             selected_play: 0,
             replay_status: String::new(),
+            labels: CampaignLabels::english(),
+            walkable_hall: false,
+            hall_held: 0,
+            hall_last_tick_ms: 0,
             #[cfg(not(target_arch = "wasm32"))]
             registration: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -5236,6 +6046,7 @@ mod capture_tests {
                         node,
                         state.assets.progress_font.as_ref().unwrap(),
                         state.scroll_views[TEXT_VIEW].content_width() - 32,
+                        &state.labels,
                     )
                     .count()
                 })
@@ -5307,6 +6118,7 @@ mod capture_tests {
                             0
                         },
                     },
+                    &state.labels,
                     "",
                     None,
                     Some(&state.recording_index),

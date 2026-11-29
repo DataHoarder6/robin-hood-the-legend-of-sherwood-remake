@@ -488,3 +488,273 @@ de = "{percentage}% ({saved} von {total} gerettet)"
 [basic.PreservedLivesUnknownCount]
 en = "{percentage}% (count unavailable)"
 de = "{percentage}% (Anzahl nicht verfügbar)"
+
+# Campaign-manager chrome, mission status and history are port-owned text:
+# the shipping menu tables have no rows for a debriefing archive or a hall.
+[basic.CampaignManagerTitle]
+en = "Campaign Manager"
+de = "Kampagnenverwaltung"
+
+[basic.CampaignTab]
+en = "Campaign"
+de = "Kampagne"
+
+[basic.HallOfDeedsTab]
+en = "Hall of Deeds"
+de = "Halle der Taten"
+
+[basic.AchievementsTab]
+en = "Achievements"
+de = "Erfolge"
+
+[basic.MissionDetailsTab]
+en = "Mission Details"
+de = "Missionsdetails"
+
+[basic.WalkableHallTab]
+en = "Walk the Hall (H)"
+de = "Halle durchqueren (H)"
+
+[basic.BackButton]
+en = "Back"
+de = "Zurück"
+
+[basic.PreviousButton]
+en = "Previous"
+de = "Zurück"
+
+[basic.NextButton]
+en = "Next"
+de = "Weiter"
+
+[basic.InspectButton]
+en = "Inspect"
+de = "Ansehen"
+
+[basic.DetailsButton]
+en = "Details (D)"
+de = "Details (D)"
+
+[basic.LeaderboardButton]
+en = "Leaderboard (L)"
+de = "Rangliste (L)"
+
+[basic.FullCampaignBoardButton]
+en = "Full campaign board (F)"
+de = "Gesamtkampagne (F)"
+
+[basic.CampaignHintDetails]
+en = "Briefing, requirements and recorded plays / Left and Right: select mission"
+de = "Briefing, Bedingungen und aufgezeichnete Versuche / Links und Rechts: Mission wählen"
+
+[basic.CampaignHintAchievements]
+en = "Permanent achievements for this player"
+de = "Dauerhafte Erfolge dieser Spielfigur"
+
+[basic.CampaignHintGallery]
+en = "Mission badges and best results across all attempts"
+de = "Missionsabzeichen und Bestwerte über alle Versuche"
+
+[basic.CampaignHintTree]
+en = "Story route above / side missions below / D: mission details"
+de = "Geschichte oben / Nebenmissionen unten / D: Missionsdetails"
+
+[basic.StatusLocked]
+en = "Locked"
+de = "Gesperrt"
+
+[basic.StatusAvailable]
+en = "Available"
+de = "Verfügbar"
+
+[basic.StatusInProgress]
+en = "In progress"
+de = "In Bearbeitung"
+
+[basic.StatusCompleted]
+en = "Completed"
+de = "Abgeschlossen"
+
+[basic.StatusLost]
+en = "Lost"
+de = "Verloren"
+
+[basic.StatusExpired]
+en = "Expired"
+de = "Abgelaufen"
+
+[basic.AvailabilityReady]
+en = "Ready to start"
+de = "Bereit zum Start"
+
+[basic.AvailabilityCompletedReplay]
+en = "Completed - replay"
+de = "Abgeschlossen - Wiederholung"
+
+[basic.KindStory]
+en = "Story"
+de = "Geschichte"
+
+[basic.KindOptional]
+en = "Optional"
+de = "Optional"
+
+[basic.KindAmbush]
+en = "Ambush"
+de = "Hinterhalt"
+
+[basic.KindTraining]
+en = "Training"
+de = "Ausbildung"
+
+[basic.KindCampaignEvent]
+en = "Campaign event"
+de = "Kampagnenereignis"
+
+[basic.KindEpilogue]
+en = "Epilogue"
+de = "Epilog"
+
+[basic.KindArchived]
+en = "Archived / unavailable"
+de = "Archiviert / nicht verfügbar"
+
+[basic.KindEvent]
+en = "Event"
+de = "Ereignis"
+
+[basic.KindUnplayed]
+en = "Unplayed"
+de = "Ungespielt"
+
+[basic.HistoryAllAttempts]
+en = "All attempts"
+de = "Alle Versuche"
+
+[basic.HistoryWins]
+en = "Wins"
+de = "Siege"
+
+[basic.HistoryCurrentCampaign]
+en = "Current campaign"
+de = "Aktuelle Kampagne"
+
+[basic.HistoryAttempts]
+en = "Attempts"
+de = "Versuche"
+
+[basic.HistoryBest]
+en = "Best"
+de = "Bestwert"
+
+[basic.HistoryScore]
+en = "Score"
+de = "Punkte"
+
+[basic.HistoryDateUnknown]
+en = "Date not recorded"
+de = "Datum nicht aufgezeichnet"
+
+[basic.HistoryTimeUnknown]
+en = "Time unknown"
+de = "Zeit unbekannt"
+
+[basic.HistoryKindCampaign]
+en = "Campaign"
+de = "Kampagne"
+
+[basic.HistoryKindPractice]
+en = "Practice"
+de = "Übung"
+
+[basic.HistoryNoRecording]
+en = "No recording"
+de = "Keine Aufzeichnung"
+
+[basic.HistorySubmitted]
+en = "Submitted"
+de = "Eingereicht"
+
+[basic.HistoryNotSubmitted]
+en = "Not submitted"
+de = "Nicht eingereicht"
+
+[basic.HistorySeeStatus]
+en = "See status"
+de = "Status ansehen"
+
+[basic.HistoryNoPlays]
+en = "No previous plays recorded."
+de = "Keine früheren Versuche aufgezeichnet."
+
+[basic.HistoryOfferedHere]
+en = "This mission is currently offered in Sherwood."
+de = "Diese Mission wird derzeit in Sherwood angeboten."
+
+[basic.HistoryEntryRequirements]
+en = "ENTRY REQUIREMENTS"
+de = "ZUGANGSBEDINGUNGEN"
+
+[basic.HistoryMissionBriefing]
+en = "MISSION BRIEFING"
+de = "MISSIONSBRIEFING"
+
+[basic.HistoryBriefingMissing]
+en = "No mission briefing is available in this content."
+de = "Für diese Mission ist kein Briefing in den Daten vorhanden."
+
+[basic.SummaryNoDescription]
+en = "No mission description is available in this content."
+de = "Für diese Mission ist keine Beschreibung in den Daten vorhanden."
+
+[basic.SummaryNoMissions]
+en = "No campaign missions in this content."
+de = "Keine Kampagnenmissionen in den Daten vorhanden."
+
+[basic.SummaryBrowseOnly]
+en = "Browse only / launch missions from Sherwood"
+de = "Nur ansehen / Missionen in Sherwood starten"
+
+[basic.SummaryPracticeReplay]
+en = "Practice replay / campaign rewards unchanged"
+de = "Übungswiederholung / Kampagnenbelohnungen unverändert"
+
+[basic.SummaryInspectMission]
+en = "Double-click to inspect mission"
+de = "Doppelklick, um die Mission anzusehen"
+
+[basic.SummaryViewDetails]
+en = "D: view mission details"
+de = "D: Missionsdetails anzeigen"
+
+[basic.SummaryEarned]
+en = "earned"
+de = "erreicht"
+
+[basic.SummaryNotEarned]
+en = "not earned"
+de = "nicht erreicht"
+
+[basic.HallWalkHint]
+en = "WASD / arrows: walk / Enter: inspect the nearby exhibit / H or Escape: leave"
+de = "WASD / Pfeiltasten: laufen / Eingabe: nahes Exponat ansehen / H oder Esc: verlassen"
+
+[basic.HallNearExhibit]
+en = "Nearby exhibit"
+de = "Nahes Exponat"
+
+[basic.HallEnterHint]
+en = "Enter: open mission details"
+de = "Eingabe: Missionsdetails öffnen"
+
+[basic.HallExitHint]
+en = "Escape: return to the campaign manager"
+de = "Esc: zur Kampagnenverwaltung zurückkehren"
+
+[basic.HallNoExhibits]
+en = "No mission exhibits are available in this campaign."
+de = "In dieser Kampagne sind keine Missionsexponate verfügbar."
+
+[basic.SaveRecoveryGuidance]
+en = "Saves are unavailable. Repair the reported problem, then select {retry}. {quit} leaves this launch without saving. No files will be reset. Scroll with Up/Down or mouse wheel.\n\n{error}"
+de = "Speichern ist nicht möglich. Behebe das gemeldete Problem und wähle dann {retry}. {quit} beendet diesen Start ohne Speichern. Es werden keine Dateien zurückgesetzt. Mit Pfeiltasten oder Mausrad scrollen.\n\n{error}"
