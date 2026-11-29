@@ -8,6 +8,7 @@ claims the full walk must declare the assertions that prove it.
 
 from pathlib import Path
 import copy
+import itertools
 import sys
 import tempfile
 import types
@@ -1111,6 +1112,25 @@ class DeclarativeCampaignChoiceTest(unittest.TestCase):
                                   {"CampaignSelectNextMission": {"mission_idx": 5}})])
         self.assertEqual(run.choices[0]["suggested_choice"], 5)
         self.assertEqual(run.choices[0]["mission_idx"], 5)
+
+    def test_a_game_handoff_without_a_choice_satisfies_the_step(self):
+        """A campaign with one accessible mission may not open a choice map."""
+        run, host, posts = self.driver(state(campaign_facts(current_mission=21),
+                                             map="lincoln"))
+
+        def poll():
+            if run.latest[0]["map"] == "lincoln":
+                run.latest[0] = state(campaign_facts(current_mission=30),
+                                      map="nottingham", frame=200)
+
+        run.poll = mock.Mock(side_effect=poll)
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite.time, "monotonic",
+                                  side_effect=itertools.count(0, 10)):
+            run.commit_declarative_choice()
+        self.assertEqual(posts, [])
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("declarative_campaign_handoff", names)
 
     def test_the_step_waits_for_the_suggestion_and_for_the_pages_to_close(self):
         facts = campaign_facts(current_mission=21)

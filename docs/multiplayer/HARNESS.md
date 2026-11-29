@@ -224,7 +224,10 @@ own catalogue. The `--campaign-walk` flag restricts this suite to rows with a
 *declarative* campaign row. Once the row's `resolve` steps have closed their
 pages, the driver waits for `/state.campaign.awaiting_choice` and commits only
 the game's `suggested_choice` with `CampaignSelectNextMission`; it never names
-a mission index or ends a mission twice. The step is inherited through
+a mission index or ends a mission twice. When the game hands the party straight
+to a different published mission (a campaign with one accessible mission opens
+no map), the step records that handoff instead of inventing a choice. The step
+is inherited through
 `extends` (H36's children carry it) and cannot coexist with a `walk` binding,
 which already owns its own choices.
 

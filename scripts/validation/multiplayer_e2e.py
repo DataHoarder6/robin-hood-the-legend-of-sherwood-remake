@@ -2174,6 +2174,12 @@ class ScenarioRun:
         host = self.peer(step["peer"])
         deadline = time.monotonic() + max(
             SESSION_DEADLINE_S, self.expanded.get("settle_deadline_s", 0))
+        # The mission the row's debriefing just ended, read before the first
+        # poll can observe the replacement mission or its rebuild.
+        starting = (((self.latest.get(host.seat) or {}).get("campaign") or {})
+                    .get("current_mission"))
+        if not isinstance(starting, int) or isinstance(starting, bool):
+            starting = None
         while time.monotonic() < deadline:
             self.poll()
             self.dispatch_faults()
@@ -2182,6 +2188,9 @@ class ScenarioRun:
                 time.sleep(0.1)
                 continue
             state = self.latest.get(host.seat)
+            facts = (state or {}).get("campaign") or {}
+            if starting is None and isinstance(facts, dict):
+                starting = facts.get("current_mission")
             decision = campaign_walk_step(state, CAMPAIGN_WALK_RESULT)
             if decision["action"] == "error":
                 raise RuntimeError(f"{self.id}: campaign choice error: {decision['reason']}")
@@ -2195,6 +2204,19 @@ class ScenarioRun:
                 self.events.event("declarative_campaign_choice", peer=host.name,
                                   mission_idx=decision["mission_idx"],
                                   suggested_choice=decision["suggested_choice"])
+                return
+            # A campaign with one accessible mission hands the party straight
+            # to the next mission without opening the map. That is the game's
+            # handoff, not a missing choice: record the published transition
+            # and never invent a command or a mission order.
+            index = facts.get("current_mission")
+            if (starting is not None and isinstance(index, int) and index != starting
+                    and facts.get("next_mission_idx") is None
+                    and not (state or {}).get("presentation")):
+                self.last_fault_at = time.monotonic()
+                self.note_entered_missions()
+                self.events.event("declarative_campaign_handoff", peer=host.name,
+                                  from_mission=starting, to_mission=index)
                 return
             # No suggestion yet: the session is still ending the mission or
             # rebuilding Sherwood. Wait for the game's fact, never re-end.
