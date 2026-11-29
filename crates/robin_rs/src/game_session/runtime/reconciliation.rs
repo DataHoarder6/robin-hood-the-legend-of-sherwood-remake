@@ -11,7 +11,9 @@ pub(in crate::game_session) struct NetworkReconciliation {
     peer_hashes: BTreeMap<u32, u64>,
     local_hashes: BTreeMap<u32, u64>,
     /// Diagnostics: the most recent frame whose hashes were compared, match or
-    /// mismatch. Survives prediction recovery because the comparison happened.
+    /// mismatch. Survives prediction recovery because the comparison happened;
+    /// only a new `BeginSim` generation clears it (its frame belongs to the
+    /// generation that was abandoned, not the one starting now).
     last_compared_hash_frame: Option<u32>,
     /// Diagnostics: mismatches observed in this mission. A recovery reconnects
     /// but does not erase what the peer already observed.
@@ -116,6 +118,14 @@ impl NetworkReconciliation {
         comparisons
     }
 
+    /// A new `BeginSim` generation starts: forget the previous generation's
+    /// compared-frame diagnostic. Called only at that boundary — prediction
+    /// recovery keeps the sample because the comparison really happened, and
+    /// `desync_count` stays cumulative for the whole mission.
+    pub(in crate::game_session) fn reset_for_new_generation(&mut self) {
+        self.last_compared_hash_frame = None;
+    }
+
     pub(in crate::game_session) fn last_compared_hash_frame(&self) -> Option<u32> {
         self.last_compared_hash_frame
     }
@@ -187,6 +197,30 @@ mod tests {
         network.record_desync();
         network.abandon_prediction();
         assert_eq!(network.last_compared_hash_frame(), Some(25));
+        assert_eq!(network.desync_count(), 1);
+    }
+
+    #[test]
+    fn last_compared_hash_frame_survives_abandon_prediction_but_clears_at_generation_start() {
+        let mut network = NetworkReconciliation::default();
+        network.admit_remote_hash(25, 1);
+        network.remember_local_hash(25, 2);
+        assert_eq!(
+            network.take_due_comparisons(TimelineFrame::from_wire(25)),
+            vec![(25, 1, Some(2))]
+        );
+        assert_eq!(network.last_compared_hash_frame(), Some(25));
+
+        // A rollback/discarded prediction keeps the sample: that comparison
+        // happened against a real state, even though the state was abandoned.
+        network.abandon_prediction();
+        assert_eq!(network.last_compared_hash_frame(), Some(25));
+
+        // A new generation is the only boundary that clears it; the cumulative
+        // desync counter is unaffected.
+        network.record_desync();
+        network.reset_for_new_generation();
+        assert_eq!(network.last_compared_hash_frame(), None);
         assert_eq!(network.desync_count(), 1);
     }
 

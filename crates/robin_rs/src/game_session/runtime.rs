@@ -1171,6 +1171,10 @@ impl TimelineRuntime {
             }
             self.multiplayer.admission.apply(*event)?;
             if let MultiplayerAdmissionEvent::BeginSim { frame, .. } = event {
+                // The compared-frame diagnostic belongs to the generation that
+                // ended at this barrier. Prediction recovery must keep it, but a
+                // new mission's cadence must not inherit the old frame.
+                self.network.reset_for_new_generation();
                 self.multiplayer.record_begin_sim(*frame);
             }
         }
