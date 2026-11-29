@@ -269,16 +269,24 @@ host's field is always null and a process row names the joining seats —
 `hash-chain(every=N,include_transitions=true)` makes the whole run one chain
 instead of a set of per-row checks. It reads every `/state` sample the run
 recorded — never a slice starting at a row boundary — and treats each compared
-frame as a tick on the `every`-frame cadence. A simulation-generation change
-(a snapshot transition) is part of that chain, not a reset: with
-`include_transitions=true` a run with no transition snapshot fails, and a
-desync published at a snapshot boundary names that transition tick. The engine
-reports disagreement through `desync_count`, not a raw hash on `/state`, so
-that is the authority this oracle reads. Its `observed` record carries
-`ticks`, `transitions` and `first_disagreeing_tick`; the last is written into
-`summary.json` so a reader does not have to reconstruct the failing tick from
-the trace. A chain shorter than two compared frames, an off-cadence tick, a gap
-wider than `every`, or any desync fails the row.
+frame as a tick on the `every`-frame cadence. **This is a named proxy, not raw
+hash continuity:** `/state` carries no hash value and no raw-hash surface is
+added here. The claim is *no reported desync on the observed cadence plus a
+genuine generation handoff*. `/state` reports disagreement through a
+cumulative `desync_count`, so the oracle attributes a desync only to the sample
+where that counter increased — a single desync does not condemn every later
+tick. A handoff requires two distinct non-null `begin_sim_frame` generations on
+one seat: a pre-BeginSim `null` value is not a generation, so a `null -> int`
+change at first mission start is not a snapshot transition, and a single-
+mission run fails. A mismatch at a genuine handoff names that transition tick.
+The step tolerance is `hash_cadence`'s: a step wider than `every` passes only
+when the peer advanced far enough that the boundary could not have been
+sampled in between. Its `observed` record carries `ticks`, `transitions`,
+`first_disagreeing_tick`, the desync `seats` and the `basis` (the proxy
+limitation); the detail carrying the same limitation and the failing tick is
+written into `summary.json` with the check verdict. Fewer than two compared
+frames, an off-cadence tick, an unobservable step, or a desync increase fails
+the row.
 
 `transition.payload` is the `SnapshotTransitionPayload` variant the host
 committed — `"Save"` or `{"CampaignExit": "<GameCode wire name>"}` — because the exit code

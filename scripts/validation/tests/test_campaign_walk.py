@@ -507,6 +507,68 @@ class HashChainEvaluatorTest(unittest.TestCase):
         self.assertTrue(observed["transitions"] >= 1)
         self.assertIn("transition tick 75", detail)
 
+    def test_a_null_to_integer_generation_is_not_a_handoff(self):
+        # `begin_sim_frame` is null until the first BeginSim. A single-mission
+        # run's null -> int change is that mission's start, not a snapshot
+        # transition; the whole-run chain must refuse it.
+        trace = [hash_chain_sample(1, frame, compared=frame, generation=generation)
+                 for frame, generation in ((0, None), (25, None), (50, 0),
+                                           (75, 0), (100, 0))]
+        record = {"trace": trace, "peers": [{"seat": 1, "role": "client"}],
+                  "texts": {}}
+        ok, detail, observed = suite.evaluate_expectation(self.expectation, record)
+        self.assertFalse(ok, detail)
+        self.assertEqual(observed["transitions"], 0)
+        self.assertIn("handoff", detail)
+
+        # A run that never left the pre-BeginSim state proves even less.
+        record["trace"] = [hash_chain_sample(1, frame, compared=frame, generation=None)
+                           for frame in (0, 25, 50)]
+        ok, detail, observed = suite.evaluate_expectation(self.expectation, record)
+        self.assertFalse(ok, detail)
+
+    def test_a_cumulative_desync_is_attributed_only_to_the_increasing_tick(self):
+        # `desync_count` is cumulative, so every later sample still reports the
+        # one desync. Only the sample where the counter increased is the
+        # disagreeing tick; later ticks must not be labelled as desyncs.
+        trace = [hash_chain_sample(1, frame, compared=frame,
+                                   desync=0 if frame < 50 else 1,
+                                   generation=0 if frame < 75 else 75)
+                 for frame in (0, 25, 50, 75, 100, 125)]
+        record = {"trace": trace, "peers": [{"seat": 1, "role": "client"}],
+                  "texts": {}}
+        ok, detail, observed = suite.evaluate_expectation(self.expectation, record)
+        self.assertFalse(ok, detail)
+        self.assertEqual(observed["first_disagreeing_tick"], 50)
+        self.assertIn("desync at tick 50", detail)
+        for later in (75, 100, 125):
+            self.assertNotIn(f"desync at tick {later}", detail)
+            self.assertNotIn(f"transition tick {later}", detail)
+
+    def test_a_wide_step_with_enough_frame_advance_is_tolerated(self):
+        # The cadence tolerance already used by `hash_cadence`: a step wider
+        # than `every` is honest when the peer advanced too far for the
+        # boundary to have been sampled in between.
+        record = {"trace": [hash_chain_sample(1, 0, compared=0, generation=0),
+                            hash_chain_sample(1, 50, compared=50, generation=0)],
+                  "peers": [{"seat": 1, "role": "client"}], "texts": {}}
+        expectation = {"assert": "hash-chain", "every": 25,
+                       "include_transitions": False}
+        ok, detail, observed = suite.evaluate_expectation(expectation, record)
+        self.assertTrue(ok, detail)
+        self.assertEqual(observed["ticks"], [0, 50])
+
+    def test_the_observed_seats_field_names_seats_not_ticks(self):
+        _, detail, observed = suite.evaluate_expectation(
+            self.expectation, hash_chain_record(desync_at=50))
+        self.assertEqual(observed["seats"], [1], detail)
+
+    def test_the_detail_states_the_proxy_limitation(self):
+        _, detail, _ = suite.evaluate_expectation(
+            self.expectation, hash_chain_record())
+        self.assertIn("proxy", detail.lower())
+        self.assertIn("no reported desync", detail.lower())
+
     def test_hash_chain_token_is_verbatim(self):
         self.assertEqual(scenario_corpus.canonical(self.expectation),
                          "hash-chain(every=25,include_transitions=true)")

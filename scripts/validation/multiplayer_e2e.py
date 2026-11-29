@@ -705,56 +705,82 @@ def evaluate_hash_diverged(expectation, record):
     return ok, f"hash divergence counted on seats {peers}: {observed}", observed
 
 
-def _hash_chain_ticks(record):
-    """The run's compared boundaries and snapshot transitions, without resets.
+HASH_CHAIN_PROXY = (
+    "proxy: no reported desync on the observed cadence plus a genuine "
+    "generation handoff, not raw hash continuity; /state carries no raw hash")
 
-    Returns `(ticks, transition_ticks, disagreeing)`. `ticks` is every compared
-    frame the named seats published, `transition_ticks` is every frame at which
-    a simulation generation changed (the snapshot handoff), and `disagreeing`
-    maps a tick to the seats whose engine reported a desync there. Nothing is
-    reset at a row or generation boundary: a desync is kept at the tick where
-    it was published even when a later snapshot adoption clears the counter.
+
+def _hash_chain_ticks(record):
+    """The run's compared boundaries and genuine snapshot transitions.
+
+    Returns a dict with: `ticks` (every compared frame, sorted), `observations`
+    ((compared tick, sample frame, seat) in sample order), `transition_ticks`
+    (frames where one seat moved between two real BeginSim generations),
+    `transitions` (count of such moves), `generations` (seat -> list of its
+    distinct non-null generations) and `disagreeing` (tick -> seats whose
+    cumulative desync counter increased there).
+
+    `begin_sim_frame` is null before the first BeginSim, so a null -> int change
+    is the first mission's start, not a handoff: only changes between two
+    non-null generations count, and only after that seat's first non-null value
+    has been seen. `desync_count` is cumulative and is not reset at a snapshot
+    adoption, so only the sample where a seat's counter increased is recorded
+    as disagreeing.
     """
     ticks, transition_ticks, disagreeing = set(), set(), {}
-    previous = {}
+    observations = []
+    generations, previous_generation, previous_desync = {}, {}, {}
+    transitions = 0
     for peer, sample in record["trace"]:
         seat = peer["seat"]
         multiplayer = sample.get("multiplayer") or {}
+        frame = sample.get("frame")
         generation = multiplayer.get("begin_sim_frame")
-        at_transition = seat in previous and generation != previous[seat]
-        previous[seat] = generation
-        if at_transition and sample.get("frame") is not None:
-            transition_ticks.add(sample["frame"])
-        desync = (multiplayer.get("desync_count") or 0) > 0
-        if desync and at_transition and sample.get("frame") is not None:
-            # A mismatch at a snapshot still belongs to the chain: that
-            # boundary is a tick even when no new compare fired on it.
-            disagreeing.setdefault(sample["frame"], set()).add(seat)
+        desync = multiplayer.get("desync_count") or 0
+
+        if generation is not None:
+            seen = generations.setdefault(seat, [])
+            if generation not in seen:
+                seen.append(generation)
+            if seat in previous_generation and generation != previous_generation[seat]:
+                transitions += 1
+                if frame is not None:
+                    transition_ticks.add(frame)
+            previous_generation[seat] = generation
+
+        increased = seat in previous_desync and desync > previous_desync[seat]
+        previous_desync[seat] = desync
         compared = multiplayer.get("last_compared_hash_frame")
+        if increased:
+            tick = compared if compared is not None else frame
+            if tick is not None:
+                disagreeing.setdefault(tick, set()).add(seat)
         if compared is None:
             continue
         ticks.add(compared)
-        if desync:
-            disagreeing.setdefault(compared, set()).add(seat)
-    return sorted(ticks), sorted(transition_ticks), disagreeing
+        observations.append((compared, frame, seat))
+    return {"ticks": sorted(ticks), "observations": observations,
+            "transition_ticks": sorted(transition_ticks), "transitions": transitions,
+            "generations": generations, "disagreeing": disagreeing}
 
 
 def evaluate_hash_chain(expectation, record):
     """One continuous, equal hash chain across the whole run, transitions included.
 
-    `/state` publishes a compared-frame counter and a desync count, not the raw
-    hash; the engine's `desync_count` is the authority that a compared hash
-    disagreed. This oracle reads every sample the run recorded — never a
-    per-row slice — and builds one chain of compared boundaries across every
-    simulation generation, including the snapshot transitions where the frame
-    counter restarts. The first tick at which a seat reported a desync, or at
-    which the cadence broke, fails the row; `observed` carries
-    `first_disagreeing_tick` so `summary.json` names the place without a reader
-    reconstructing it from the trace.
+    This is a named proxy, not a raw-hash claim: `/state` publishes a compared
+    frame counter, a cumulative desync count and a generation marker, but no
+    hash value. The oracle reads every sample the run recorded — never a
+    per-row slice — and fails on a desync increase, an off-cadence tick, a
+    cadence step the peer could have observed, or a missing genuine handoff.
+    `observed` carries `first_disagreeing_tick` so `summary.json` names the
+    place without a reader reconstructing it from the trace, and `detail`
+    states the proxy limitation.
     """
     every = expectation["every"]
     include = expectation.get("include_transitions", True)
-    ticks, transition_ticks, disagreeing = _hash_chain_ticks(record)
+    chain = _hash_chain_ticks(record)
+    ticks, transition_ticks = chain["ticks"], chain["transition_ticks"]
+    disagreeing = chain["disagreeing"]
 
     problems = []
     if len(ticks) < 2:
@@ -762,13 +788,31 @@ def evaluate_hash_chain(expectation, record):
     for tick in ticks:
         if tick % every:
             problems.append(f"compared frame {tick} is not a multiple of {every}")
+    # The cadence tolerance is `hash_cadence`'s: a step wider than `every` is
+    # honest only when the peer advanced far enough that the boundary could not
+    # have been sampled in between. A dropped counter starts a new generation
+    # and is not a step in the old one.
+    frames_by_tick = {}
+    for tick, frame, _seat in chain["observations"]:
+        frames_by_tick.setdefault(tick, frame)
     for index in range(1, len(ticks)):
         before, after = ticks[index - 1], ticks[index]
-        if after - before > every:
+        if after <= before:
+            continue
+        step = after - before
+        if step % every:
             problems.append(
-                f"gap at tick {before + every}: chain jumped from {before} to {after}")
-    if include and not transition_ticks:
-        problems.append("no transition snapshot was observed, so the handoff is unproved")
+                f"compared frames jumped {before} -> {after}, a step that is not a "
+                f"multiple of {every}")
+        elif step != every:
+            earlier, later = frames_by_tick.get(before), frames_by_tick.get(after)
+            if (earlier is not None and later is not None
+                    and later - earlier < 2 * every):
+                problems.append(
+                    f"compared frames jumped {before} -> {after} while the peer advanced "
+                    f"only {later - earlier} frames")
+    if include and not any(len(seen) >= 2 for seen in chain["generations"].values()):
+        problems.append("no genuine generation handoff was observed, so the handoff is unproved")
 
     first = min(disagreeing, default=None)
     for tick in sorted(disagreeing):
@@ -776,10 +820,13 @@ def evaluate_hash_chain(expectation, record):
         problems.append(f"desync at {where} {tick}: seats {sorted(disagreeing[tick])}")
 
     detail = (f"continuous hash chain every {every}: ticks {ticks}, "
-              f"transitions {len(transition_ticks)}, first disagreeing tick {first}"
+              f"transitions {chain['transitions']}, first disagreeing tick {first}; "
+              + HASH_CHAIN_PROXY
               + ("" if not problems else "; " + "; ".join(problems)))
-    observed = {"ticks": ticks, "transitions": len(transition_ticks),
-                "first_disagreeing_tick": first, "seats": sorted(disagreeing)}
+    observed = {"ticks": ticks, "transitions": chain["transitions"],
+                "first_disagreeing_tick": first,
+                "seats": sorted({seat for owners in disagreeing.values() for seat in owners}),
+                "basis": HASH_CHAIN_PROXY}
     return not problems, detail, observed
 
 
