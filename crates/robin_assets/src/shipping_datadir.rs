@@ -892,6 +892,10 @@ mod v24_contract;
 #[path = "shipping_v15_contract.rs"]
 mod v15_contract;
 
+#[cfg(test)]
+#[path = "shipping_v18_contract.rs"]
+mod v18_contract;
+
 /// Explicit legacy adapter: install a shipping datadir as the process-wide instance so lower-level
 /// loaders can consult it for pre-parsed data. Installation and VFS mount
 /// failures are returned to the startup boundary.

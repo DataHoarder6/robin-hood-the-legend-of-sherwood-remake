@@ -9,14 +9,16 @@ Summary of a benchmark sweep looking at whether we can shrink the shipping datad
 
 ## Latest recorded outcome
 
-[Earlier replay preparation](perf/replay-plan-earlier.md): a bounded batch of
-exact mission files now starts before the normal mission-load boundary. Five
+Earlier replay preparation (the `perf/replay-plan-earlier.md` note was removed
+in the later docs cleanup, so its measurements are quoted here): a bounded batch
+of exact mission files now starts before the normal mission-load boundary. Five
 same-package 16 Mbit/s pairs all improved, with a median paired saving of
 **172 ms** and identical bytes. Loopback was mixed (median paired 39 ms slower).
 This comparison uses explicit captured HTTP gzip responses; its absolute times
 must not be compared directly with the older forced-Brotli benchmark.
 
-Transport qualification from the [follow-up investigation](perf/replay-wasm-transport-next.md):
+Transport qualification from the follow-up investigation (the
+`perf/replay-wasm-transport-next.md` note was removed in the same cleanup):
 the earlier 6,639,157-byte HTTP Brotli capture used a forced Brotli request. Local
 Wrangler with Chrome's normal mixed encoding header returned 7,822,465-byte gzip
 for both routes. The earlier replay benchmark explicitly served the captured
@@ -4532,3 +4534,30 @@ decoded terrain/minimap (the keep list read `payload.raw` after `seal` had
 moved it into the raw bundle), so the minimap never loaded;
 `ShippingMission::installed_browser_image_blobs` fixes it, with a regression
 test.
+
+## Shipping VQ codec contract (2026-11-29)
+
+The VQ context-model codec described above is a shipped format, not a library
+experiment: the converter emits `SpriteVqChunk` blobs, the mission bitcode
+carries them, and install decodes them into the exact bank grids. The older
+"library only — not yet wired" wording in `NEW_FEATURES.md` was stale; the
+v9/v10 schema sections above are the actual integration record. Today the
+codec generation is v17 (match gating), carried by datadir v24 / mission v15.
+
+`crates/robin_assets/src/shipping_v18_contract.rs` freezes that whole chain
+for the first time: three representative grids (standalone, base-coded, and
+star-2 coded against two siblings) pin (1) the SHA-256 of the concatenated
+`encode_grids_shipping` blobs, (2) the SHA-256 of the native mission wire bytes
+that carry them, (3) the materialized tile grids after zstd round-trip and
+merge in reverse fetch order, (4) the exact expanded RGB565 pixel words, and
+(5) the simulation opacity SHA-256 under both blue-pixel interpretations. Any
+format change must now show up as a deliberate golden update alongside the
+magic/version bump and regenerated data; it cannot silently change decoded
+pixels or simulation hit testing.
+
+`crates/robin_app/src/bin/convert_datadir/sprite_pipeline.rs` adds the
+converter-side counterpart: a family-coded blob through the production
+`encode_vq_groups` path is at least 40% smaller than standalone coding on a
+deterministic 1,024-tile fixture (78 B vs 150 B) and decodes back to the exact
+grid. `scripts/check-quality.sh assets` and `scripts/check-quality.sh tools`
+cover both halves.

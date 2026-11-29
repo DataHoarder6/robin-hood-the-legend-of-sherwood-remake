@@ -2196,11 +2196,18 @@ A list of which additional features we have added, which ones we might still wan
   invisible to the decoder, ~-2.9% on the RHS chunk bucket. Verified
   pixel-identical via `sprite_compression_probe --verify-shipping`.
 
-- **VQ sprite context-model codec** (`robin_assets::sprite_codec`, library
-  only — not yet wired into the shipping schema). Adaptive PPM + range coder
-  over tile-index grids with optional cross-variant base coding; measures the
-  full character corpus at 2.27x smaller than zstd-19. Integration design in
-  `docs/COMPRESSION.md` (schema v7 section).
+- **VQ sprite context-model codec** (`robin_assets::sprite_codec`, re-exported
+  from `robin_asset_codecs`). Adaptive PPM + range coder over tile-index grids
+  with cross-variant base and second-hub contexts. It is **wired into the
+  shipping schema**: `convert_datadir` writes one blob per RHS chunk, mission
+  install materializes the exact tile grids, and variant chunks declare their
+  family-hub chunks as explicit dependencies. Shipped since datadir/mission
+  schema v9/v10 (star-2), with the match-gated bitstream in v17; today's wire
+  is datadir v24 / mission v15. Measures the full character corpus at roughly
+  2.3x smaller than zstd-19, and family variants at ~3.9x. Frozen
+  blob/wire/pixel/simulation-hash contracts live in
+  `crates/robin_assets/src/shipping_v18_contract.rs`; measurements and history
+  are in `docs/COMPRESSION.md`.
 
 - **Touch camera gestures and native-refresh presentation**. Touch input now
   classifies taps, drags, double-taps, and two-finger transforms without

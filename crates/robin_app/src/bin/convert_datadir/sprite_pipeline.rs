@@ -686,6 +686,84 @@ mod tests {
         assert_eq!(*visited.borrow(), ["small", "popular"]);
     }
 
+    /// The converter plans a family variant against its hub and sends those
+    /// aligned grids through `encode_vq_groups`. Pin the payload win and the
+    /// exact grid roundtrip here: if either the pairing or the shipping codec
+    /// path regresses, character RHS chunks silently grow (or change pixels).
+    #[test]
+    fn family_coded_vq_payload_is_smaller_and_exact() {
+        const ALPHABET: u16 = 16;
+        const COLS: u16 = 4;
+        const ROWS: u16 = 256;
+        let base: Vec<u16> = (0..usize::from(COLS) * usize::from(ROWS))
+            .map(|index| ((index / 8) % usize::from(ALPHABET)) as u16)
+            .collect();
+        let variant: Vec<u16> = base
+            .iter()
+            .enumerate()
+            .map(|(index, &tile)| {
+                if index % 37 == 0 {
+                    (tile + 1) % ALPHABET
+                } else {
+                    tile
+                }
+            })
+            .collect();
+        let grid = || robin_assets::sprite_codec::SpriteGrid {
+            cols: COLS,
+            rows: ROWS,
+            indices: variant.as_slice(),
+        };
+        let standalone = robin_assets::sprite_codec::encode_grids_shipping(
+            ALPHABET,
+            &[grid()],
+            Some(&[None]),
+            Some(&[None]),
+            &[None],
+        )
+        .unwrap();
+        let template = SpriteVqChunk {
+            rhs: "Characters/FrozenVariant.rhs".into(),
+            base_rhs: Some("Characters/FrozenBase.rhs".into()),
+            base2_rhs: String::new(),
+            alphabet: ALPHABET,
+            sprite_ids: vec![1],
+            base_ids: vec![Some(0)],
+            base2_ids: Vec::new(),
+            self_refs: false,
+            blob: Vec::new(),
+        };
+        let groups = robin_assets::sprite_groups::encode_vq_groups(
+            &template,
+            &[grid()],
+            &[Some(base.as_slice())],
+            &[None],
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].rhs, template.rhs);
+        assert_eq!(groups[0].base_rhs, template.base_rhs);
+        assert!(
+            groups[0].blob.len() * 5 < standalone.len() * 3,
+            "family coding should save at least 40%: {} vs {} bytes",
+            groups[0].blob.len(),
+            standalone.len()
+        );
+        let decoded = robin_assets::sprite_codec::decode_grids_shipping(
+            ALPHABET,
+            &[(COLS, ROWS)],
+            Some(&[Some(base.as_slice())]),
+            Some(&[None]),
+            &[None],
+            &groups[0].blob,
+        )
+        .unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0], variant);
+    }
+
     #[test]
     fn hub_selection_breaks_ties_by_cost_then_name() {
         let names = ["Z", "A", "B"].map(str::to_owned);
