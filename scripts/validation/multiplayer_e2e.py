@@ -2227,7 +2227,10 @@ class ScenarioRun:
             "from_mission": from_mission,
             "game_event_count": 0,
             "game_event_seat": None,
-            "trace_cursor": len(self.trace),
+            # The handoff mission is already visible in the sample that
+            # revealed it, so the entry cursor includes that sample (unlike a
+            # committed choice, whose mission is entered only afterwards).
+            "trace_cursor": max(len(self.trace) - 1, 0),
             "screen": {
                 "map": (state or {}).get("map"),
                 "current_mission": facts.get("current_mission"),

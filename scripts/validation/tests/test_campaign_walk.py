@@ -1213,6 +1213,15 @@ class DeclarativeCampaignChoiceTest(unittest.TestCase):
             dict(record, campaign_choices=[dict(run.choices[0], entered_idx=30)]))
         self.assertTrue(ok, detail)
 
+    def test_a_handoff_entry_binds_the_mission_already_visible_in_the_trace(self):
+        facts = campaign_facts(current_mission=30, sherwood_mission_idx=21)
+        sample = state(facts, map="nottingham", frame=200)
+        run, host, _ = self.driver(sample)
+        run.trace = [({"seat": 0, "role": "host"}, sample)]
+        choice = run.record_campaign_handoff(sample, host, 21, 30, "walk")
+        suite.ScenarioRun.note_entered_missions(run)
+        self.assertEqual(choice["entered_idx"], 30)
+
     def test_a_game_handoff_without_a_choice_satisfies_the_step(self):
         """A campaign with one accessible mission may not open a choice map."""
         run, host, posts = self.driver(state(campaign_facts(current_mission=21),
