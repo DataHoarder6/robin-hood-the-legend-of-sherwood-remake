@@ -380,6 +380,7 @@ class MidCampaignRejoinTest(unittest.TestCase):
             run.events = types.SimpleNamespace(started=0.0)
             run.trace, run.latest = [], {}
             run.terminal_page_seen, run.pages_seen = False, set()
+            run.debriefing_pages_seen = set()
             # A guest that publishes campaign facts has written its own copy of
             # the campaign — the log needle the H40 row forbids.
             run.sample(peer, state(campaign_facts(current_mission=3)))
@@ -607,6 +608,254 @@ class H40BindingTest(unittest.TestCase):
         run, _, refused = suite.select(scenarios)
         self.assertIn("H40", run)
         self.assertNotIn("H40", [item["id"] for item in refused])
+
+
+def session_row(index, *, identifier="session-1", slot="installs/host",
+                assignments=None, guest_save_writes=0, launches=None,
+                guest_campaign_leak=False):
+    """One CP03-shaped session record staged by the process driver."""
+    return {
+        "id": identifier,
+        "slot": slot,
+        "mission_index": index,
+        "assignments": assignments or {"0": ["host", "host"], "1": ["client", "peer1"]},
+        "guest_save_writes": guest_save_writes,
+        "launches": launches or {"0": [1, 2], "1": [1, 2]},
+        "guest_campaign_leak": guest_campaign_leak,
+    }
+
+
+def two_session_record(first=None, second=None):
+    return {
+        "sessions": [first or session_row(1, launches={"0": [1], "1": [1]}),
+                     second or session_row(2, identifier="session-2",
+                                           launches={"0": [2], "1": [2]})],
+        "trace": [], "texts": {}, "peers": [
+            {"seat": 0, "role": "host"}, {"seat": 1, "role": "client"}],
+        "latest": {},
+    }
+
+
+class TwoSessionResumeTest(unittest.TestCase):
+    """H41: a real process boundary with one host slot and one roster."""
+
+    expectation = {"assert": "campaign-resume", "peers": [0, 1],
+                   "min_index": 1, "guest_saves": 0}
+
+    def test_two_process_runs_keep_the_slot_roster_and_progress(self):
+        ok, detail, observed = suite.evaluate_expectation(self.expectation, two_session_record())
+        self.assertTrue(ok, detail)
+        self.assertEqual(observed["mission_indices"], [1, 2])
+        self.assertEqual(observed["sessions"], 2)
+
+    def test_one_session_or_a_changed_slot_or_roster_is_not_a_resume(self):
+        record = two_session_record()
+        record["sessions"] = record["sessions"][:1]
+        ok, detail, _ = suite.evaluate_expectation(self.expectation, record)
+        self.assertFalse(ok, detail)
+
+        for field, bad in (("slot", "installs/other-host"),
+                           ("assignments", {"0": ["host", "host"], "1": ["client", "new-peer"]}),
+                           ("guest_save_writes", 1),
+                           ("guest_campaign_leak", True),
+                           ("mission_index", 0),
+                           ("launches", {"0": [1], "1": [1]})):
+            with self.subTest(field=field):
+                overrides = {field: bad}
+                index = overrides.pop("mission_index", 2)
+                second = session_row(index, identifier="session-2", **overrides)
+                ok, detail, _ = suite.evaluate_expectation(
+                    self.expectation, two_session_record(second=second))
+                self.assertFalse(ok, detail)
+
+    def test_a_resume_below_the_cut_index_is_not_a_resume(self):
+        expectation = dict(self.expectation, min_index=2)
+        ok, detail, _ = suite.evaluate_expectation(expectation, two_session_record())
+        self.assertFalse(ok, detail)
+
+    def test_the_session_cut_stops_both_processes_and_relaunches_them(self):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host_facts = campaign_facts(current_mission=1)
+        host = state(host_facts, frame=100)
+        guest = state(None, frame=100)
+        run.latest = {0: host, 1: guest}
+        run.trace = [({"seat": 0, "role": "host"}, host),
+                     ({"seat": 1, "role": "client"}, guest)]
+        run.expanded = {"walk": "two-session", "terminal": None}
+        run.sessions = []
+        run.pages_seen = set()
+        run.terminal_page_seen = False
+        run.terminal_pending = []
+        run.terminals = []
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.events_cursor = 0
+        run.choices = []
+        run.save_baseline = {1: []}
+        run.await_session_resume = mock.Mock()
+        peers = []
+        for seat, name, role in ((0, "host", "host"), (1, "peer1", "client")):
+            peers.append(types.SimpleNamespace(
+                seat=seat, name=name, role=role, install=Path(f"/installs/{name}"),
+                launches=1, signal=mock.Mock(), launch=mock.Mock(),
+                process=types.SimpleNamespace(wait=mock.Mock()),
+                exit_status=lambda: -9, alive=lambda: False))
+        run.peers = peers
+
+        run.session_cut({"at": {"mission_index": 1}, "peer": 0,
+                         "fault": "session-cut"})
+        self.assertEqual(len(run.sessions), 1)
+        row = run.sessions[0]
+        self.assertEqual(row["id"], "session-1")
+        self.assertEqual(row["mission_index"], 1)
+        self.assertEqual(row["slot"], "/installs/host")
+        self.assertEqual(row["guest_save_writes"], 0)
+        for peer in peers:
+            peer.signal.assert_called_once()
+            peer.launch.assert_called_once()
+        run.await_session_resume.assert_called_once_with(row)
+
+    def test_the_token_and_H41_binding_are_verbatim(self):
+        expectation = self.expectation
+        self.assertEqual(scenario_corpus.canonical(expectation),
+                         "campaign-resume(peers=0,1,min_index=1,guest_saves=0)")
+        contract = scenario_corpus.load_contract()
+        defaults, scenarios = scenario_corpus.load_corpus()
+        self.assertEqual(scenario_corpus.validate(defaults, scenarios, contract), [])
+        document = scenarios["H41"][1]
+        self.assertEqual(document["walk"], "two-session")
+        expanded = scenario_corpus.expanded("H41", scenarios, defaults, contract)
+        self.assertIn(scenario_corpus.canonical(expectation),
+                      {scenario_corpus.canonical(item) for item in expanded["expect"]})
+        fault_verbs = {fault["fault"] for fault in expanded["faults"]}
+        self.assertIn("session-cut", fault_verbs)
+        run, _, refused = suite.select(scenarios)
+        self.assertIn("H41", run)
+        self.assertNotIn("H41", [item["id"] for item in refused])
+
+
+def terminal_row(action="restart", seat=0, *, mission=1, settle_s=4.0, budget_s=30,
+                 pages=None, pages_shown=(0, 1)):
+    """One CP04-shaped terminal record staged by the process driver."""
+    return {
+        "mission_index": mission,
+        "action": action,
+        "pressed_by": seat,
+        "settle_s": settle_s,
+        "budget_s": budget_s,
+        "pages": pages or {"0": "gone", "1": "gone"},
+        "pages_shown": list(pages_shown),
+    }
+
+
+def terminal_record(action="restart", rows=None):
+    return {
+        "terminals": rows if rows is not None else [
+            terminal_row(action, 0), terminal_row(action, 1)],
+        "trace": [], "texts": {}, "peers": [
+            {"seat": 0, "role": "host"}, {"seat": 1, "role": "client"}],
+        "latest": {},
+    }
+
+
+class TerminalMatrixTest(unittest.TestCase):
+    """H42-H45: either seat may press, but the row names the bounded settle."""
+
+    expectation = {"assert": "terminal-matrix", "peers": [0, 1],
+                   "action": "restart", "budget_s": 30}
+
+    def test_both_seats_settle_inside_the_bound(self):
+        ok, detail, observed = suite.evaluate_expectation(self.expectation,
+                                                          terminal_record())
+        self.assertTrue(ok, detail)
+        self.assertEqual(observed["combinations"], 2)
+        self.assertEqual(observed["slowest_settle_s"], 4.0)
+
+    def test_a_missing_seat_or_an_unbounded_or_unsettled_page_fails(self):
+        single = terminal_record(rows=[terminal_row("restart", 0)])
+        ok, detail, _ = suite.evaluate_expectation(self.expectation, single)
+        self.assertFalse(ok, detail)
+
+        for field, bad in (("settle_s", 31), ("budget_s", 2),
+                           ("pages", {"0": "gone", "1": "shown"}),
+                           ("pages_shown", [0])):
+            with self.subTest(field=field):
+                row = terminal_row("restart", 1, **{field: bad})
+                ok, detail, _ = suite.evaluate_expectation(
+                    self.expectation, terminal_record(rows=[
+                        terminal_row("restart", 0), row]))
+                self.assertFalse(ok, detail)
+
+    def test_a_duplicate_press_cannot_prove_two_seats(self):
+        rows = [terminal_row("restart", 0), terminal_row("restart", 0)]
+        ok, detail, _ = suite.evaluate_expectation(self.expectation, terminal_record(rows=rows))
+        self.assertFalse(ok, detail)
+
+    def test_a_press_waits_for_both_pages_with_a_bound(self):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        run.peers = [types.SimpleNamespace(seat=0), types.SimpleNamespace(seat=1)]
+        run.expanded = {"terminal": "restart", "faults": [], "resolve": []}
+        run.pages_seen = {0, 1}
+        run.debriefing_pages_seen = {0, 1}
+        run.last_fault_at = 0.0
+        run.terminal_page_seen = True
+        import time
+        pending = {"mission_index": 1, "action": "restart", "pressed_by": 0,
+                   "pressed_at": time.monotonic() - 1.0, "budget_s": 30}
+        run.terminal_pending = [dict(pending)]
+        run.terminals = []
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        # A page still present on one seat never settles: the wait must fail
+        # with a deadline naming the action, seat and budget, not succeed on
+        # the press alone.
+        page = {"kind": debriefing_kind()}
+        run.latest = {0: state(None, presentation=None),
+                      1: state(None, presentation=page)}
+        run.poll = mock.Mock()
+        with mock.patch.object(suite, "TERMINAL_SETTLE_BUDGET_S", 0.3):
+            with self.assertRaises(suite.ScenarioDeadline) as caught:
+                run.settle_terminals()
+        self.assertIn("restart", str(caught.exception))
+        self.assertIn("30", str(caught.exception))
+        self.assertEqual(run.terminals, [])
+
+        # When both seats leave the page, the same wait records the outcome.
+        run.terminal_pending = [dict(pending, pressed_at=time.monotonic())]
+
+        def clear_pages():
+            run.latest[1] = state(None, presentation=None)
+
+        run.poll = mock.Mock(side_effect=clear_pages)
+        run.poll()
+        run.settle_terminals()
+        self.assertEqual(run.terminals[0]["action"], "restart")
+        self.assertEqual(run.terminals[0]["pages"], {"0": "gone", "1": "gone"})
+        self.assertLessEqual(run.terminals[0]["settle_s"], 30)
+
+    def test_tokens_and_H42_to_H45_bind_the_four_actions(self):
+        for identifier, action in (("H42", "continue"), ("H43", "restart"),
+                                   ("H44", "next"), ("H45", "abort")):
+            with self.subTest(identifier=identifier):
+                expectation = {"assert": "terminal-matrix", "peers": [0, 1],
+                               "action": action, "budget_s": 30}
+                self.assertEqual(
+                    scenario_corpus.canonical(expectation),
+                    f"terminal-matrix(peers=0,1,action={action},budget_s=30)")
+        contract = scenario_corpus.load_contract()
+        defaults, scenarios = scenario_corpus.load_corpus()
+        self.assertEqual(scenario_corpus.validate(defaults, scenarios, contract), [])
+        for identifier, action in (("H42", "continue"), ("H43", "restart"),
+                                   ("H44", "next"), ("H45", "abort")):
+            document = scenarios[identifier][1]
+            self.assertEqual(document["terminal"], action, identifier)
+            expanded = scenario_corpus.expanded(identifier, scenarios, defaults, contract)
+            self.assertEqual(expanded["terminal"], action, identifier)
+            self.assertIn(f"terminal-matrix(peers=0,1,action={action},budget_s=30)",
+                          {scenario_corpus.canonical(item) for item in expanded["expect"]},
+                          identifier)
+        run, _, refused = suite.select(scenarios)
+        for identifier in ("H42", "H43", "H44", "H45"):
+            self.assertIn(identifier, run)
+            self.assertNotIn(identifier, [item["id"] for item in refused])
 
 
 if __name__ == "__main__":

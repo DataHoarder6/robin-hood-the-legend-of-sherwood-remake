@@ -1,0 +1,23 @@
+{
+  "schema": 5,
+  "id": "H45",
+  "extends": "H22",
+  "terminal": "abort",
+  "budget_s": 900,
+  "settle_deadline_s": 300,
+  "proves": {
+    "layer": "process",
+    "runner": "scripts/validation/multiplayer_e2e.py"
+  },
+  "peers": [
+    { "seat": 0, "role": "host" },
+    { "seat": 1, "role": "client" }
+  ],
+  "resolve": [
+    { "peer": 1, "result": "Aborted" },
+    { "peer": 0, "result": "Aborted" }
+  ],
+  "expect": [
+    { "assert": "terminal-matrix", "peers": [0, 1], "action": "abort", "budget_s": 30 }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "schema": 5,
+  "id": "H41",
+  "campaign": true,
+  "walk": "two-session",
+  "extends": "H30",
+  "budget_s": 1800,
+  "proves": {
+    "layer": "process",
+    "runner": "scripts/validation/multiplayer_e2e.py"
+  },
+  "peers": [
+    { "seat": 0, "role": "host" },
+    { "seat": 1, "role": "client" }
+  ],
+  "faults": [
+    { "at": { "mission_index": 1 }, "peer": 0, "fault": "session-cut" }
+  ],
+  "expect": [
+    { "assert": "campaign-resume", "peers": [0, 1], "min_index": 1, "guest_saves": 0 },
+    { "assert": "log", "absent": "guest campaign slot write", "count": 0 }
+  ]
+}

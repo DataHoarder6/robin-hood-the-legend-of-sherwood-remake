@@ -101,6 +101,10 @@ FAULT_VERBS = {
     # staged by the walk's published mission index, not by a frame the driver
     # guessed, so it has no meaning in the in-process layers.
     "rejoin": frozenset({"process"}),
+    # H41's two-session cut: the process layer stops both peers after a named
+    # mission index and relaunches them as a second process run with the same
+    # install identities. Only the process layer owns processes.
+    "session-cut": frozenset({"process"}),
 }
 # The fields each verb carries beyond `at`, `peer` and `fault`. An extra the
 # verb does not own is an unknown field, so a `command` cannot carry a `result`.
@@ -154,8 +158,20 @@ EXPECT_FIELDS = {
     # the guest. `min_index >= 2` keeps a mission-1 reconnect from being
     # mislabelled as a mid-campaign rejoin.
     "campaign-rejoin": ({"peers", "min_index", "every"}, set()),
+    # H41: two real process runs with one host slot and roster, no guest save,
+    # and a non-regressing mission index at the cut and after the resume.
+    "campaign-resume": ({"peers", "min_index", "guest_saves"}, set()),
+    # H42-H45: each named seat pressed the named terminal action and both
+    # seats left the page within the row's bounded settle budget.
+    "terminal-matrix": ({"peers", "action", "budget_s"}, set()),
 }
 COUNT_SUBJECTS = ("barrier", "transition", "operation", "reconnect")
+# The four CP04 terminal actions. `continue` is a Completed dismissal that
+# settles the session, `restart` is a Restart dismissal, `next` is a Completed
+# dismissal whose campaign session hands the party to the next mission, and
+# `abort` is an Aborted dismissal. The process driver only names the action;
+# the row's resolve steps name the seat and the DialogResult actually pressed.
+TERMINAL_ACTIONS = ("continue", "restart", "next", "abort")
 
 # `/state.presentation` is the terminal page a peer is showing, so a row can say
 # it appeared (`shown`) or that the seat left it after it had appeared (`gone`).
@@ -166,7 +182,7 @@ EXIT_STATUS = ("zero", "nonzero", "running")
 # The declarative runner is frame-anchored; a row whose `walk` names a mode is
 # driven by the imperative campaign loop instead. The driver, not the corpus,
 # decides when to end, answer and choose; the game decides which mission is next.
-WALK_MODES = frozenset({"full-campaign"})
+WALK_MODES = frozenset({"full-campaign", "two-session"})
 
 # Section 2: the process layer's own assertions. No Rust test in the tree reports
 # stderr text or a process exit code, so a row carrying one is a process row.
@@ -178,7 +194,7 @@ PROCESS_RUNNER = "scripts/validation/multiplayer_e2e.py"
 
 DEFAULTS_FIELDS = {"schema", "mission", "seed", "expected_players", "peer_count"}
 SCENARIO_FIELDS = {"schema", "id", "extends", "proves", "peers", "faults", "resolve", "expect",
-                    "requires", "budget_s", "settle_deadline_s", "campaign", "walk"}
+                    "requires", "budget_s", "settle_deadline_s", "campaign", "walk", "terminal"}
 PEER_FIELDS = {"seat", "role", "start", "timeline"}
 TIMELINE_FIELDS = {"at", "command"}
 AT_FIELDS = {"frame"}
@@ -285,6 +301,13 @@ def canonical(expectation):
     if verb == "campaign-rejoin":
         return (f"campaign-rejoin(peers={seats(expectation['peers'])},"
                 f"min_index={expectation['min_index']},every={expectation['every']})")
+    if verb == "campaign-resume":
+        return (f"campaign-resume(peers={seats(expectation['peers'])},"
+                f"min_index={expectation['min_index']},"
+                f"guest_saves={expectation['guest_saves']})")
+    if verb == "terminal-matrix":
+        return (f"terminal-matrix(peers={seats(expectation['peers'])},"
+                f"action={expectation['action']},budget_s={expectation['budget_s']})")
     if verb == "presentation":
         fields = [f"peers={seats(expectation['peers'])}", f"state={expectation['state']}"]
         if "kind" in expectation:
@@ -571,8 +594,8 @@ class Checker:
             if not self.fields(where, value, MISSION_INDEX_AT_FIELDS,
                                MISSION_INDEX_AT_FIELDS):
                 return
-            if not _is_int(value["mission_index"], 2):
-                self.fail(where, "mission_index must be an integer >= 2, "
+            if not _is_int(value["mission_index"], 1):
+                self.fail(where, "mission_index must be an integer >= 1, "
                                  f"not {value['mission_index']!r}")
             return
         if not self.fields(where, value, BARRIER_AT_FIELDS, BARRIER_AT_FIELDS):
@@ -607,6 +630,8 @@ class Checker:
             self.fail(where, "campaign must be a boolean")
         if "walk" in document and document["walk"] not in WALK_MODES:
             self.fail(where, f"walk must name one of {sorted(WALK_MODES)}")
+        if "terminal" in document and document["terminal"] not in TERMINAL_ACTIONS:
+            self.fail(where, f"terminal must name one of {list(TERMINAL_ACTIONS)}")
         if "settle_deadline_s" in document and not _is_int(document["settle_deadline_s"], 1):
             self.fail(where, "settle_deadline_s must be a positive integer")
         if "requires" in document:
@@ -773,6 +798,9 @@ class Checker:
                 # different claim (H14), not a rejoin of the same player.
                 if fault.get("identity") != "same":
                     self.fail(at, "'rejoin' must name identity same")
+                if fault["at"].get("mission_index", 0) < 2:
+                    self.fail(at, "'rejoin' must be staged at mission_index >= 2, "
+                                  "so a mission-one reconnect is not a mid-campaign rejoin")
             elif "identity" in fault:
                 self.fail(at, f"{verb!r} does not take identity")
             for extra in ("result", "command", "op", "args", "key"):
@@ -908,6 +936,18 @@ class Checker:
                     self.fail(at, "min_index must be an integer >= 2")
                 if not _is_int(expectation["every"], 1):
                     self.fail(at, "every must be a positive integer")
+            elif verb == "campaign-resume":
+                self.seats(f"{at}.peers", expectation["peers"], seats)
+                if not _is_int(expectation["min_index"], 1):
+                    self.fail(at, "min_index must be an integer >= 1")
+                if not _is_int(expectation["guest_saves"], 0):
+                    self.fail(at, "guest_saves must be a non-negative integer")
+            elif verb == "terminal-matrix":
+                self.seats(f"{at}.peers", expectation["peers"], seats)
+                if expectation["action"] not in TERMINAL_ACTIONS:
+                    self.fail(at, f"action must name one of {list(TERMINAL_ACTIONS)}")
+                if not _is_int(expectation["budget_s"], 1):
+                    self.fail(at, "budget_s must be a positive integer")
             elif verb == "presentation":
                 self.seats(f"{at}.peers", expectation["peers"], seats)
                 state = expectation["state"]
@@ -1072,6 +1112,10 @@ def expanded(identifier, scenarios, defaults, contract):
         # The imperative mode is evidence: a walk row must carry it into the
         # expanded scenario the process runner executes.
         result["walk"] = document["walk"]
+    if "terminal" in document:
+        # The terminal action a row proves travels with the resolve steps: the
+        # driver records one bounded settle row per press under this name.
+        result["terminal"] = document["terminal"]
     if "proves" in document:
         result["proves"] = document["proves"]
     if "requires" in document:

@@ -1,0 +1,24 @@
+{
+  "schema": 5,
+  "id": "H44",
+  "campaign": true,
+  "extends": "H36",
+  "terminal": "next",
+  "budget_s": 900,
+  "settle_deadline_s": 300,
+  "proves": {
+    "layer": "process",
+    "runner": "scripts/validation/multiplayer_e2e.py"
+  },
+  "peers": [
+    { "seat": 0, "role": "host" },
+    { "seat": 1, "role": "client" }
+  ],
+  "resolve": [
+    { "peer": 1, "result": "Completed" },
+    { "peer": 0, "result": "Completed" }
+  ],
+  "expect": [
+    { "assert": "terminal-matrix", "peers": [0, 1], "action": "next", "budget_s": 30 }
+  ]
+}

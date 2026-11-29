@@ -146,6 +146,21 @@ CAMPAIGN_ERROR_FLAGS = ("error", "session_failed", "session_error", "fatal")
 # than a needle no surface can ever print.
 GUEST_SLOT_WRITE_NEEDLE = "guest campaign slot write"
 
+# H41's two-session claim is a named proxy. The process layer has no save-load
+# endpoint and the native launcher has no boot auto-resume, so the row proves a
+# real process boundary, one host slot and roster, no guest slot writes, and a
+# non-regressing published mission index. Raw save bytes remain CP03's claim.
+TWO_SESSION_PROXY = (
+    "two-session-resume proxy: two real process runs on the same host slot and "
+    "roster with no guest slot and a non-regressing published mission index; "
+    "the process API has no save-load endpoint, so no save bytes are read"
+)
+# H42-H45: the bound on every terminal press's settle. A modal press that
+# closes no page cannot prove a terminal action; the row reads this bound, not
+# the process exit code (the review's stated failure mode). The action vocabulary
+# itself belongs to the corpus, which validates it before this runner loads it.
+TERMINAL_SETTLE_BUDGET_S = 30
+
 # Section 2: the layer this suite is, named by each row's `proves`.
 PROCESS_LAYER = "process"
 
@@ -156,7 +171,7 @@ PROCESS_LAYER = "process"
 # fourth: the table names `netem` for them, but this runner applies faults with
 # signals and relaunches only, so selection refuses them by name instead of
 # letting `apply` read a harness gap as a game failure.
-PROCESS_FAULTS = frozenset({"kill", "stop", "continue", "restart", "rejoin",
+PROCESS_FAULTS = frozenset({"kill", "stop", "continue", "restart", "rejoin", "session-cut",
                             "mission-result", "script-win", "console", "command", "native", "key"})
 NETEM_FAULTS = frozenset({"duplicate", "drop", "reorder", "delay"})
 NETEM_GAP = ("section 2 names `netem {verb}` for the process layer and this suite has no "
@@ -193,7 +208,8 @@ CLIENT_SNAPSHOT_PHASE = "peer_waiting_for_begin"
 RUNNING_PHASES = frozenset({"running"})
 POSITIVE_ASSERTIONS = frozenset({"exit", "barrier", "final-operation", "mission",
                                   "hash-equal", "hash-chain", "presentation", "campaign",
-                                  "campaign-choice", "campaign-rejoin"})
+                                  "campaign-choice", "campaign-rejoin", "campaign-resume",
+                                  "terminal-matrix"})
 # `exit` states a peer is gone: zero or nonzero. `running` states it is still
 # there, which is how a row says "the host survived this fault" — `/state`
 # evidence alone cannot, because the samples stop when the process does.
@@ -999,6 +1015,136 @@ def evaluate_campaign_rejoin(expectation, record):
     return not problems, detail, {"rejoins": observed}
 
 
+def evaluate_campaign_resume(expectation, record):
+    """H41: two real process runs on one host slot and roster, no guest save.
+
+    The driver records one CP03-shaped row per process run: slot, roster,
+    published mission index, guest slot writes and each seat's launch
+    generations. A changed slot or roster, a guest write, a single run, an
+    index that regresses or never progresses, or a seat that was not actually
+    relaunched fails the row. The proxy's limit is stated in the detail and the
+    observed record, not left to a reader of the code.
+    """
+    seats, minimum, guest_saves = (expectation["peers"], expectation["min_index"],
+                                   expectation["guest_saves"])
+    sessions = [row for row in record.get("sessions", []) if isinstance(row, dict)]
+    problems, observed, indices = [], [], []
+
+    def invalid_number(value, floor=0):
+        return not isinstance(value, int) or isinstance(value, bool) or value < floor
+
+    slot = assignments = None
+    for position, row in enumerate(sessions[:2]):
+        current_slot, current_assignments = row.get("slot"), row.get("assignments")
+        index, writes = row.get("mission_index"), row.get("guest_save_writes")
+        observed.append({
+            "id": row.get("id"), "slot": current_slot, "mission_index": index,
+            "assignments": current_assignments, "guest_save_writes": writes,
+            "launches": row.get("launches"),
+            "guest_campaign_leak": bool(row.get("guest_campaign_leak")),
+        })
+        where = f"session {position + 1}"
+        if not isinstance(current_slot, str) or not current_slot:
+            problems.append(f"{where}: no host slot identity")
+        if not isinstance(current_assignments, dict) or not current_assignments:
+            problems.append(f"{where}: no player assignments")
+        if invalid_number(index, 1):
+            problems.append(f"{where}: no published mission index ({index!r})")
+        if invalid_number(writes):
+            problems.append(f"{where}: no guest slot write count ({writes!r})")
+        if isinstance(writes, int) and writes > guest_saves:
+            problems.append(f"{where}: the guest wrote {writes} campaign slot(s)")
+        if row.get("guest_campaign_leak"):
+            problems.append(f"{where}: the guest published campaign facts")
+        if position == 0:
+            slot, assignments = current_slot, current_assignments
+        else:
+            if current_slot != slot:
+                problems.append(f"{where}: slot {current_slot!r} is not the host slot {slot!r}")
+            if current_assignments != assignments:
+                problems.append(f"{where}: assignments changed from {assignments} "
+                                f"to {current_assignments}")
+        if isinstance(index, int) and not isinstance(index, bool):
+            indices.append(index)
+
+    if len(sessions) < 2:
+        problems.append(f"only {len(sessions)} process run(s) recorded; two are required")
+    else:
+        if indices and indices[0] < minimum:
+            problems.append(f"the cut was at mission {indices[0]}, below {minimum}")
+        if len(indices) == 2 and indices[1] <= indices[0]:
+            problems.append(f"the resume went from mission {indices[0]} to {indices[1]}")
+        first_launches, second_launches = sessions[0].get("launches"), sessions[1].get("launches")
+        for seat in seats:
+            before = (first_launches or {}).get(str(seat)) or []
+            after = (second_launches or {}).get(str(seat)) or []
+            if not (before and after and max(after) > max(before)):
+                problems.append(f"seat {seat}: no new process in the second run "
+                                f"({before} -> {after})")
+
+    detail = f"two-session resume: {observed} ({TWO_SESSION_PROXY})"
+    if problems:
+        detail += "; " + "; ".join(problems)
+    return not problems, detail, {
+        "sessions": len(observed), "rows": observed, "slot": slot,
+        "assignments": assignments, "mission_indices": indices,
+        "basis": TWO_SESSION_PROXY,
+    }
+
+
+def evaluate_terminal_matrix(expectation, record):
+    """H42-H45: both seats pressed the action and both left a shown page.
+
+    One row per press carries the mission index, the acting seat, the measured
+    settle time and the page state of every seat. A press that was accepted but
+    never closed the pages cannot satisfy the row, and neither can a seat that
+    never showed a page in the first place.
+    """
+    seats, action, budget = (expectation["peers"], expectation["action"],
+                             expectation["budget_s"])
+    rows = [row for row in record.get("terminals", [])
+            if isinstance(row, dict) and row.get("action") == action]
+    problems, seen, observed = [], set(), []
+    slowest = 0
+    for row in rows:
+        key = (row.get("mission_index"), action, row.get("pressed_by"))
+        if key in seen:
+            problems.append(f"duplicate {action} press by seat {row.get('pressed_by')} "
+                            f"in mission {row.get('mission_index')}")
+        seen.add(key)
+        settle = row.get("settle_s")
+        bound = min(budget, row.get("budget_s", budget))
+        pages = {str(key): value for key, value in (row.get("pages") or {}).items()}
+        shown = row.get("pages_shown") or []
+        summary = {"mission_index": row.get("mission_index"), "action": action,
+                   "pressed_by": row.get("pressed_by"), "settle_s": settle,
+                   "budget_s": bound, "pages": pages}
+        observed.append(summary)
+        if not isinstance(settle, (int, float)) or isinstance(settle, bool):
+            problems.append(f"seat {row.get('pressed_by')}: no bounded settle time")
+        elif settle > bound:
+            problems.append(f"seat {row.get('pressed_by')}: settled in {settle}s, "
+                            f"budget {bound}s")
+        else:
+            slowest = max(slowest, settle)
+        for seat in seats:
+            if pages.get(str(seat)) != "gone":
+                problems.append(f"seat {row.get('pressed_by')}: seat {seat} is on "
+                                f"{pages.get(str(seat))!r}, expected 'gone'")
+        if row.get("pressed_by") not in shown:
+            problems.append(f"seat {row.get('pressed_by')} never showed a page")
+
+    for seat in seats:
+        if not any(row.get("pressed_by") == seat for row in rows):
+            problems.append(f"no {action} press recorded for seat {seat}")
+
+    detail = f"terminal {action}: {observed}"
+    if problems:
+        detail += "; " + "; ".join(problems)
+    return not problems, detail, {"combinations": len(observed),
+                                  "slowest_settle_s": slowest, "rows": observed}
+
+
 def evaluate_expectation(expectation, record):
     """One `expect` entry against everything the run recorded."""
     verb = expectation["assert"]
@@ -1026,6 +1172,10 @@ def evaluate_expectation(expectation, record):
         return evaluate_campaign_choice(expectation, record)
     if verb == "campaign-rejoin":
         return evaluate_campaign_rejoin(expectation, record)
+    if verb == "campaign-resume":
+        return evaluate_campaign_resume(expectation, record)
+    if verb == "terminal-matrix":
+        return evaluate_terminal_matrix(expectation, record)
     raise Unprovable(f"assertion `{verb}` is not implemented at the process layer")
 
 
@@ -1360,6 +1510,7 @@ class ScenarioRun:
         self.post_terminal_dismissals = 0
         self.terminal_page_seen = False
         self.pages_seen = set()
+        self.debriefing_pages_seen = set()
         # Campaign walk evidence: one entry per host-authoritative choice, with
         # the game event read back from `/events` and the mission entered next.
         self.choices = []
@@ -1367,6 +1518,14 @@ class ScenarioRun:
         self.walk_last_idx = None
         # H40's staged mid-campaign rejoin: one row per fired `rejoin` fault.
         self.rejoins = []
+        # H41's two process runs: one CP03-shaped row per run, recorded around
+        # the `session-cut` fault instead of inferred from process exit codes.
+        self.sessions = []
+        self.save_baseline = {}
+        # H42-H45's terminal presses. A press is pending until both seats have
+        # left a page they actually showed inside the bounded settle window.
+        self.terminal_pending = []
+        self.terminals = []
 
     # ── observation ────────────────────────────────────────────────────
 
@@ -1386,6 +1545,8 @@ class ScenarioRun:
         if record["presentation"]:
             self.terminal_page_seen = True
             self.pages_seen.add(peer.seat)
+            if presentation_kind_name(record["presentation"]) in DEBRIEFING_KINDS:
+                self.debriefing_pages_seen.add(peer.seat)
         self.trace.append(({"seat": peer.seat, "role": peer.role}, record))
         self.latest[peer.seat] = record
         if peer.role == "client" and isinstance(state.get("campaign"), dict):
@@ -1410,6 +1571,7 @@ class ScenarioRun:
         self.seconds_since_change()
         self.keep_moving()
         self.resolve()
+        self.settle_terminals()
 
     def keep_moving(self):
         """Dismiss the in-game surface so the session's frame can advance.
@@ -1498,9 +1660,56 @@ class ScenarioRun:
             "latest": self.latest,
             "campaign_choices": self.choices,
             "rejoins": self.rejoins,
+            "sessions": self.sessions,
+            "terminals": self.terminals,
         }
 
     # ── waits ──────────────────────────────────────────────────────────
+
+    def settle_terminals(self):
+        """Close the bounded wait opened by each terminal press (D23).
+
+        A `/step-forward` acceptance is not the outcome: the claim is that both
+        seats left a page they had actually shown. A pending press stays pending
+        until the next `/state` samples show no presentation on either seat; if
+        that never happens inside the row's budget, this is a named deadline,
+        not a row that passes on the press alone.
+        """
+        if not self.terminal_pending:
+            return
+        now = time.monotonic()
+        # A process that has exited has left its page by definition: its last
+        # sample can still carry the presentation it showed before the commit.
+        shown = {}
+        for peer in self.peers:
+            alive = peer.alive() if callable(getattr(peer, "alive", None)) else True
+            shown[peer.seat] = alive and bool(
+                (self.latest.get(peer.seat) or {}).get("presentation"))
+        if any(shown.values()):
+            for pending in self.terminal_pending:
+                budget = min(pending["budget_s"], TERMINAL_SETTLE_BUDGET_S)
+                if now - pending["pressed_at"] > budget:
+                    still = [seat for seat, value in shown.items() if value]
+                    raise ScenarioDeadline(
+                        f"terminal {pending['action']} by seat {pending['pressed_by']} did not "
+                        f"settle within {pending['budget_s']}s: seat(s) {still} still showed "
+                        "a terminal page")
+            return
+        for pending in list(self.terminal_pending):
+            row = {
+                "mission_index": pending["mission_index"],
+                "action": pending["action"],
+                "pressed_by": pending["pressed_by"],
+                "settle_s": round(now - pending["pressed_at"], 3),
+                "budget_s": pending["budget_s"],
+                "pages": {str(seat): ("gone" if seat in self.debriefing_pages_seen
+                                      else "absent")
+                          for seat in shown},
+                "pages_shown": sorted(self.debriefing_pages_seen),
+            }
+            self.terminal_pending.remove(pending)
+            self.terminals.append(row)
+            self.events.event("terminal_settled", **row)
 
     def wait(self, description, predicate, seconds=BOOT_S):
         """Poll until `predicate`, bounded by this layer's deadline (section 5).
@@ -1664,6 +1873,8 @@ class ScenarioRun:
             self.restart(peer, fault)
         elif verb == "rejoin":
             self.rejoin(peer, fault)
+        elif verb == "session-cut":
+            self.session_cut(fault)
         elif verb == "mission-result":
             self.end_mission(peer, fault)
         elif verb == "script-win":
@@ -1788,6 +1999,16 @@ class ScenarioRun:
                 if not isinstance(reply, dict) or "error" in reply:
                     raise RuntimeError(f"{peer.name}: /step-forward refused {description}: {reply}")
                 self.events.event("resolve", peer=peer.name, request=body, reply=reply)
+                action = self.expanded.get("terminal")
+                if action:
+                    facts = (self.latest.get(0) or {}).get("campaign") or {}
+                    self.terminal_pending.append({
+                        "mission_index": facts.get("current_mission"),
+                        "action": action,
+                        "pressed_by": peer.seat,
+                        "pressed_at": time.monotonic(),
+                        "budget_s": TERMINAL_SETTLE_BUDGET_S,
+                    })
                 self.resolves.remove(step)
                 self.last_fault_at = time.monotonic()
                 continue
@@ -2121,6 +2342,161 @@ class ScenarioRun:
             f"{peer.name}: no compared hash frame after rejoining mission {index} within "
             f"{BARRIER_DEADLINE_S}s")
 
+    # ── two-session resume (H41) ───────────────────────────────────────
+
+    def count_guest_save_writes(self):
+        """New save files in a guest's own install, against this run's baseline.
+
+        The host's slot lives in its install too, but only guests are forbidden
+        a campaign slot here. This reads filenames, not save bytes or log text.
+        """
+        total = 0
+        for peer in self.peers:
+            if peer.seat == 0:
+                continue
+            directory = peer.install / "saves"
+            files = sorted(str(path.relative_to(directory)) for path in directory.rglob("*")
+                           if path.is_file()) if directory.exists() else []
+            baseline = set(self.save_baseline.get(peer.seat, []))
+            total += sum(name not in baseline for name in files)
+        return total
+
+    def snapshot_session(self, identifier, index):
+        """One CP03-shaped row from the live processes and their installs."""
+        host = self.peer(0)
+        leak = any(peer["seat"] != 0 and isinstance(sample.get("campaign"), dict)
+                   for peer, sample in self.trace)
+        return {
+            "id": identifier,
+            "slot": str(host.install),
+            "mission_index": index,
+            "assignments": {str(peer.seat): [peer.role, peer.name] for peer in self.peers},
+            "guest_save_writes": self.count_guest_save_writes(),
+            "launches": {str(peer.seat): [peer.launches] for peer in self.peers},
+            "guest_campaign_leak": leak,
+        }
+
+    def session_cut(self, fault):
+        """Stop both processes in a running mission, then relaunch the pair.
+
+        The cut index comes from the host's published `/state.campaign`, not from
+        the scenario threshold or a `--mission` launch. The second process run
+        keeps every install home and roster entry, so the slot identity the
+        driver records is the same one both runs see.
+        """
+        facts = (self.latest.get(0) or {}).get("campaign") or {}
+        index = facts.get("current_mission")
+        threshold = fault["at"]["mission_index"]
+        if (not isinstance(index, int) or isinstance(index, bool)
+                or index < threshold or index == campaign_hq_index(facts)):
+            raise Unprovable(
+                f"{self.id}: session cut fired outside a mission at index >= {threshold}: {facts}")
+        before = self.snapshot_session("session-1", index)
+        self.sessions.append(before)
+        self.events.event("session_cut", at=fault["at"], mission_index=index,
+                          slot=before["slot"], assignments=before["assignments"])
+        for peer in list(self.peers):
+            peer.signal(signal.SIGKILL, "corpus session cut")
+            try:
+                peer.process.wait(timeout=10)
+            except subprocess.TimeoutExpired as error:
+                raise ScenarioDeadline(f"{peer.name} survived the session cut") from error
+            self.events.event("peer_stopped", peer=peer.name, returncode=peer.exit_status(),
+                              reason="corpus session cut")
+        # Samples from the first run must not stand in for the second one.
+        self.latest.clear()
+        for peer in self.peers:
+            peer.launch()
+        self.events.event("session_relaunched", launches={
+            str(peer.seat): peer.launches for peer in self.peers})
+        self.await_session_resume(before)
+
+    def await_session_resume(self, row):
+        """Bound the second run's admission and require the same cut mission."""
+        deadline = time.monotonic() + SESSION_DEADLINE_S
+        while time.monotonic() < deadline:
+            self.poll()
+            admitted = all(
+                (self.latest.get(peer.seat) or {}).get("frame") is not None
+                and ((self.latest.get(peer.seat) or {}).get("multiplayer") or {}).get("admission")
+                in RUNNING_PHASES
+                for peer in self.peers)
+            if admitted:
+                facts = (self.latest.get(0) or {}).get("campaign") or {}
+                index = facts.get("current_mission")
+                if index != row["mission_index"]:
+                    raise RuntimeError(
+                        f"{self.id}: the second run resumed mission {index}, not the cut "
+                        f"mission {row['mission_index']}")
+                self.events.event("session_resumed", seat=0, mission_index=index,
+                                  launches={str(peer.seat): peer.launches
+                                            for peer in self.peers})
+                return
+            time.sleep(0.1)
+        raise ScenarioDeadline(
+            f"{self.id}: no admitted pair after the session cut within {SESSION_DEADLINE_S}s")
+
+    def advance_one_mission(self, target):
+        """Advance exactly one mission after the resume, by the game's own choice.
+
+        The same walk step that drives H39 names each request; the only extra
+        rule is the row's stop condition — the host published a newer mission
+        than the cut one and is no longer rebuilding it.
+        """
+        host = self.peer(0)
+        actions = 0
+        while True:
+            deadline = time.monotonic() + BARRIER_DEADLINE_S
+            decision = None
+            while time.monotonic() < deadline:
+                self.poll()
+                self.dispatch_faults()
+                self.note_entered_missions()
+                state = self.latest.get(0)
+                step = campaign_walk_step(state, CAMPAIGN_WALK_RESULT)
+                if step["action"] == "error":
+                    raise RuntimeError(f"{self.id}: resumed walk error: {step['reason']}")
+                if step["action"] == "done":
+                    raise Unprovable(f"{self.id}: campaign completed before the resume advanced")
+                facts = (state or {}).get("campaign") or {}
+                index = facts.get("current_mission")
+                if (isinstance(index, int) and index > target
+                        and facts.get("next_mission_idx") is None):
+                    return index
+                if self.walk_decision_ready(state or {}, step):
+                    decision = (state, step)
+                    break
+                time.sleep(0.1)
+            if decision is None:
+                raise ScenarioDeadline(
+                    f"{self.id}: no resumed-walk decision within {BARRIER_DEADLINE_S}s "
+                    f"after action {actions}")
+            state, step = decision
+            self.walk_act(state, step, host)
+            self.walk_last_idx = ((state.get("campaign") or {}).get("current_mission"))
+            self.last_fault_at = time.monotonic()
+            actions += 1
+            if actions > MAX_WALK_ACTIONS:
+                raise ScenarioDeadline(
+                    f"{self.id}: resumed walk exceeded {MAX_WALK_ACTIONS} actions")
+
+    def run_two_session(self):
+        """H41's imperative mode: one session, a cut, then a second process run."""
+        if self.expanded.get("walk") != "two-session":
+            raise Unprovable(f"{self.id}: no two-session walk binding")
+        cut = next((fault for fault in self.faults if fault["fault"] == "session-cut"), None)
+        if cut is None:
+            raise Unprovable(f"{self.id}: no session-cut fault in the two-session row")
+        self.wait("the session cut inside a running mission",
+                  lambda: len(self.sessions) >= 1,
+                  seconds=BARRIER_DEADLINE_S + BOOT_S)
+        before = self.sessions[0]
+        index = self.advance_one_mission(before["mission_index"])
+        after = self.snapshot_session("session-2", index)
+        self.sessions.append(after)
+        self.events.event("session_two_done", mission_index=index,
+                          slot=after["slot"], assignments=after["assignments"])
+
     # ── the scenario script ────────────────────────────────────────────
 
     def start(self):
@@ -2136,6 +2512,13 @@ class ScenarioRun:
             if spec["role"] == "host":
                 continue
             self.join(spec)
+        # Files present before any fault are the install's own startup state,
+        # not a campaign slot a guest wrote during the run (H41/H40).
+        for peer in self.peers:
+            directory = peer.install / "saves"
+            self.save_baseline[peer.seat] = sorted(
+                str(path.relative_to(directory)) for path in directory.rglob("*")
+                if path.is_file()) if directory.exists() else []
         if self.faults and not self.expanded.get("walk"):
             self.wait("every fault's trigger", lambda: not self.faults,
                       seconds=BARRIER_DEADLINE_S + BOOT_S)
@@ -2144,7 +2527,10 @@ class ScenarioRun:
             # mission index cannot fire until the game has entered that mission,
             # which only happens here. Waiting for it before the walk would
             # deadlock on a session that is still in mission one.
-            self.run_walk()
+            if self.expanded["walk"] == "two-session":
+                self.run_two_session()
+            else:
+                self.run_walk()
         self.settle()
 
     def connect_string(self):
@@ -2268,6 +2654,7 @@ def run_scenario(identifier, expanded, options, evidence):
         "snapshot": options.snapshot,
         "campaign_walk": getattr(options, "campaign_walk", False),
         "walk": expanded.get("walk"),
+        "terminal": expanded.get("terminal"),
         "binary_sha256": digest(options.binary),
         "data": str(options.data),
         "verdict": None,
@@ -2302,6 +2689,8 @@ def run_scenario(identifier, expanded, options, evidence):
         summary["faults_fired"] = scenario.fired
         summary["campaign_choices"] = scenario.choices
         summary["rejoins"] = scenario.rejoins
+        summary["sessions"] = scenario.sessions
+        summary["terminals"] = scenario.terminals
         summary["peers"] = peer_summaries(scenario)
         after = snapshot_facts(installed)
         summary["install_isolation"] = {"before": before, "after": after,
@@ -2395,8 +2784,8 @@ def main(argv=None):
                              "frame-timed and shares the host's cores, so raise this only "
                              "after measuring the whole corpus on the host.")
     parser.add_argument("--campaign-walk", action="store_true",
-                        help="run only rows bound to the imperative campaign walk "
-                             "(the H39 full-run row); the row itself carries the binding")
+                        help="run only rows bound to an imperative campaign mode "
+                             "(H39 full run, H41 two-session); the row carries the binding")
     options = parser.parse_args(argv)
     if options.jobs < 1:
         parser.error(f"--jobs takes a positive count, not {options.jobs}")
