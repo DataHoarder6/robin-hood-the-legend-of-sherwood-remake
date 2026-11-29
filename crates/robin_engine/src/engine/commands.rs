@@ -467,6 +467,16 @@ impl EngineInner {
                 self.convert_selected_peasants_to_blazons(tcx.sim, &tcx.assets.profile_manager)
             }
             ApplyQuitMissionUpdates { .. } => self.apply_quit_mission_updates_command(tcx, cmd),
+            AttestMissionAchievementResults {
+                key,
+                policy,
+                context,
+            } => self.apply_mission_achievement_attestation(
+                *key,
+                *policy,
+                *context,
+                &tcx.assets.profile_manager,
+            ),
             QuitMissionRequested => self.apply_quit_mission_requested_command(),
             ForceMissionEnd { .. } if seat != PlayerId::HOST.0 as usize => {
                 // The session authority ends a mission. A client that latched

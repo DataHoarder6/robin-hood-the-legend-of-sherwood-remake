@@ -505,6 +505,70 @@ impl EngineInner {
             .progress(self.control.frame_counter)
     }
 
+    /// Build the deterministic attestation command the host stages at the
+    /// terminal boundary. The returned facts are computed once on the host;
+    /// every seat then applies them through the command stream, so a
+    /// late-input rollback replays the exact same mutation (D21 / #128).
+    pub fn mission_achievement_attestation_facts(
+        &self,
+        mut context: crate::achievement::AchievementRunContext,
+        profiles: &crate::profiles::ProfileManager,
+    ) -> Option<(
+        crate::campaign_history::MissionAttemptKey,
+        crate::achievement::AchievementUnlockPolicy,
+        crate::achievement::AchievementRunContext,
+    )> {
+        if self
+            .mission_domain
+            .achievements
+            .history_promotion_attempted()
+        {
+            return None;
+        }
+        self.mission_domain.achievements.finalized_results()?;
+        context.cheat_used |= self.mission_domain.cheat_used_flags != 0
+            || !self.control.sim_config.script_enabled
+            || self.control.sim_config.highlander
+            || self.control.sim_config.highlander2
+            || self.control.sim_config.golden_eye
+            || self.control.sim_config.ignore_default_loose;
+        let key = self.mission_domain.campaign.latest_mission_attempt_key()?;
+        let _ = profiles;
+        Some((
+            key,
+            crate::achievement::AchievementUnlockPolicy::default(),
+            context,
+        ))
+    }
+
+    /// Apply an authoritative attestation carried by a replayed command.
+    pub(crate) fn apply_mission_achievement_attestation(
+        &mut self,
+        key: crate::campaign_history::MissionAttemptKey,
+        policy: crate::achievement::AchievementUnlockPolicy,
+        context: crate::achievement::AchievementRunContext,
+        profiles: &crate::profiles::ProfileManager,
+    ) {
+        if self
+            .mission_domain
+            .achievements
+            .history_promotion_attempted()
+        {
+            return;
+        }
+        match self
+            .mission_domain
+            .campaign
+            .attest_mission_achievement_attempt(key, policy, context, profiles)
+        {
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "authoritative achievement attestation refused"),
+        }
+        self.mission_domain
+            .achievements
+            .mark_history_promotion_attempted();
+    }
+
     /// Apply host eligibility once, after the deterministic terminal command
     /// has appended the raw attempt. Campaign attempts receive an immutable
     /// run-and-sequence-keyed attestation even when policy blocks awards.

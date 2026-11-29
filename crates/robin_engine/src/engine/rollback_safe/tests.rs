@@ -4,7 +4,6 @@ use crate::engine::SimCommand;
 #[test]
 fn a_mission_end_command_ends_the_mission_in_the_frame_that_applies_it() {
     use crate::game_operation::{GameCode, MissionResult};
-    use crate::player_command::PlayerCommand;
     // WIN is not an instant ending: it marks the win and raises the 235 leave
     // prompt (see win_command_raises_leave_prompt_and_does_not_latch_quit_won).
     for (result, code) in [
@@ -52,7 +51,6 @@ fn a_mission_end_command_ends_the_mission_in_the_frame_that_applies_it() {
 fn win_command_raises_leave_prompt_and_does_not_latch_quit_won() {
     use crate::engine::HostSignal;
     use crate::game_operation::{GameCode, MissionResult};
-    use crate::player_command::PlayerCommand;
 
     let (mut engine, assets) = frame_api_fixture();
     // Every WIN surface (in-game console, WINNER alias, /mission-result)
@@ -376,7 +374,6 @@ fn legacy_adoption_cannot_reopen_finished_bootstrap() {
 fn teleport_fade_state_matches_at_target_frame_despite_one_frame_apply_lag() {
     use crate::coordinates::MapPoint;
     use crate::element::{ActorPc, Entity, PcData};
-    use crate::player_command::PlayerCommand;
 
     fn fixture_with_selected_pc() -> (Engine, LevelAssets) {
         let (mut engine, mut assets) = frame_api_fixture();
@@ -437,8 +434,8 @@ fn teleport_fade_state_matches_at_target_frame_despite_one_frame_apply_lag() {
     }
 
     assert_eq!(
-        crate::replay::state_hash(&forward.inner),
-        crate::replay::state_hash(&replayed.inner),
+        crate::replay::state_hash(&forward),
+        crate::replay::state_hash(&replayed),
         "a one-frame-late teleport must not desync authoritative state"
     );
 }
@@ -456,7 +453,6 @@ fn teleport_fade_state_matches_at_target_frame_despite_one_frame_apply_lag() {
 fn two_pc_teleport_matches_at_target_frame_despite_one_frame_apply_lag() {
     use crate::coordinates::MapPoint;
     use crate::element::{ActorPc, Entity, PcData};
-    use crate::player_command::PlayerCommand;
 
     fn fixture_with_two_selected_pcs() -> (Engine, LevelAssets) {
         let (mut engine, mut assets) = frame_api_fixture();
@@ -523,8 +519,8 @@ fn two_pc_teleport_matches_at_target_frame_despite_one_frame_apply_lag() {
     }
 
     assert_eq!(
-        crate::replay::state_hash(&forward.inner),
-        crate::replay::state_hash(&replayed.inner),
+        crate::replay::state_hash(&forward),
+        crate::replay::state_hash(&replayed),
         "a one-frame-late two-PC teleport must not desync authoritative state"
     );
 }
@@ -542,7 +538,6 @@ fn two_pc_teleport_matches_at_target_frame_despite_one_frame_apply_lag() {
 #[test]
 fn leave_mission_request_converges_when_the_leave_command_is_applied_a_frame_late() {
     use crate::game_operation::MissionResult;
-    use crate::player_command::PlayerCommand;
 
     use crate::coordinates::WorldPoint3D;
     use crate::element::{ActorPc, Entity, PcData};
@@ -603,8 +598,8 @@ fn leave_mission_request_converges_when_the_leave_command_is_applied_a_frame_lat
     let (mut replayed, mut replay_assets) = frame_api_fixture();
     seed_frame_driven_state(&mut replayed, &mut replay_assets);
     assert_eq!(
-        crate::replay::state_hash(&forward.inner),
-        crate::replay::state_hash(&replayed.inner),
+        crate::replay::state_hash(&forward),
+        crate::replay::state_hash(&replayed),
         "seeded engines must start identical"
     );
     let replay_assets = &replay_assets;
@@ -656,13 +651,95 @@ fn leave_mission_request_converges_when_the_leave_command_is_applied_a_frame_lat
             .expect("replay frame after the late leave decision");
     }
 
-    let forward_hash = crate::replay::state_hash(&forward.inner);
-    let replayed_hash = crate::replay::state_hash(&replayed.inner);
+    let forward_hash = crate::replay::state_hash(&forward);
+    let replayed_hash = crate::replay::state_hash(&replayed);
     assert_eq!(
         forward_hash, replayed_hash,
         "a one-frame-late leave decision must not desync authoritative state \
          (forward={forward_hash:016x}, replayed={replayed_hash:016x})"
     );
+}
+
+/// D21 / #128: the achievement attestation mutates hashed EngineInner
+/// state. Once it is carried by an authoritative command, a seat that
+/// replays it a frame late reaches the same full state hash at the same
+/// absolute frame as the host's forward tick.
+#[test]
+fn attestation_command_converges_when_applied_by_a_late_rewound_seat() {
+    use crate::achievement::AchievementRunContext;
+    use crate::campaign_history::MissionAttemptOutcome;
+    use crate::profiles::ProfileManager;
+
+    fn fixture() -> (EngineInner, LevelAssets, ProfileManager) {
+        let mut assets = super::super::LevelAssets::new();
+        let mut profiles = ProfileManager::new();
+        profiles.missions.push(crate::profiles::MissionProfile {
+            mission_filename: "H01_Lin_VL".into(),
+            ..Default::default()
+        });
+        std::sync::Arc::make_mut(&mut assets.profile_manager).missions = profiles.missions.clone();
+        let mut engine = EngineInner::new();
+        engine
+            .mission_domain
+            .campaign
+            .missions
+            .push(crate::mission::Mission {
+                profile_idx: Some(0),
+                ..crate::mission::Mission::new()
+            });
+        engine.mission_domain.campaign.current_mission_idx = Some(0);
+        let mut results = crate::achievement::MissionAchievementState::from_mission_start();
+        results
+            .record_evaluation(
+                crate::achievement::AchievementId::CleanHands,
+                crate::achievement::AchievementEvaluation::Earned,
+            )
+            .unwrap();
+        engine.mission_domain.campaign.record_mission_attempt(
+            0,
+            MissionAttemptOutcome::Won,
+            Some(100),
+            Some(7),
+            60,
+            crate::engine::SimConfig::default(),
+            &crate::engine::MissionStat::default(),
+            Some(*results.finalize_success()),
+        );
+        (engine, assets, profiles)
+    }
+
+    let (mut inner, _assets, profiles) = fixture();
+    inner.mission_domain.achievements.finalize_success();
+    let (key, policy, context) = inner
+        .mission_achievement_attestation_facts(AchievementRunContext::default(), &profiles)
+        .expect("fixture has an attested win attempt");
+    // Both seats apply the same authoritative command facts. A rollback
+    // replays it identically because no host-local state is consulted.
+    let mut forward = inner.clone_authoritative_state();
+    let mut replayed = inner.clone_authoritative_state();
+    for engine in [&mut forward, &mut replayed] {
+        engine.apply_mission_achievement_attestation(key, policy, context, &profiles);
+    }
+    assert_eq!(
+        crate::replay::state_hash(&forward),
+        crate::replay::state_hash(&replayed),
+        "an authoritative attestation must converge at the same absolute frame"
+    );
+    for engine in [&forward, &replayed] {
+        assert!(
+            engine
+                .mission_domain
+                .achievements
+                .history_promotion_attempted()
+        );
+        assert!(
+            engine.mission_domain.campaign.missions[0]
+                .attempt_history
+                .attempts()[0]
+                .achievement_attestation()
+                .is_some()
+        );
+    }
 }
 
 fn frame_api_fixture() -> (Engine, LevelAssets) {
@@ -884,7 +961,6 @@ fn sherwood_trading_frame_fixture() -> (Engine, LevelAssets) {
 
 #[test]
 fn paused_post_boundary_trade_delivers_its_receipt_in_the_same_transaction() {
-    use crate::player_command::PlayerCommand;
     use crate::sector_production::Type;
     use crate::trading::{TradeOutcome, TradeQuantity};
 

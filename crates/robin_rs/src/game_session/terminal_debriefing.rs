@@ -1147,34 +1147,45 @@ fn settle_terminal_debriefing(
         terminal_mission_id,
         ..
     } = pending;
+    let mut campaign = context.manager.engine.export_coop_campaign();
     if exit_code == GameCode::LevelSucceeded {
         let run_context = context
             .host
             .session_achievement_eligibility()
             .unwrap_or_else(|error| panic!("achievement history promotion failed: {error}"))
             .promotion_context(context.host.transport.net().is_some());
-        let update = context
+        if let Some((key, policy, facts)) = context
             .manager
             .engine
-            .promote_mission_achievement_results(
-                robin_engine::achievement::AchievementUnlockPolicy::default(),
-                run_context,
-                &context.assets.profile_manager,
-            )
-            .unwrap_or_else(|error| panic!("achievement history promotion failed: {error}"));
-        if let Some(update) = update
-            && !update.blockers.is_empty()
+            .mission_achievement_attestation_facts(run_context, &context.assets.profile_manager)
         {
-            tracing::info!(
-                ?run_context,
-                "achievement results calculated but unlock/history persistence was blocked"
+            // The attestation mutates hashed EngineInner state. Stage it as a
+            // deterministic command so every seat (and every rollback) applies
+            // exactly the same facts; never mutate the engine out of band.
+            super::dispatch::dispatch_local_command(
+                &context.host.transport,
+                &mut context.frame.stage_post_commands(),
+                &robin_engine::player_command::PlayerCommand::AttestMissionAchievementResults {
+                    key,
+                    policy,
+                    context: facts,
+                },
             );
+            // The profile export is a host-only side effect; attest a copy so
+            // the authoritative engine stays untouched until the command runs.
+            if let Err(error) = campaign.attest_mission_achievement_attempt(
+                key,
+                policy,
+                facts,
+                &context.assets.profile_manager,
+            ) {
+                tracing::warn!(%error, "profile campaign attestation refused");
+            }
         }
     }
 
     // The deterministic terminal command has now appended the raw attempt.
     // Promote that exact post-command campaign, never the pre-terminal clone.
-    let campaign = context.manager.engine.export_coop_campaign();
     crate::main_entry::RustCallbacks::promote_terminal_profile(
         context.host.application_context(),
         &campaign,
