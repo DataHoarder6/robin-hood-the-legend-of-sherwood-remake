@@ -213,7 +213,7 @@ impl EngineInner {
 
     /// Advance extensions for one completed interactive simulation tick.
     /// Returns true exactly once when an enabled time limit expires.
-    pub(super) fn tick_mission_runtime_features(&mut self, assets: &LevelAssets) -> bool {
+    pub(crate) fn tick_mission_runtime_features(&mut self, assets: &LevelAssets) -> bool {
         let mission_won = self.mission_domain.state.mission_won;
         self.mission_domain
             .state

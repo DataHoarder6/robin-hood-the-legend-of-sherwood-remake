@@ -529,6 +529,85 @@ fn two_pc_teleport_matches_at_target_frame_despite_one_frame_apply_lag() {
     );
 }
 
+/// D21 / #128: the replicated LeaveMissionNow command path must converge when
+/// the host's `QuitMissionRequested` echo is applied a frame late by a
+/// predicting seat. A scripted win latches `mission_won`; the leave decision
+/// turns it into `quit_won`, and the next hourglass sets `terminal_outcome`.
+/// The frame counter, mission clock, titbit display phase and achievement
+/// trackers are all hashed state. When the terminal freeze stopped them at
+/// the frame the leave command happened to land, a one-frame-late echo left
+/// the two seats permanently desynced (the frame-75 state-hash mismatch).
+/// Both engines here reach the same absolute frame; only the leave command's
+/// application frame differs by one, as it does under late-input rollback.
+#[test]
+fn leave_mission_request_converges_when_the_leave_command_is_applied_a_frame_late() {
+    use crate::game_operation::MissionResult;
+    use crate::player_command::PlayerCommand;
+
+    const TARGET: u32 = 42;
+    let win = PlayerCommand::ForceMissionEnd {
+        result: MissionResult::Won,
+    };
+    let leave = PlayerCommand::QuitMissionRequested;
+    let (mut forward, assets) = frame_api_fixture();
+    let (mut replayed, _) = frame_api_fixture();
+
+    for _ in 0..TARGET - 1 {
+        forward
+            .advance_frame(&assets, SimulationFrameInput::default())
+            .expect("forward frame before the scripted win");
+        replayed
+            .advance_frame(&assets, SimulationFrameInput::default())
+            .expect("replay frame before the scripted win");
+    }
+    forward
+        .advance_frame(&assets, SimulationFrameInput::new(vec![win.clone().into()]))
+        .expect("forward applies the scripted win at its target frame");
+    replayed
+        .advance_frame(&assets, SimulationFrameInput::new(vec![win.into()]))
+        .expect("replay applies the scripted win at its target frame");
+    for _ in 0..3 {
+        forward
+            .advance_frame(&assets, SimulationFrameInput::default())
+            .expect("forward leave-prompt frame");
+        replayed
+            .advance_frame(&assets, SimulationFrameInput::default())
+            .expect("replay leave-prompt frame");
+    }
+    // The host's leave decision lands on its target frame; the lagging seat
+    // reconstructs the same command one frame later.
+    forward
+        .advance_frame(
+            &assets,
+            SimulationFrameInput::new(vec![leave.clone().into()]),
+        )
+        .expect("host leave decision on its target frame");
+    replayed
+        .advance_frame(&assets, SimulationFrameInput::default())
+        .expect("lagging seat's frame before the late leave decision");
+    replayed
+        .advance_frame(&assets, SimulationFrameInput::new(vec![leave.into()]))
+        .expect("late leave decision applied a frame after its target");
+    for _ in 0..8 {
+        forward
+            .advance_frame(&assets, SimulationFrameInput::default())
+            .expect("forward frame after the leave decision");
+    }
+    for _ in 0..7 {
+        replayed
+            .advance_frame(&assets, SimulationFrameInput::default())
+            .expect("replay frame after the late leave decision");
+    }
+
+    let forward_hash = crate::replay::state_hash(&forward.inner);
+    let replayed_hash = crate::replay::state_hash(&replayed.inner);
+    assert_eq!(
+        forward_hash, replayed_hash,
+        "a one-frame-late leave decision must not desync authoritative state \
+         (forward={forward_hash:016x}, replayed={replayed_hash:016x})"
+    );
+}
+
 fn frame_api_fixture() -> (Engine, LevelAssets) {
     let mut assets = LevelAssets::new();
     let sim_config = SimConfig {

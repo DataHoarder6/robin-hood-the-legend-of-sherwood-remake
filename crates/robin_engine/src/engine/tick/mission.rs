@@ -823,7 +823,7 @@ impl EngineInner {
         }
     }
 
-    pub(super) fn advance_mission_clock(&mut self) {
+    pub(crate) fn advance_mission_clock(&mut self) {
         self.control.frame_counter += 1;
         if self.control.frame_counter.is_multiple_of(FRAMES_PER_SECOND)
             && let Some(campaign) = Some(&mut self.mission_domain.campaign)
