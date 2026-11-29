@@ -2151,6 +2151,54 @@ class ScenarioRun:
         self.choices.append(choice)
         self.events.event("campaign_choice_observed", peer=host.name, choice=choice)
 
+    # ── declarative post-resolve campaign choice ───────────────────────
+
+    def commit_declarative_choice(self):
+        """Commit the game's suggested next mission after the row's resolves.
+
+        H36 owns its win and its debriefing presses as declarative steps; the
+        game still requires a host `CampaignSelectNextMission` on Sherwood
+        before it hands the party to the next mission. This step waits for the
+        game to publish `awaiting_choice` and then uses the same decision and
+        commit path as the imperative walk. It never ends a mission a second
+        time, never computes a mission index, and never acts before every
+        terminal page the row named has closed.
+        """
+        step = self.expanded.get("campaign-choice")
+        if not step:
+            return
+        host = self.peer(step["peer"])
+        deadline = time.monotonic() + max(
+            SESSION_DEADLINE_S, self.expanded.get("settle_deadline_s", 0))
+        while time.monotonic() < deadline:
+            self.poll()
+            self.dispatch_faults()
+            self.note_entered_missions()
+            if self.resolves or self.terminal_pending:
+                time.sleep(0.1)
+                continue
+            state = self.latest.get(host.seat)
+            decision = campaign_walk_step(state, CAMPAIGN_WALK_RESULT)
+            if decision["action"] == "error":
+                raise RuntimeError(f"{self.id}: campaign choice error: {decision['reason']}")
+            if decision["action"] == "done":
+                raise Unprovable(f"{self.id}: campaign completed before the declared choice")
+            if decision["action"] == "choose_next":
+                self.walk_act(state, decision, host)
+                self.walk_last_idx = (state.get("campaign") or {}).get("current_mission")
+                self.last_fault_at = time.monotonic()
+                self.note_entered_missions()
+                self.events.event("declarative_campaign_choice", peer=host.name,
+                                  mission_idx=decision["mission_idx"],
+                                  suggested_choice=decision["suggested_choice"])
+                return
+            # No suggestion yet: the session is still ending the mission or
+            # rebuilding Sherwood. Wait for the game's fact, never re-end.
+            time.sleep(0.1)
+        raise ScenarioDeadline(
+            f"{self.id}: no suggested campaign choice within {SESSION_DEADLINE_S}s "
+            "after the debriefing was resolved")
+
     def note_entered_missions(self):
         """Bind each committed choice to the mission index the game entered."""
         for choice in self.choices:
@@ -2565,6 +2613,11 @@ class ScenarioRun:
                 self.run_two_session()
             else:
                 self.run_walk()
+        else:
+            # A declarative campaign row ends its mission and answers its page
+            # above; the game's own Sherwood choice is the last step before the
+            # session can reach the next mission together.
+            self.commit_declarative_choice()
         self.settle()
 
     def connect_string(self):

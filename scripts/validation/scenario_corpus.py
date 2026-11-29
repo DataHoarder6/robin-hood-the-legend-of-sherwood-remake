@@ -194,7 +194,8 @@ PROCESS_RUNNER = "scripts/validation/multiplayer_e2e.py"
 
 DEFAULTS_FIELDS = {"schema", "mission", "seed", "expected_players", "peer_count"}
 SCENARIO_FIELDS = {"schema", "id", "extends", "proves", "peers", "faults", "resolve", "expect",
-                    "requires", "budget_s", "settle_deadline_s", "campaign", "walk", "terminal"}
+                    "requires", "budget_s", "settle_deadline_s", "campaign", "walk", "terminal",
+                    "campaign-choice"}
 PEER_FIELDS = {"seat", "role", "start", "timeline"}
 TIMELINE_FIELDS = {"at", "command"}
 AT_FIELDS = {"frame"}
@@ -207,6 +208,9 @@ JOIN_BARRIER_FIELDS = {"join_at_barrier"}
 FAULT_FIELDS = {"at", "peer", "fault", "message", "ms", "bytes", "identity",
                  "result", "command", "op", "args", "key"}
 RESOLVE_FIELDS = {"peer", "result"}
+# A declarative post-resolve step: after the terminal pages are answered, the
+# host commits the game's suggested next mission. It never names an index.
+CAMPAIGN_CHOICE_FIELDS = {"peer"}
 # `DialogResult` as it serializes: a unit variant by name, or the load selection.
 RESOLVE_RESULTS = ("Completed", "Restart", "Aborted")
 
@@ -630,6 +634,15 @@ class Checker:
             self.fail(where, "campaign must be a boolean")
         if "walk" in document and document["walk"] not in WALK_MODES:
             self.fail(where, f"walk must name one of {sorted(WALK_MODES)}")
+        if "campaign-choice" in document:
+            at = f"{where}: campaign-choice"
+            if document.get("campaign") is not True:
+                self.fail(at, "requires a campaign row")
+            if self.fields(at, document["campaign-choice"], CAMPAIGN_CHOICE_FIELDS,
+                           CAMPAIGN_CHOICE_FIELDS):
+                peer = document["campaign-choice"]["peer"]
+                if not _is_int(peer, 0) or peer != 0:
+                    self.fail(at, "only the host may commit a campaign choice")
         if "terminal" in document and document["terminal"] not in TERMINAL_ACTIONS:
             self.fail(where, f"terminal must name one of {list(TERMINAL_ACTIONS)}")
         if "settle_deadline_s" in document and not _is_int(document["settle_deadline_s"], 1):
@@ -1057,6 +1070,17 @@ def validate(defaults, scenarios, contract):
         except ValueError as error:
             checker.fail(scenarios[identifier][0], str(error))
             continue
+        # A campaign-choice step is inherited like `expect`: a child that carries
+        # its parent's handoff also carries the parent's post-resolve decision.
+        if any("campaign-choice" in scenarios[step][1] for step in order):
+            at = f"{scenarios[identifier][0]}: campaign-choice"
+            parents = [scenarios[step][1] for step in order]
+            if not any(document.get("campaign") is True for document in parents):
+                checker.fail(at, "requires a campaign row")
+            if any("walk" in document for document in parents):
+                checker.fail(at, "an imperative walk owns its own choices")
+            if not any(document.get("resolve") for document in parents):
+                checker.fail(at, "requires a debriefing resolve before the choice")
         composed = [item for step in order for item in scenarios[step][1].get("expect", [])]
         requires = {item for step in order for item in scenarios[step][1].get("requires", [])}
         layer = contract.layers.get(identifier)
@@ -1116,6 +1140,11 @@ def expanded(identifier, scenarios, defaults, contract):
         # The terminal action a row proves travels with the resolve steps: the
         # driver records one bounded settle row per press under this name.
         result["terminal"] = document["terminal"]
+    for step in order:
+        # Like `expect`, a child that inherits a campaign handoff inherits the
+        # host's post-resolve choice; a later row may restate it unchanged.
+        if "campaign-choice" in scenarios[step][1]:
+            result["campaign-choice"] = scenarios[step][1]["campaign-choice"]
     if "proves" in document:
         result["proves"] = document["proves"]
     if "requires" in document:

@@ -7,6 +7,7 @@ claims the full walk must declare the assertions that prove it.
 """
 
 from pathlib import Path
+import copy
 import sys
 import tempfile
 import types
@@ -989,6 +990,116 @@ class SessionCutConnectTest(unittest.TestCase):
         for peer in peers:
             peer.launch.assert_called_once()
         run.await_session_resume.assert_called_once_with(run.sessions[0])
+
+
+class DeclarativeCampaignChoiceTest(unittest.TestCase):
+    """H36's post-resolve step commits the game's suggested next mission.
+
+    The declarative row owns the win and the debriefing presses. After those
+    resolve, the host waits at Sherwood for the game's own suggestion and
+    commits exactly that index through the same helper the imperative walk
+    uses. No mission order is computed here and the mission is never ended a
+    second time.
+    """
+
+    def corpus(self, identifier="H36"):
+        contract = scenario_corpus.load_contract()
+        defaults, scenarios = scenario_corpus.load_corpus()
+        expanded = scenario_corpus.expanded(identifier, scenarios, defaults, contract)
+        return contract, defaults, scenarios, expanded
+
+    def test_H36_declares_a_post_resolve_host_choice_step(self):
+        contract, defaults, scenarios, expanded = self.corpus()
+        self.assertEqual(scenario_corpus.validate(defaults, scenarios, contract), [])
+        document = scenarios["H36"][1]
+        self.assertEqual(document["campaign-choice"], {"peer": 0})
+        self.assertTrue(document["campaign"])
+        self.assertEqual([step["result"] for step in document["resolve"]],
+                         ["Completed", "Completed"])
+        self.assertEqual(expanded["campaign-choice"], {"peer": 0})
+        # The rows that inherit H36's handoff inherit its step; the imperative
+        # walk owns its own decisions and must not get a second commitment.
+        for identifier in ("H38", "H44"):
+            _, _, _, child = self.corpus(identifier)
+            self.assertEqual(child["campaign-choice"], {"peer": 0}, identifier)
+        _, _, _, walk = self.corpus("H39")
+        self.assertNotIn("campaign-choice", walk)
+
+    def test_a_choice_step_is_valid_only_after_a_campaign_resolve(self):
+        contract, defaults, scenarios, _ = self.corpus()
+        base = scenarios["H36"][1]
+        mutations = (
+            ("peer", {"campaign-choice": {"peer": 1}}),
+            ("extra field", {"campaign-choice": {"peer": 0, "mission_idx": 2}}),
+            ("missing resolve", {"resolve": []}),
+            ("non-campaign", {"campaign": False}),
+            ("imperative walk", {"walk": "full-campaign"}),
+        )
+        for label, change in mutations:
+            with self.subTest(label=label):
+                document = copy.deepcopy(base)
+                document.update(change)
+                broken = dict(scenarios)
+                broken["H36"] = (broken["H36"][0], document)
+                errors = scenario_corpus.validate(defaults, broken, contract)
+                self.assertTrue(errors, label)
+                self.assertTrue(any("campaign-choice" in error for error in errors), errors)
+
+    def driver(self, sample):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        run.latest = {0: sample, 1: state(None, frame=sample["frame"])}
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.peers = [host, types.SimpleNamespace(seat=1, name="peer1")]
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.expanded = {"campaign-choice": {"peer": 0}}
+        run.resolves, run.terminal_pending, run.faults = [], [], []
+        run.walk_last_idx, run.choices, run.trace = None, [], []
+        run.events_cursor = 0
+        run.note_entered_missions = mock.Mock()
+        run.dispatch_faults = mock.Mock()
+        posts = []
+        run.post = mock.Mock(side_effect=lambda peer, name, path, body, description:
+                             posts.append((name, path, body)) or {"ok": True})
+        run.answer = mock.Mock(return_value={
+            "next_seq": 1,
+            "events": [{"kind": "campaign_choice", "seat": 0,
+                        "detail": {"mission_idx": 5}}],
+        })
+        run.poll = mock.Mock()
+        return run, host, posts
+
+    def test_the_step_commits_the_suggestion_after_the_resolve(self):
+        facts = campaign_facts(current_mission=0, awaiting_choice=True,
+                               suggested_choice=5, accessible_mission_indices=[2, 5])
+        run, host, posts = self.driver(state(facts))
+        with mock.patch.object(suite.time, "sleep"):
+            run.commit_declarative_choice()
+        self.assertEqual(posts, [("command", "/command",
+                                  {"CampaignSelectNextMission": {"mission_idx": 5}})])
+        self.assertEqual(run.choices[0]["suggested_choice"], 5)
+        self.assertEqual(run.choices[0]["mission_idx"], 5)
+
+    def test_the_step_waits_for_the_suggestion_and_for_the_pages_to_close(self):
+        facts = campaign_facts(current_mission=21)
+        run, host, posts = self.driver(state(facts))
+        run.resolves = [{"peer": 1, "result": "Completed"}]
+        run.terminal_pending = [{"action": "next"}]
+
+        def poll():
+            if run.resolves:
+                run.resolves.pop()
+                run.terminal_pending.clear()
+                return
+            run.latest[0] = state(campaign_facts(
+                current_mission=0, awaiting_choice=True, suggested_choice=5,
+                accessible_mission_indices=[2, 5]))
+
+        run.poll = mock.Mock(side_effect=poll)
+        with mock.patch.object(suite.time, "sleep"):
+            run.commit_declarative_choice()
+        self.assertEqual(posts, [("command", "/command",
+                                  {"CampaignSelectNextMission": {"mission_idx": 5}})])
+        self.assertGreaterEqual(run.poll.call_count, 2)
 
 
 if __name__ == "__main__":

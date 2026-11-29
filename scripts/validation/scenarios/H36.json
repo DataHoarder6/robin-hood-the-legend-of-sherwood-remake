@@ -2,6 +2,7 @@
   "schema": 5,
   "id": "H36",
   "campaign": true,
+  "campaign-choice": { "peer": 0 },
   "extends": "H30",
   "proves": {
     "layer": "process",
