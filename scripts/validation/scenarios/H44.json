@@ -14,6 +14,9 @@
     { "seat": 0, "role": "host" },
     { "seat": 1, "role": "client" }
   ],
+  "faults": [
+    { "at": { "frame": 40 }, "peer": 0, "fault": "mission-result", "result": "won" }
+  ],
   "resolve": [
     { "peer": 1, "result": "Completed" },
     { "peer": 0, "result": "Completed" }

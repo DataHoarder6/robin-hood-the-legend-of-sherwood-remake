@@ -691,7 +691,9 @@ class TwoSessionResumeTest(unittest.TestCase):
         run.events_cursor = 0
         run.choices = []
         run.save_baseline = {1: []}
+        run.connect = {"address": "same-lobby"}
         run.await_session_resume = mock.Mock()
+        run.wait = mock.Mock(return_value=run.connect)
         peers = []
         for seat, name, role in ((0, "host", "host"), (1, "peer1", "client")):
             peers.append(types.SimpleNamespace(
@@ -856,6 +858,137 @@ class TerminalMatrixTest(unittest.TestCase):
         for identifier in ("H42", "H43", "H44", "H45"):
             self.assertIn(identifier, run)
             self.assertNotIn(identifier, [item["id"] for item in refused])
+
+    def test_terminal_rows_stage_the_parent_mission_result_that_opens_their_page(self):
+        """A terminal row with no fault never opens the page its action answers."""
+        contract = scenario_corpus.load_contract()
+        defaults, scenarios = scenario_corpus.load_corpus()
+        self.assertEqual(scenario_corpus.validate(defaults, scenarios, contract), [])
+        expected = {"H42": "won", "H43": "aborted", "H44": "won", "H45": "aborted"}
+        for identifier, result in expected.items():
+            with self.subTest(identifier=identifier):
+                document = scenarios[identifier][1]
+                expanded = scenario_corpus.expanded(identifier, scenarios, defaults, contract)
+                faults = expanded["faults"]
+                self.assertEqual(
+                    [fault["fault"] for fault in faults], ["mission-result"], identifier)
+                self.assertEqual(faults[0]["at"], {"frame": 40}, identifier)
+                self.assertEqual(faults[0]["peer"], 0, identifier)
+                self.assertEqual(faults[0]["result"], result, identifier)
+                # The row keeps its own decision and its own press sequence.
+                self.assertEqual(expanded["terminal"], document["terminal"], identifier)
+                self.assertEqual(
+                    [step["result"] for step in expanded["resolve"]],
+                    [step["result"] for step in document["resolve"]], identifier)
+
+
+class WonMissionResultConfirmationTest(unittest.TestCase):
+    """A won result raises LeaveMissionNow; the player must confirm it."""
+
+    def driver(self):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        run.latest = {0: {"frame": 100}, 1: {"frame": 100}}
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.peers = [host, types.SimpleNamespace(seat=1, name="peer1")]
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        posts = []
+        run.post = mock.Mock(side_effect=lambda peer, name, path, body, description:
+                             posts.append((name, path, body)) or {"ok": True})
+
+        def poll():
+            for sample in run.latest.values():
+                sample["frame"] += 1
+
+        run.poll = mock.Mock(side_effect=poll)
+        return run, host, posts
+
+    def test_a_won_fault_confirms_the_leave_prompt(self):
+        run, host, posts = self.driver()
+        with mock.patch.object(suite.time, "sleep"):
+            run.end_mission(host, {"result": "won"})
+        self.assertEqual(posts[0], ("mission_result", "/mission-result", {"result": "won"}))
+        self.assertEqual(posts[1], ("mission_result_leave", "/command", "QuitMissionRequested"))
+        self.assertGreaterEqual(run.latest[0]["frame"], 102)
+
+    def test_a_won_walk_step_confirms_the_leave_prompt(self):
+        run, host, posts = self.driver()
+        with mock.patch.object(suite.time, "sleep"):
+            run.walk_act(state(), {"action": "end_mission", "result": "won"}, host)
+        self.assertEqual(posts[0], ("mission_result", "/mission-result", {"result": "won"}))
+        self.assertEqual(posts[1], ("walk_result_leave", "/command", "QuitMissionRequested"))
+
+    def test_a_non_winning_result_does_not_confirm_a_leave_prompt(self):
+        run, host, posts = self.driver()
+        run.end_mission(host, {"result": "aborted"})
+        self.assertEqual(posts, [("mission_result", "/mission-result", {"result": "aborted"})])
+
+
+class ScriptWinSkewTest(unittest.TestCase):
+    """H38 must mark the win at one frame on both seats."""
+
+    def test_a_skewed_pair_does_not_fire_the_script_win_fault(self):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        run.latest = {0: {"frame": 100}, 1: {"frame": 103}}
+        run.peers = [types.SimpleNamespace(seat=0, alive=lambda: True),
+                     types.SimpleNamespace(seat=1, alive=lambda: True)]
+        fault = {"at": {"frame": 40}, "peer": 0, "fault": "script-win"}
+        run.faults = [dict(fault)]
+        run.due = mock.Mock(return_value=True)
+        run.apply = mock.Mock()
+        run.dispatch_faults()
+        self.assertEqual(run.faults, [fault])
+        run.apply.assert_not_called()
+
+        run.latest[1]["frame"] = 100
+        run.dispatch_faults()
+        self.assertEqual(run.faults, [])
+        run.apply.assert_called_once_with(fault)
+
+
+class SessionCutConnectTest(unittest.TestCase):
+    """The relaunched host has a new connect string; peer1 must use it."""
+
+    def test_the_session_cut_rejoins_with_the_host_s_fresh_connect_string(self):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host_state = state(campaign_facts(current_mission=1), frame=100)
+        guest_state = state(None, frame=100)
+        run.latest = {0: host_state, 1: guest_state}
+        run.trace = [({"seat": 0, "role": "host"}, host_state),
+                     ({"seat": 1, "role": "client"}, guest_state)]
+        run.save_baseline = {1: []}
+        run.expanded = {"walk": "two-session", "terminal": None}
+        run.sessions = []
+        run.connect = {"address": "stale-lobby"}
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        peers = []
+        for seat, name, role in ((0, "host", "host"), (1, "peer1", "client")):
+            peers.append(types.SimpleNamespace(
+                seat=seat, name=name, role=role, install=Path(f"/installs/{name}"),
+                launches=1, signal=mock.Mock(), launch=mock.Mock(),
+                process=types.SimpleNamespace(wait=mock.Mock()),
+                exit_status=lambda: -9))
+        run.peers = peers
+        run.await_session_resume = mock.Mock()
+        run.connect_string = mock.Mock()
+        fresh = {"address": "fresh-lobby"}
+
+        def wait(description, predicate, seconds=None):
+            self.assertIn("connect", description)
+            peers[0].launch.assert_called_once()
+            peers[1].launch.assert_not_called()
+            return fresh
+
+        run.wait = mock.Mock(side_effect=wait)
+
+        run.session_cut({"at": {"mission_index": 1}, "peer": 0,
+                         "fault": "session-cut"})
+
+        self.assertEqual(run.connect, fresh)
+        run.wait.assert_called_once()
+        self.assertIs(run.wait.call_args.args[1], run.connect_string)
+        for peer in peers:
+            peer.launch.assert_called_once()
+        run.await_session_resume.assert_called_once_with(run.sessions[0])
 
 
 if __name__ == "__main__":

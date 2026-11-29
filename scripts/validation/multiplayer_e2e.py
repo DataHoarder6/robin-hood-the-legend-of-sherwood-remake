@@ -1849,7 +1849,11 @@ class ScenarioRun:
                 continue
             if not self.due(fault):
                 continue
-            if fault["fault"] == "command" and not self.cursors_aligned():
+            # Both verbs inject a host-authored command that every seat applies
+            # at its own frame. A lagging seat would read it as a late input and
+            # roll it back into a different mission phase (D12 / #83), so H38's
+            # scripted win needs the same zero-skew precondition as `command`.
+            if fault["fault"] in ("command", "script-win") and not self.cursors_aligned():
                 continue
             self.faults.remove(fault)
             self.apply(fault)
@@ -1913,9 +1917,40 @@ class ScenarioRun:
             raise RuntimeError(f"{peer.name}: {path} {description} failed: {error}") from error
 
     def end_mission(self, peer, fault):
-        """The host ends the mission through its own terminal flow."""
+        """The host ends the mission through its own terminal flow.
+
+        A won result no longer ends the mission on the request's tick: it raises
+        `LeaveMissionNow` and leaves the mission running until a player confirms
+        the prompt (`GameCode::LevelInProgress`). Without that confirmation no
+        debriefing opens and the row hangs, so a won result finishes the same
+        player leave the scripted-victory path sends.
+        """
         self.post(peer, "mission_result", "/mission-result", {"result": fault["result"]},
                   f"mission-result {fault['result']}")
+        if fault["result"] == "won":
+            self.confirm_win_leave(peer, "mission_result_leave")
+
+    def confirm_win_leave(self, peer, name):
+        """Send the real `QuitMissionRequested` once the win has been applied.
+
+        The yielded win and the forced won result both keep the mission in
+        progress for the frame that raises the leave prompt. Sending the leave
+        before that frame would read `mission_won == false` and abort instead, so
+        wait for the frame to advance exactly as the scripted-victory path does.
+        """
+        start = (self.latest.get(peer.seat) or {}).get("frame")
+        deadline = time.monotonic() + BARRIER_DEADLINE_S
+        while time.monotonic() < deadline:
+            self.poll()
+            frame = (self.latest.get(peer.seat) or {}).get("frame")
+            if frame is not None and (start is None or frame >= start + 2):
+                break
+            time.sleep(0.1)
+        else:
+            raise ScenarioDeadline(
+                f"{peer.name}: the frame did not advance after the win prompt")
+        self.post(peer, name, "/command", "QuitMissionRequested",
+                  "player leave confirmation")
 
     def script_win(self, peer):
         """Win by the game's own scripted path, then leave as a player would.
@@ -1937,22 +1972,7 @@ class ScenarioRun:
             self.post(seat_peer, "script_win_native", "/native",
                       {"op": "HarnessMarkMissionWon", "args": []},
                       "scripted victory engine command")
-        # The yielded Win command is applied on the frame that admits the
-        # native. Wait for that frame before the leave command: a leave sent
-        # first would read `mission_won == false` and abort instead.
-        start = (self.latest.get(peer.seat) or {}).get("frame")
-        deadline = time.monotonic() + BARRIER_DEADLINE_S
-        while time.monotonic() < deadline:
-            self.poll()
-            frame = (self.latest.get(peer.seat) or {}).get("frame")
-            if frame is not None and (start is None or frame >= start + 2):
-                break
-            time.sleep(0.1)
-        else:
-            raise ScenarioDeadline(
-                f"{peer.name}: the frame did not advance after the scripted victory")
-        self.post(peer, "script_win_leave", "/command", "QuitMissionRequested",
-                  "player leave confirmation")
+        self.confirm_win_leave(peer, "script_win_leave")
 
     def resolve(self):
         """Press the debriefing button whose page a seat is actually showing.
@@ -2053,6 +2073,8 @@ class ScenarioRun:
         if action == "end_mission":
             self.post(host, "mission_result", "/mission-result",
                       {"result": step["result"]}, f"campaign walk end {step['result']}")
+            if step["result"] == "won":
+                self.confirm_win_leave(host, "walk_result_leave")
         elif action == "answer_page":
             body = {
                 "n": 1,
@@ -2405,7 +2427,19 @@ class ScenarioRun:
                               reason="corpus session cut")
         # Samples from the first run must not stand in for the second one.
         self.latest.clear()
+        host = self.peer(0)
+        host.launch()
+        # The relaunched host is a new lobby: its connect string is not the one
+        # peer1 was launched with in the first run. `Peer.argv` reads
+        # `scenario.connect` at launch time, so update it before peer1 starts or
+        # the second session never admits a client (H41's stale-connect hang).
+        self.connect = self.wait(
+            "the relaunched host publishes its connect string",
+            self.connect_string, seconds=BOOT_S)
+        self.events.event("connect_string", after="session-cut", value=self.connect)
         for peer in self.peers:
+            if peer is host:
+                continue
             peer.launch()
         self.events.event("session_relaunched", launches={
             str(peer.seat): peer.launches for peer in self.peers})
