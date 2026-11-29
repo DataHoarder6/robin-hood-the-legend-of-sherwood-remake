@@ -39,7 +39,8 @@ and [issue #47](https://github.com/DataHoarder6/robin-hood-the-legend-of-sherwoo
   ([ADR 0010](adr/0010-linux-first-unattended-goal.md)).
   [Issue #49](https://github.com/DataHoarder6/robin-hood-the-legend-of-sherwood-remake/issues/49)
   remains the standing goal.
-- Bug reports do not yet carry browser replay attachments or a native form —
+- Bug reports still lack a native report form; browser voluntary reports now
+  carry a coherent replay attachment —
   [NEW_FEATURES.md, crash and bug reporting](NEW_FEATURES.md#crash-and-bug-reporting).
 - Bug reports do not name the UI element under the cursor —
   [issue #50](https://github.com/DataHoarder6/robin-hood-the-legend-of-sherwood-remake/issues/50).

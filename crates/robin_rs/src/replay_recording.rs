@@ -56,6 +56,18 @@ impl From<ReplayRecorder> for SharedReplayRecorder {
 }
 
 impl SharedReplayRecorder {
+    /// A weak, non-owning hook for voluntary reports. It publishes every
+    /// complete JSONL record before a report copies the stream and stops
+    /// working as soon as the attempt's recorder is retired.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn weak_flusher(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let weak = Arc::downgrade(&self.0);
+        Arc::new(move || {
+            weak.upgrade()
+                .is_some_and(|recording| lock(&recording).recorder.flush().is_ok())
+        })
+    }
+
     pub(crate) fn archived(recorder: ReplayRecorder, archive: MissionArchive) -> Self {
         Self(Arc::new(Mutex::new(Recording {
             recorder,

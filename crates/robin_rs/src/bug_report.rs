@@ -1,17 +1,134 @@
 //! Durable native crash and bug report queue for the leaderboard VPS.
-//! TODO: native report form, queue retention settings and minidump recovery.
+//! TODO: a native report form and fatal-signal minidump recovery. Queue
+//! retention and coherent replay snapshots are implemented below.
 use anyhow::{Context, Result};
+use robin_engine::replay::coherent_jsonl_prefix;
 use robin_run_protocol::diagnostics::{
     DiagnosticAttachmentV1, DiagnosticKindV1, DiagnosticReceiptV1, DiagnosticReportV1,
     MAX_DIAGNOSTIC_ATTACHMENT_BYTES, MAX_DIAGNOSTIC_LOG_BYTES, compress_report,
+    jsonl_replay_attachment,
 };
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+
+/// How many reports stay pending and how long they are kept before a capture
+/// prunes them. Both are operator settings; the defaults match the browser
+/// queue and the VPS's 30-day retention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QueueRetention {
+    pub max_pending: usize,
+    pub retention_days: u64,
+}
+impl Default for QueueRetention {
+    fn default() -> Self {
+        Self {
+            max_pending: 10,
+            retention_days: 30,
+        }
+    }
+}
+impl QueueRetention {
+    pub const MAX_PENDING_ENV: &'static str = "ROBIN_DIAGNOSTIC_MAX_PENDING";
+    pub const RETENTION_DAYS_ENV: &'static str = "ROBIN_DIAGNOSTIC_RETAIN_DAYS";
+
+    /// Invalid values are reported and ignored rather than silently widening
+    /// or disabling the queue's bounds.
+    pub fn from_env() -> Self {
+        let mut settings = Self::default();
+        if let Ok(value) = std::env::var(Self::MAX_PENDING_ENV) {
+            match value.parse::<usize>() {
+                Ok(count) if count > 0 => settings.max_pending = count,
+                _ => tracing::warn!("Ignoring invalid {}: {value}", Self::MAX_PENDING_ENV),
+            }
+        }
+        if let Ok(value) = std::env::var(Self::RETENTION_DAYS_ENV) {
+            match value.parse::<u64>() {
+                Ok(days) => settings.retention_days = days,
+                Err(_) => tracing::warn!("Ignoring invalid {}: {value}", Self::RETENTION_DAYS_ENV),
+            }
+        }
+        settings
+    }
+}
+
+/// Remove expired or excess pending reports, oldest first. Returns the number
+/// removed. A failure is reported by the caller; a report is still queued even
+/// when retention cannot run, so diagnostics are never lost to housekeeping.
+pub(crate) fn prune_pending(
+    directory: &Path,
+    settings: QueueRetention,
+    now_unix_ms: u64,
+) -> Result<usize> {
+    let mut files = std::fs::read_dir(directory)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".pending.json")
+        })
+        .collect::<Vec<_>>();
+    files.sort_by_key(|entry| entry.file_name());
+    let cutoff = now_unix_ms.saturating_sub(settings.retention_days.saturating_mul(86_400_000));
+    let mut removed = 0;
+    let mut kept = Vec::new();
+    for entry in files {
+        let modified = entry.metadata()?.modified()?;
+        let modified_ms = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if modified_ms < cutoff {
+            std::fs::remove_file(entry.path())?;
+            removed += 1;
+        } else {
+            kept.push(entry);
+        }
+    }
+    let excess = kept.len().saturating_sub(settings.max_pending);
+    for entry in kept.into_iter().take(excess) {
+        std::fs::remove_file(entry.path())?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+type ReplayFlusher = dyn Fn() -> bool + Send + Sync;
+static REPLAY_FLUSHER: Mutex<Option<Arc<ReplayFlusher>>> = Mutex::new(None);
+
+/// Register the live recorder's frame-boundary flush for the duration of an
+/// attempt. The closure holds a weak owner, so a retired mission simply stops
+/// contributing snapshots without leaving a stale global reference.
+pub(crate) fn register_replay_flusher(flusher: Arc<ReplayFlusher>) {
+    match REPLAY_FLUSHER.lock() {
+        Ok(mut slot) => *slot = Some(flusher),
+        Err(error) => tracing::warn!("Cannot register replay flusher: {error}"),
+    }
+}
+pub(crate) fn clear_replay_flusher() {
+    match REPLAY_FLUSHER.lock() {
+        Ok(mut slot) => *slot = None,
+        Err(error) => tracing::warn!("Cannot clear replay flusher: {error}"),
+    }
+}
+/// Ask the active recorder to publish every complete record before a report
+/// reads its files. Returns false when no attempt is recording; that is a
+/// visible fact, not a reason to invent a replay.
+pub(crate) fn flush_active_replay() -> bool {
+    match REPLAY_FLUSHER.lock() {
+        Ok(slot) => slot.as_ref().is_some_and(|flusher| flusher()),
+        Err(error) => {
+            tracing::warn!("Replay flusher unavailable: {error}");
+            false
+        }
+    }
+}
 
 // Load errors are reported after the consuming loader has returned. Keep the
 // rejected payload on that thread until its matching report is captured; never
@@ -181,6 +298,7 @@ pub fn capture(
         recent_log: String::new(),
         attachments: vec![crate::diagnostic_context::attachment()?],
         warnings: vec![],
+        replay: None,
     };
     // A panic may occur while either lock is held by this very thread.
     match LOG.try_lock() {
@@ -209,7 +327,19 @@ pub fn capture(
     }
     attach_failed_save(&mut report, FAILED_SAVE.with_borrow_mut(Option::take));
     collect_replay(&mut report, replay.as_deref());
-    persist(&directory()?, &report)
+    let directory = directory()?;
+    // Leave one slot for the report being queued, so the queue never exceeds
+    // the configured bound because of this very capture.
+    let mut retention = QueueRetention::from_env();
+    retention.max_pending = retention.max_pending.saturating_sub(1);
+    match prune_pending(&directory, retention, report.occurred_at_unix_ms) {
+        Ok(removed) if removed > 0 => report.warnings.push(format!(
+            "{removed} older report(s) removed by queue retention."
+        )),
+        Ok(_) => {}
+        Err(error) => tracing::warn!("Cannot apply diagnostic queue retention: {error:#}"),
+    }
+    persist(&directory, &report)
 }
 fn collect_replay(report: &mut DiagnosticReportV1, replay: Option<&Path>) {
     collect_replay_with_budget(report, replay, MAX_DIAGNOSTIC_ATTACHMENT_BYTES);
@@ -225,6 +355,8 @@ fn collect_replay_with_budget(
             .push("No active replay is registered.".into());
         return;
     };
+    let mut replay_descriptor = None;
+    let mut partial_tail = false;
     let result = (|| -> Result<()> {
         let mut paths = if replay.is_dir() {
             let mut paths = Vec::new();
@@ -279,6 +411,26 @@ fn collect_replay_with_budget(
                         .any(|item| item.filename == filename),
                     "duplicate attachment filename"
                 );
+                if filename.ends_with(".rhrec.jsonl") {
+                    // Never copy a half-written record. The retained prefix is
+                    // still a coherent attempt; the descriptor says it is not
+                    // the whole one.
+                    let coherent_len = coherent_jsonl_prefix(content.as_bytes()).len();
+                    let complete = coherent_len == content.len();
+                    if !complete {
+                        partial_tail = true;
+                    }
+                    content.truncate(coherent_len);
+                    anyhow::ensure!(
+                        !content.is_empty(),
+                        "replay ended before its first complete record"
+                    );
+                    let (attachment, descriptor) =
+                        jsonl_replay_attachment(filename, content, complete)
+                            .map_err(anyhow::Error::msg)?;
+                    replay_descriptor = Some(descriptor);
+                    return Ok(attachment);
+                }
                 Ok(DiagnosticAttachmentV1 { filename, content })
             })();
             match attachment {
@@ -299,12 +451,18 @@ fn collect_replay_with_budget(
             .warnings
             .push(bound_text(format!("Replay unavailable: {error:#}"), 1024));
     }
-    // TODO: freeze the recorder for a coherent manual snapshot. Crash captures
-    // may have an incomplete last JSONL record; never claim full replay fidelity.
-    report
-        .warnings
-        .push("Replay snapshot may end during a write.".into());
+    if partial_tail {
+        report.warnings.push(
+            "Replay ended mid-record; the attached prefix stops at the last complete record."
+                .into(),
+        );
+        if let Some(descriptor) = &mut replay_descriptor {
+            descriptor.complete = false;
+        }
+    }
+    report.replay = replay_descriptor;
 }
+
 fn persist(directory: &Path, report: &DiagnosticReportV1) -> Result<PathBuf> {
     report.validate().map_err(anyhow::Error::msg)?;
     let bytes = serde_json::to_vec(report)?;
@@ -531,6 +689,7 @@ mod tests {
             recent_log: String::new(),
             attachments: vec![],
             warnings: vec![],
+            replay: None,
         }
     }
     #[test]
@@ -622,8 +781,8 @@ mod tests {
             .push(crate::diagnostic_context::attachment().unwrap());
         let context_size = report.attachments[0].content.len();
         let replay = root.path().join("test.rhrec.jsonl");
-        std::fs::write(&replay, "1234567890").unwrap();
-        collect_replay_with_budget(&mut report, Some(&replay), context_size + 9);
+        std::fs::write(&replay, "1234567890\n").unwrap();
+        collect_replay_with_budget(&mut report, Some(&replay), context_size + 10);
         assert_eq!(report.attachments.len(), 1);
         assert!(
             report
@@ -638,7 +797,7 @@ mod tests {
         let context: serde_json::Value =
             serde_json::from_str(&decoded.attachments[0].content).unwrap();
         assert_eq!(context["schema_version"], 1);
-        collect_replay_with_budget(&mut report, Some(&replay), context_size + 10);
+        collect_replay_with_budget(&mut report, Some(&replay), context_size + 11);
         assert_eq!(report.attachments.len(), 2);
         let collision = root.path().join("native-context.json");
         std::fs::write(&collision, "{}").unwrap();
@@ -656,13 +815,168 @@ mod tests {
     #[test]
     fn large_compressible_replay_is_preserved_in_the_report() {
         let root = tempfile::tempdir().unwrap();
-        let content = "{}\n".repeat(8 * 1024 * 1024);
+        let content = format!("{{\"x\":\"{}\"}}\n", "a".repeat(21 * 1024 * 1024));
         std::fs::write(root.path().join("00000000.rhrec.jsonl"), &content).unwrap();
         let mut report = report();
         collect_replay(&mut report, Some(root.path()));
         assert_eq!(report.attachments[0].content, content);
         let path = persist(root.path(), &report).unwrap();
         assert!(std::fs::metadata(path).unwrap().len() > 20 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_mid_write_replay_attaches_only_through_the_last_complete_record() {
+        let root = tempfile::tempdir().unwrap();
+        let replay = root.path().join("attempt.rhrec.jsonl");
+        std::fs::write(&replay, "{\"f\":0}\n{\"f\":1").unwrap();
+        let mut report = report();
+        collect_replay(&mut report, Some(&replay));
+        assert_eq!(report.attachments.len(), 1);
+        assert_eq!(report.attachments[0].content, "{\"f\":0}\n");
+        let descriptor = report.replay.as_ref().expect("replay is described");
+        assert!(!descriptor.complete);
+        assert_eq!(descriptor.filename, "attempt.rhrec.jsonl");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("mid-record"))
+        );
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("may end during a write"))
+        );
+        report.validate().unwrap();
+    }
+
+    #[test]
+    fn queue_retention_caps_pending_reports_and_leaves_other_files_alone() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["b.pending.json", "a.pending.json", "c.pending.json"] {
+            std::fs::write(root.path().join(name), "{}").unwrap();
+        }
+        std::fs::write(root.path().join("upload.lock"), "").unwrap();
+        std::fs::write(root.path().join("keep.txt"), "keep").unwrap();
+        assert_eq!(
+            prune_pending(
+                root.path(),
+                QueueRetention {
+                    max_pending: 2,
+                    retention_days: 30,
+                },
+                1_000_000,
+            )
+            .unwrap(),
+            1
+        );
+        assert!(!root.path().join("a.pending.json").exists());
+        assert!(root.path().join("b.pending.json").exists());
+        assert!(root.path().join("c.pending.json").exists());
+        assert!(root.path().join("upload.lock").exists());
+        assert_eq!(
+            std::fs::read(root.path().join("keep.txt")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn queue_retention_removes_expired_pending_reports() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("old.pending.json"), "{}").unwrap();
+        assert_eq!(
+            prune_pending(
+                root.path(),
+                QueueRetention {
+                    max_pending: 10,
+                    retention_days: 0,
+                },
+                u64::MAX,
+            )
+            .unwrap(),
+            1
+        );
+        assert!(!root.path().join("old.pending.json").exists());
+    }
+
+    #[test]
+    fn replay_flusher_reports_active_recording_without_inventing_one() {
+        clear_replay_flusher();
+        assert!(!flush_active_replay());
+        let called = Arc::new(AtomicBool::new(false));
+        let observed = called.clone();
+        register_replay_flusher(Arc::new(move || {
+            observed.store(true, Ordering::Release);
+            true
+        }));
+        assert!(flush_active_replay());
+        assert!(called.load(Ordering::Acquire));
+        clear_replay_flusher();
+        assert!(!flush_active_replay());
+    }
+
+    #[test]
+    fn browser_attachment_refuses_an_invalid_replay_export() {
+        for bytes in [&b""[..], &b"not-a-replay"[..]] {
+            assert!(crate::mission_replays::browser_replay_attachment(bytes).is_err());
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn browser_attachment_carries_a_valid_coherent_replay() {
+        let buffer = SharedBuffer::default();
+        let mut recorder = robin_engine::replay::ReplayRecorder::with_writer(
+            Box::new(buffer.clone()),
+            "browser".into(),
+            robin_engine::mission_assets::MissionAssetDescriptor::built_in(
+                "browser", "browser", "browser",
+            )
+            .unwrap(),
+            0,
+            Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(recorder.write_frame(
+            0,
+            0,
+            1,
+            robin_engine::engine::SimulationFrameInput::default().with_hourglass(true),
+            Vec::new(),
+            None,
+        ));
+        recorder.flush().unwrap();
+        let jsonl = buffer.0.lock().unwrap().clone();
+        let replay =
+            robin_engine::replay::ReplayData::from_reader(std::io::Cursor::new(jsonl)).unwrap();
+        let compact = crate::replay_format::encode_compact(
+            &replay,
+            crate::replay_format::engine_version_hash(),
+        )
+        .unwrap();
+        let attachment = crate::mission_replays::browser_replay_attachment(&compact).unwrap();
+        assert_eq!(
+            attachment.replay.filename,
+            crate::mission_replays::DIAGNOSTIC_REPLAY_FILENAME
+        );
+        assert!(attachment.replay.complete);
+        let mut report = report();
+        report.attachments.push(attachment.attachment);
+        report.replay = Some(attachment.replay);
+        report.validate().unwrap();
     }
 }
 
@@ -683,6 +997,7 @@ mod upload_tests {
             recent_log: String::new(),
             attachments: vec![],
             warnings: vec![],
+            replay: None,
         };
         let path = persist(root.path(), &report).unwrap();
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();

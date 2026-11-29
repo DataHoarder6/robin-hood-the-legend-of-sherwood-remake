@@ -4,16 +4,19 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+// The browser attachment policy is pure and is compiled on every target so its
+// validation is covered by the ordinary client suite, not only by a wasm test.
+mod browser;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use browser::{DIAGNOSTIC_REPLAY_FILENAME, browser_replay_attachment};
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
+#[cfg(target_arch = "wasm32")]
+use browser as platform;
 #[cfg(not(target_arch = "wasm32"))]
 use native as platform;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::{default_directory, replay_attempt_identity};
-#[cfg(target_arch = "wasm32")]
-mod browser;
-#[cfg(target_arch = "wasm32")]
-use browser as platform;
 pub(crate) use platform::{replay_playback_available, watch};
 
 /// Application-owned recording links and background scan. Runtime ownership cannot

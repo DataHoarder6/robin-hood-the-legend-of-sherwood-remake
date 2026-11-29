@@ -333,6 +333,7 @@ async fn diagnostics_accept_retry_limit_and_protect_operator_access() {
         recent_log: "private log".into(),
         attachments: vec![],
         warnings: vec![],
+        replay: None,
     };
     let mut first_id = String::new();
     for index in 0_u64..12 {

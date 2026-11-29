@@ -2553,12 +2553,23 @@ errors also queue reports. Failed reports retry on reload or when connectivity
 returns. The IndexedDB queue holds at most ten pending reports and migrates old
 localStorage entries; automatic capture is
 limited to three reports per page load. Browser reports include logs and build
-details, but do not yet include a replay attachment.
+details, and voluntary reports include the coherent replay export. The browser
+form obtains it from the same bounded `get-replay` artifact the share button
+uses; Rust validates and encodes the attachment, and reports an unavailable
+replay explicitly when no export exists. Automatic crash/desync reports retain
+their smaller shape.
 
-TODO: a native report form, browser replay attachments, native fatal-signal
-minidumps, queue retention settings, and coherent replay snapshots. Rust panic
-hooks do not capture OOM, SIGKILL or native fatal signals; a captured replay can
-end in an incomplete write.
+Native voluntary reports flush the active recorder before copying its stream.
+Each JSONL record is serialised in full before it is written and reports attach
+only the prefix through the last complete record, labelled by a `replay`
+descriptor (`complete: false` when a mid-write tail was cut). Pending native
+diagnostics are pruned at capture time with `ROBIN_DIAGNOSTIC_MAX_PENDING`
+(default 10) and `ROBIN_DIAGNOSTIC_RETAIN_DAYS` (default 30).
+
+TODO: a native report form and native fatal-signal minidumps. Rust panic hooks
+do not capture OOM, SIGKILL or native fatal signals; a replay captured outside
+a report boundary may still be incomplete, which is why diagnostic attachments
+state their fidelity instead of assuming it.
 
 
 ## Inline leaderboard replays

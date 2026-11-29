@@ -180,6 +180,7 @@ mod tests {
             recent_log: String::new(),
             attachments: Vec::new(),
             warnings: Vec::new(),
+            replay: None,
         };
         std::fs::write(
             root.join("crash.pending.json"),

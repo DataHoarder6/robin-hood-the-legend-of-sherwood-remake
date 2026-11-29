@@ -121,7 +121,7 @@ impl ReplayLifecycle {
         control: crate::replay_service::ReplayRecordingControl,
         start_paused: bool,
     ) -> Self {
-        Self {
+        let lifecycle = Self {
             ordinal: ReplayFrameOrdinal::ZERO,
             start_paused,
             recompute_marker_hashes: false,
@@ -135,6 +135,23 @@ impl ReplayLifecycle {
             initial_state: None,
             seek_cache: Default::default(),
             seek_start: None,
+        };
+        lifecycle.track_report_recorder();
+        lifecycle
+    }
+
+    /// Voluntary reports read the live replay at a frame boundary. Give them a
+    /// weak flush hook rather than moving recording ownership into the
+    /// diagnostics queue; retirement makes the hook inert on its own.
+    fn track_report_recorder(&self) {
+        // Native reports copy the live JSONL stream; the browser form instead
+        // requests a coherent get-replay export from JavaScript.
+        #[cfg(not(target_arch = "wasm32"))]
+        match self.recording.recorder() {
+            Some(recorder) => {
+                crate::bug_report::register_replay_flusher(recorder.weak_flusher());
+            }
+            None => crate::bug_report::clear_replay_flusher(),
         }
     }
 
@@ -175,6 +192,7 @@ impl ReplayLifecycle {
             .restore(&save, &self.control)
             .map_err(|error| MissionError::replay(format!("{error:#}")))?;
         self.recording = RecordingState::Recording(recorder);
+        self.track_report_recorder();
         self.saved_frames.clear();
         Ok(Some(boundary))
     }
@@ -784,6 +802,7 @@ impl ReplayLifecycle {
             RecordingState::Recording(recorder) => RecordingState::Sealed(recorder.seal()),
             state => state,
         };
+        self.track_report_recorder();
     }
 
     pub(super) fn invalidate(&mut self, reason: impl Into<String>) {
@@ -794,6 +813,7 @@ impl ReplayLifecycle {
             reason: reason.clone(),
         };
         self.saved_frames.clear();
+        self.track_report_recorder();
         self.control.invalidate(reason.clone());
         tracing::warn!("{reason}");
     }
@@ -821,6 +841,7 @@ impl ReplayLifecycle {
                     recorder.write_save_marker(0, marker);
                 }
                 self.recording = RecordingState::Recording(recorder.into());
+                self.track_report_recorder();
                 self.saved_frames.clear();
                 if bootstrap.is_some() {
                     self.saved_frames
@@ -877,6 +898,7 @@ impl ReplayLifecycle {
         assert!(matches!(self.recording, RecordingState::Inactive));
         assert!(self.saved_frames.is_empty());
         self.recording = RecordingState::Recording(recorder.into());
+        self.track_report_recorder();
     }
 
     #[cfg(test)]

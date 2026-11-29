@@ -10,12 +10,63 @@ export interface DiagnosticReport {
   recent_log: string;
   attachments: Array<{ filename: string; content: string }>;
   warnings: string[];
+  replay?: DiagnosticReplayDescriptor | null;
 }
+export interface DiagnosticReplayDescriptor {
+  filename: string;
+  format: "jsonl" | "compact";
+  complete: boolean;
+}
+export interface BrowserReplayAttachment {
+  attachment: { filename: string; content: string };
+  replay: DiagnosticReplayDescriptor;
+}
+/** A provider resolves the engine's coherent replay export at queue time. */
+export type ReplayAttachmentProvider = () => Promise<BrowserReplayAttachment | null>;
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const PREFIX = "robin-diagnostic-v1:";
 export const MAX_COMPRESSED_REPORT_BYTES = 100 * 1024 * 1024;
 const MAX_LOG_BYTES = 32 * 1024 * 1024;
+/// Raw replay bytes, matching the Rust diagnostics protocol's attachment budget.
+export const MAX_DIAGNOSTIC_REPLAY_BYTES = 32 * 1024 * 1024;
+
+function base64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunk)
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+  return btoa(binary);
+}
+
+/** The browser has no files, but `get-replay` exports a coherent compact replay. */
+async function defaultReplayAttachment(): Promise<BrowserReplayAttachment | null> {
+  const rpc = (
+    globalThis as {
+      robinRpc?: <T>(method: string, params?: unknown) => Promise<T>;
+    }
+  ).robinRpc;
+  if (rpc === undefined) return null;
+  const reply = await rpc<{ data: Uint8Array }>("get-replay");
+  const bytes = reply?.data;
+  if (!(bytes instanceof Uint8Array) || bytes.length === 0) return null;
+  const rustEncoder = (
+    globalThis as {
+      browserDiagnosticReplay?: (data: Uint8Array) => BrowserReplayAttachment;
+    }
+  ).browserDiagnosticReplay;
+  if (rustEncoder !== undefined) return rustEncoder(bytes);
+  if (bytes.length > MAX_DIAGNOSTIC_REPLAY_BYTES)
+    throw new Error("Replay export exceeds the diagnostic attachment limit");
+  return {
+    attachment: {
+      filename: "browser-replay.rhrec",
+      content: base64(bytes),
+    },
+    replay: { filename: "browser-replay.rhrec", format: "compact", complete: true },
+  };
+}
 
 export interface QueuedDiagnostic {
   id: string;
@@ -138,7 +189,10 @@ export async function submitDiagnostic(
   return expected;
 }
 
-export function installDiagnostics(queueStore?: DiagnosticQueue): {
+export function installDiagnostics(
+  queueStore?: DiagnosticQueue,
+  replayProvider: ReplayAttachmentProvider = defaultReplayAttachment,
+): {
   log: (line: string) => void;
   failure: (error: unknown) => void;
   setBuild: (build: string) => void;
@@ -207,6 +261,7 @@ export function installDiagnostics(queueStore?: DiagnosticQueue): {
     kind: DiagnosticReport["kind"],
     detail: string,
     stack: string | null,
+    withReplay = false,
   ): Promise<void> => {
     const report: DiagnosticReport = {
       schema_version: 1,
@@ -221,8 +276,26 @@ export function installDiagnostics(queueStore?: DiagnosticQueue): {
         .map((line) => line.text)
         .join(""),
       attachments: [],
-      warnings: ["Browser replay attachment is not yet implemented."],
+      warnings: [],
     };
+    if (withReplay) {
+      // An unavailable replay is a named limitation, never a claim that the
+      // report carries evidence it does not. Automatic crash reports keep
+      // their old, smaller shape.
+      try {
+        const replay = await replayProvider();
+        if (replay !== null) {
+          report.attachments.push(replay.attachment);
+          report.replay = replay.replay;
+        } else {
+          report.warnings.push("No replay was exported for this report.");
+        }
+      } catch (error) {
+        report.warnings.push(
+          `Replay attachment unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
     if ((await storage().list()).length >= 10)
       throw new Error("Report queue is full; retry when online");
     const body = JSON.stringify(report);
@@ -261,7 +334,7 @@ export function installDiagnostics(queueStore?: DiagnosticQueue): {
       return;
     }
     send.disabled = true;
-    void queue("bug", description.value.trim(), null)
+    void queue("bug", description.value.trim(), null, true)
       .then(() => {
         description.value = "";
       })

@@ -32,7 +32,7 @@ mod player;
 mod ranked_admission;
 mod recorder;
 pub use player::ReplayPlayer;
-pub use recorder::ReplayRecorder;
+pub use recorder::{ReplayRecorder, coherent_jsonl_prefix};
 
 /// JSON expands byte arrays substantially. This limit accommodates the full
 /// bounded 16-MiB Spellforge package plus ordinary campaign metadata while

@@ -32,10 +32,34 @@ two reports cannot collide. The origin is `ingame-menu`, `console` or `http`.
 The pause-menu screen keeps a failure on screen: an empty description, a failed
 reserve/queue, a missing `ROBIN_BUG_ENDPOINT`, and a browser build with no bundle
 all leave the modal open with the reason in its status area. Only a queued
-bundle dismisses it. The browser build says reporting is unsupported, not that
-a report was filed. The description field wraps in a taller box and scrolls
-vertically, following the caret while typing and allowing the wheel to move the
-view; typed text uses the `EditField` font, not the popup label font.
+bundle dismisses it. The browser build's in-game menu says reporting is
+unsupported; the browser **Report bug** toolbar form files through the private
+diagnostics route instead. The description field wraps in a taller box and
+scrolls vertically, following the caret while typing and allowing the wheel to
+move the view; typed text uses the `EditField` font, not the popup label font.
+
+## Replay evidence in a voluntary report
+
+Native filing flushes the active recorder at the frame boundary before the
+bundle worker copies it. The recorder serialises each JSONL record before
+writing it, and the report attaches only the prefix through the last complete
+record: a line interrupted mid-write is never presented as a finished attempt.
+The report's `replay` descriptor names the attachment, its encoding (`jsonl`
+natively, `compact` in the browser) and whether the snapshot is whole. A
+truncated tail is named in `warnings`, not hidden.
+
+Browser filing has no filesystem, so the toolbar form asks the engine for the
+same coherent `get-replay` export the share button uses. Rust validates the
+compact bytes and encodes them as a bounded base64 attachment with a matching
+descriptor. An empty, invalid or oversized export is recorded as an unavailable
+replay; the rest of the report still queues. Automatic crash/desync reports
+keep their smaller shape and never ask for a replay.
+
+Pending native diagnostics are pruned when a new report is captured:
+`ROBIN_DIAGNOSTIC_MAX_PENDING` (default 10) bounds the queue and
+`ROBIN_DIAGNOSTIC_RETAIN_DAYS` (default 30) bounds its age. Invalid values are
+warned about and ignored. Pruning never blocks or discards the report being
+queued; an uploader lock and already submitted reports are left alone.
 
 ## What the bundle carries
 

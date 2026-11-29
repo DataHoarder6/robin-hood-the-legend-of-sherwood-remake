@@ -189,6 +189,7 @@ mod tests {
             recent_log: "x".repeat(24 * 1024 * 1024),
             attachments: vec![],
             warnings: vec![],
+            replay: None,
         };
         let compressed =
             robin_run_protocol::diagnostics::compress_report(&serde_json::to_vec(&report).unwrap())

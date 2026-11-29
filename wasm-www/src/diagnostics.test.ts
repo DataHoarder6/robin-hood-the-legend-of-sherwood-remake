@@ -203,3 +203,145 @@ test("automatic reports deduplicate desyncs independently of crashes and ignore 
   assert.match(desyncReport.recent_log, /frame=100 local=abc host=def local_seat=2/);
   assert.match(missionReport.recent_log, /chunk version mismatch in 'SCOT'/);
 });
+
+test("a voluntary report carries a bounded replay attachment, automatic reports do not", async (t) => {
+  const { JSDOM } = await import("jsdom");
+  const { installDiagnostics } = await import("./diagnostics.ts");
+  const dom = new JSDOM(
+    '<button id="report-bug"></button><dialog id="bug-report-dialog"><form id="bug-report-form"><textarea id="bug-report-description"></textarea><p id="bug-report-status"></p><button id="bug-report-send"></button></form></dialog>',
+    { url: "https://game.test/" },
+  );
+  const previous = ["window", "document", "fetch"].map(
+    (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
+  );
+  t.after(() => {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    dom.window.close();
+  });
+  Object.defineProperty(globalThis, "window", { configurable: true, value: dom.window });
+  Object.defineProperty(globalThis, "document", { configurable: true, value: dom.window.document });
+  globalThis.fetch = async () => new Response("", { status: 503 });
+  const queue = diagnosticQueue(new IDBFactory());
+  let attempts = 0;
+  const reporter = installDiagnostics(queue, async () => {
+    attempts++;
+    return {
+      attachment: { filename: "browser-replay.rhrec", content: "UkhSRUM=" },
+      replay: { filename: "browser-replay.rhrec", format: "compact", complete: true },
+    };
+  });
+  dom.window.document.querySelector("textarea")!.value = "Replay this stuck objective";
+  dom.window.document
+    .querySelector("form")!
+    .dispatchEvent(new dom.window.Event("submit", { cancelable: true }));
+  reporter.failure(new Error("automatic incident"));
+  for (let retry = 0; retry < 100 && (await queue.list()).length < 2; retry++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  const reports = (await queue.list()).map((row) => JSON.parse(row.body));
+  assert.equal(reports.length, 2);
+  const voluntary = reports.find((report) => report.kind === "bug");
+  const automatic = reports.find((report) => report.kind === "fatal_error");
+  assert.equal(attempts, 1, "only a voluntary report asks for a replay");
+  assert.deepEqual(voluntary.replay, {
+    filename: "browser-replay.rhrec",
+    format: "compact",
+    complete: true,
+  });
+  assert.deepEqual(voluntary.attachments, [
+    { filename: "browser-replay.rhrec", content: "UkhSRUM=" },
+  ]);
+  assert.ok(!voluntary.warnings.some((warning: string) => warning.includes("not yet implemented")));
+  assert.equal(automatic.replay, undefined);
+  assert.deepEqual(automatic.attachments, []);
+});
+
+test("a failed replay export is reported as unavailable, not silently omitted", async (t) => {
+  const { JSDOM } = await import("jsdom");
+  const { installDiagnostics } = await import("./diagnostics.ts");
+  const dom = new JSDOM(
+    '<button id="report-bug"></button><dialog id="bug-report-dialog"><form id="bug-report-form"><textarea id="bug-report-description"></textarea><p id="bug-report-status"></p><button id="bug-report-send"></button></form></dialog>',
+    { url: "https://game.test/" },
+  );
+  const previous = ["window", "document", "fetch"].map(
+    (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
+  );
+  t.after(() => {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    dom.window.close();
+  });
+  Object.defineProperty(globalThis, "window", { configurable: true, value: dom.window });
+  Object.defineProperty(globalThis, "document", { configurable: true, value: dom.window.document });
+  globalThis.fetch = async () => new Response("", { status: 503 });
+  const queue = diagnosticQueue(new IDBFactory());
+  installDiagnostics(queue, async () => {
+    throw new Error("export worker shut down");
+  });
+  dom.window.document.querySelector("textarea")!.value = "Failed replay export";
+  dom.window.document
+    .querySelector("form")!
+    .dispatchEvent(new dom.window.Event("submit", { cancelable: true }));
+  for (let retry = 0; retry < 100 && (await queue.list()).length === 0; retry++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  const stored = JSON.parse((await queue.list())[0]!.body);
+  assert.equal(stored.replay, undefined);
+  assert.deepEqual(stored.attachments, []);
+  assert.match(stored.warnings.join(" "), /Replay attachment unavailable: export worker shut down/);
+});
+
+test("the default provider encodes the engine replay through Rust when available", async (t) => {
+  const { JSDOM } = await import("jsdom");
+  const { installDiagnostics } = await import("./diagnostics.ts");
+  const dom = new JSDOM(
+    '<button id="report-bug"></button><dialog id="bug-report-dialog"><form id="bug-report-form"><textarea id="bug-report-description"></textarea><p id="bug-report-status"></p><button id="bug-report-send"></button></form></dialog>',
+    { url: "https://game.test/" },
+  );
+  const previous = ["window", "document", "fetch", "robinRpc", "browserDiagnosticReplay"].map(
+    (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
+  );
+  t.after(() => {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    dom.window.close();
+  });
+  Object.defineProperty(globalThis, "window", { configurable: true, value: dom.window });
+  Object.defineProperty(globalThis, "document", { configurable: true, value: dom.window.document });
+  globalThis.fetch = async () => new Response("", { status: 503 });
+  let method = "";
+  (globalThis as { robinRpc?: <T>(name: string) => Promise<T> }).robinRpc = async <T>(
+    name: string,
+  ): Promise<T> => {
+    method = name;
+    return { data: new Uint8Array([1, 2, 3]) } as T;
+  };
+  let encoded: Uint8Array | null = null;
+  (
+    globalThis as { browserDiagnosticReplay?: (data: Uint8Array) => unknown }
+  ).browserDiagnosticReplay = (data: Uint8Array) => {
+    encoded = data;
+    return {
+      attachment: { filename: "browser-replay.rhrec", content: "AQID" },
+      replay: { filename: "browser-replay.rhrec", format: "compact", complete: true },
+    };
+  };
+  const queue = diagnosticQueue(new IDBFactory());
+  installDiagnostics(queue);
+  dom.window.document.querySelector("textarea")!.value = "Attach the replay";
+  dom.window.document
+    .querySelector("form")!
+    .dispatchEvent(new dom.window.Event("submit", { cancelable: true }));
+  for (let retry = 0; retry < 100 && (await queue.list()).length === 0; retry++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  const stored = JSON.parse((await queue.list())[0]!.body);
+  assert.equal(method, "get-replay");
+  assert.deepEqual(encoded, new Uint8Array([1, 2, 3]));
+  assert.equal(stored.attachments[0].content, "AQID");
+  assert.equal(stored.replay.format, "compact");
+});

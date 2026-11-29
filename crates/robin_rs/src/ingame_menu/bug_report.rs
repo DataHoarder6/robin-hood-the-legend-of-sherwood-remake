@@ -417,6 +417,11 @@ impl BugReportModalState {
         }
         #[cfg(target_arch = "wasm32")]
         let attempt = SubmitAttempt::Unsupported;
+        // Publish every complete replay record before the worker copies the
+        // stream. Otherwise the bundle could capture a half-written JSONL line
+        // and present it as a reproducible attempt.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _replay_ready = crate::bug_report::flush_active_replay();
         #[cfg(not(target_arch = "wasm32"))]
         let attempt = match crate::bug_bundle::reserve(crate::bug_bundle::Origin::Menu).and_then(
             |directory| {
@@ -799,6 +804,39 @@ mod tests {
             queued[0].directory.is_dir(),
             "the bundle dir exists already"
         );
+    }
+
+    /// Filing asks the live recorder to publish whole records first. A report
+    /// that copied mid-line would carry evidence nobody can replay.
+    #[test]
+    fn submitting_flushes_the_active_recording_before_queueing() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::install_home::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // Safety: the install-home lock above serializes every reader.
+        unsafe { std::env::set_var("ROBINHOOD_INSTALL_HOME", home.path()) };
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = called.clone();
+        crate::bug_report::register_replay_flusher(std::sync::Arc::new(move || {
+            observed.store(true, std::sync::atomic::Ordering::Release);
+            true
+        }));
+        let resources = IngameMenuResources::stub();
+        let mut state = state(&resources);
+        state.handle_events(
+            &[GameEvent::TextInput {
+                text: "stuck after the second scroll".into(),
+            }],
+            MenuTransform::centered(640, 480),
+        );
+        state.submit();
+        assert!(
+            called.load(std::sync::atomic::Ordering::Acquire),
+            "the recorder must be flushed before evidence is copied"
+        );
+        crate::bug_report::clear_replay_flusher();
+        assert_eq!(crate::bug_bundle::take_requests().len(), 1);
     }
 
     /// The player must see why a report did not get filed: a status line that

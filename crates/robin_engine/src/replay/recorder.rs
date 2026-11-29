@@ -18,6 +18,20 @@ pub struct ReplayRecorder {
     observed_taints: BTreeSet<InputTaintKind>,
     // A later successful flush cannot repair a partially written JSONL record.
     failure: Option<std::io::Error>,
+    // Set only after a whole JSONL record reached the writer. A reader that
+    // copies this stream must stop at the last complete record, never in the
+    // middle of a line.
+    last_record_complete: bool,
+}
+
+/// The longest prefix of a JSONL stream that ends at a record boundary.
+/// A voluntary report copies this prefix: a mid-write tail is not evidence and
+/// must not be presented as a complete attempt.
+pub fn coherent_jsonl_prefix(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().rposition(|byte| *byte == b'\n') {
+        Some(end) => &bytes[..=end],
+        None => &bytes[..0],
+    }
 }
 
 impl ReplayRecorder {
@@ -40,6 +54,12 @@ impl ReplayRecorder {
         let mut recorder = Self::from_recording_header(writer, header)?;
         recorder.next_expected_ordinal = next_ordinal;
         Ok(recorder)
+    }
+
+    /// Whether the last record reached the writer as a complete JSONL line.
+    /// Reports use this to label their replay snapshot as whole or truncated.
+    pub fn at_record_boundary(&self) -> bool {
+        self.failure.is_none() && self.last_record_complete
     }
 
     /// Save publication must observe a failed recording write. Frame recording
@@ -189,6 +209,7 @@ impl ReplayRecorder {
             boundary_metadata_pending: false,
             observed_taints: BTreeSet::new(),
             failure: None,
+            last_record_complete: true,
         })
     }
 
@@ -395,11 +416,16 @@ impl ReplayRecorder {
         if self.failure.is_some() {
             return;
         }
-        let result = (|| {
-            serde_json::to_writer(&mut self.writer, rec).map_err(std::io::Error::other)?;
-            writeln!(self.writer)?;
+        // Serialize the whole record before handing any byte to the sink. A
+        // serialization failure cannot leave a half-written JSONL line, and a
+        // snapshot taken at any frame boundary sees only complete records.
+        let result = (|| -> std::io::Result<()> {
+            let mut line = serde_json::to_vec(rec).map_err(std::io::Error::other)?;
+            line.push(b'\n');
+            self.writer.write_all(&line)?;
             self.writer.flush()
         })();
+        self.last_record_complete = result.is_ok();
         if let Err(error) = result {
             tracing::error!("Replay recording invalidated: {error}");
             self.failure = Some(error);
@@ -493,6 +519,39 @@ mod failure_tests {
             assert_eq!(recorder.flush().unwrap_err().to_string(), first);
             assert_eq!(state.lock().unwrap().bytes, written);
         }
+    }
+
+    #[test]
+    fn coherent_prefix_stops_before_an_unfinished_record() {
+        let complete = b"{\"f\":0}\n{\"f\":1}\n";
+        assert_eq!(coherent_jsonl_prefix(complete), complete);
+        let mid_write = b"{\"f\":0}\n{\"f\":1";
+        assert_eq!(coherent_jsonl_prefix(mid_write), b"{\"f\":0}\n");
+        assert!(coherent_jsonl_prefix(b"{\"f\":0}").is_empty());
+        assert!(coherent_jsonl_prefix(b"").is_empty());
+    }
+
+    #[test]
+    fn a_failed_record_is_never_reported_as_a_boundary() {
+        let state = Arc::new(Mutex::new(FaultState::default()));
+        let mut recorder = ReplayRecorder::with_writer(
+            Box::new(IntermittentWriter {
+                state: state.clone(),
+            }),
+            "fault".into(),
+            crate::mission_assets::MissionAssetDescriptor::built_in("fault", "fault", "fault")
+                .unwrap(),
+            0,
+            Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(recorder.at_record_boundary());
+        state.lock().unwrap().fail_flush = true;
+        recorder.write_hash(0, 1);
+        assert!(!recorder.at_record_boundary());
+        recorder.write_hash(1, 2);
+        assert!(!recorder.at_record_boundary());
     }
 
     #[test]

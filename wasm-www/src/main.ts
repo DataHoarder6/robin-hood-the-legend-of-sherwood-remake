@@ -641,6 +641,16 @@ async function loadWasmModule(
 let disposeTouchControls: (() => void) | undefined;
 
 function installRpcClient(wasm: RobinWasmModule): RobinRpc {
+  // The Rust encoder and the browser form must agree on the attachment shape.
+  // Publishing it lazily here lets reports queued before engine load use it.
+  const replayEncoder = (
+    wasm as unknown as {
+      browser_diagnostic_replay?: (data: Uint8Array) => unknown;
+    }
+  ).browser_diagnostic_replay;
+  if (replayEncoder !== undefined)
+    (globalThis as { browserDiagnosticReplay?: typeof replayEncoder }).browserDiagnosticReplay =
+      replayEncoder;
   disposeTimeline?.();
   disposeTimeline = undefined;
   const rpc = createRpcClient(wasm);
