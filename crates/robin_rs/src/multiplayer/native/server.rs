@@ -1375,7 +1375,7 @@ pub(super) fn prepare_peer_session(
             // game loop; the snapshot value is only ever replaced
             // wholesale, so recover it if a prior holder panicked
             // instead of silently skipping the snapshot send.
-            let snapshot_frame = if let Some((frame, bytes)) = context
+            if let Some((frame, bytes)) = context
                 .initial_snapshot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1393,10 +1393,7 @@ pub(super) fn prepare_peer_session(
                         engine_bytes: bytes,
                     })
                     .map_err(|_| writer_closed("writer queue closed before InitialSnapshot"))?;
-                Some(frame)
-            } else {
-                None
-            };
+            }
             // Session control is durable independently of simulation ticks.
             // In particular, a scroll may open or close while this engine
             // snapshot remains frozen at the same frame.
@@ -1413,31 +1410,11 @@ pub(super) fn prepare_peer_session(
                     })
                     .map_err(|_| writer_closed("writer queue closed before transition Prepare"))?;
             }
-            // TODO(mp-duplicate-cached-begin): a reconnecting (non-sim-connected)
-            // seat also receives the cached BeginSim from
-            // `connect_all_provisional_seats` below, so it sees it twice. Clients
-            // tolerate the repeat; consider sending it from one place only.
-            if p.transitions.pending().is_none()
-                && let Some((frame, start_epoch_ms)) = p.readiness.begun
-            {
-                let begin_frame =
-                    snapshot_frame.map_or(frame, |snapshot_frame| snapshot_frame.max(frame));
-                let begin_start_epoch_ms = if begin_frame != frame {
-                    try_current_epoch_ms()?.checked_add(100).ok_or_else(|| {
-                        MultiplayerError::LocalState(
-                            "multiplayer reconnect timestamp exceeds the u64 Unix range".into(),
-                        )
-                    })?
-                } else {
-                    start_epoch_ms
-                };
-                sender
-                    .send(NetMsg::BeginSim {
-                        frame: begin_frame,
-                        start_epoch_ms: begin_start_epoch_ms,
-                    })
-                    .map_err(|_| writer_closed("writer queue closed before cached BeginSim"))?;
-            }
+            // The cached `BeginSim` belongs to `finish_seat_connections`, reached
+            // through `connect_all_provisional_seats` below — the single authority
+            // for every newly admitted seat. Sending it here too gives a
+            // reconnecting seat two epochs for one frame (D26): each path
+            // recomputes `now + 100` from its own clock read.
         }
         Ok(())
     })();

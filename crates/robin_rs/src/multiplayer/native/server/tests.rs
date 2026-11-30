@@ -7,7 +7,7 @@ use super::{
     validate_server_gameplay_outbound, validate_server_gameplay_wire_msg,
 };
 use crate::multiplayer::{ServerChannels, ServerConfig};
-use robin_engine::multiplayer::{NetEvent, NetOutbound};
+use robin_engine::multiplayer::{NetEvent, NetMsg, NetOutbound};
 use robin_engine::player_command::PlayerId;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU32;
@@ -382,6 +382,78 @@ fn prepared_transition_suppresses_new_and_cached_simulation_barriers() {
     assert!(events.try_recv().is_err());
     assert!(wire.try_recv().is_err());
     assert!(context.peers.lock().transitions.pending().is_some());
+}
+
+/// D26: a seat reconnecting after the barrier has begun is sent its cached
+/// `BeginSim` by two authorities — `prepare_peer_session`'s opening queue and
+/// `connect_all_provisional_seats` -> `finish_seat_connections`. When the
+/// frozen initial snapshot shifts the begin frame, both recompute `now + 100`
+/// on separate clock reads, so the seat is offered two different epochs for
+/// the same frame and the client's exact-epoch admission check rejects the
+/// second. One authority must send exactly one cached `BeginSim` with one
+/// stable epoch.
+#[test]
+fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
+    let (context, _events) = dispatch_test_context();
+    let owner = PeerOwner::Native([21; 32]);
+    let (old_writer, _old_rx) = unbounded_channel();
+    let first = {
+        let mut peers = context.peers.lock();
+        let claim = peers
+            .sessions
+            .claim_seat(owner, "peer", old_writer)
+            .unwrap();
+        peers.readiness.host_frame = Some(10);
+        claim
+    };
+    // Park the authenticated owner so the next claim is a reconnect, and cache
+    // a begin whose frame (10) differs from the frozen snapshot frame (54).
+    {
+        let mut peers = context.peers.lock();
+        assert!(
+            peers
+                .sessions
+                .release_seat_if_owner(first.seat, owner, first.generation)
+                .is_some()
+        );
+        peers.readiness.begun = Some((10, 500));
+    }
+    *context
+        .initial_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
+
+    let before = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
+    let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer").unwrap();
+    let after = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
+    assert_eq!(claim.kind, super::SeatClaimKind::Reconnect);
+
+    let begins = std::iter::from_fn(|| writer.try_recv().ok())
+        .filter_map(|message| match message {
+            NetMsg::BeginSim {
+                frame,
+                start_epoch_ms,
+            } => Some((frame, start_epoch_ms)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        begins.len(),
+        1,
+        "a reconnecting seat is sent exactly one cached BeginSim: {begins:?}"
+    );
+    let (frame, epoch) = begins[0];
+    assert_eq!(
+        frame, 54,
+        "the snapshot-shifted begin frame is authoritative"
+    );
+    let earliest = before.saturating_add(100);
+    let latest = after.saturating_add(100);
+    assert!(
+        epoch >= earliest && epoch <= latest,
+        "the one cached BeginSim carries a single freshly computed epoch {epoch}, \
+         expected within [{earliest}, {latest}]"
+    );
 }
 
 #[test]
