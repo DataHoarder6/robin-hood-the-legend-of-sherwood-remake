@@ -967,6 +967,73 @@ class WalkAnswerSettleTest(unittest.TestCase):
     bounded settle in `settle_terminals`; the walk must use it too.
     """
 
+    def test_walk_answer_presses_every_seat_showing_the_page(self):
+        """D28: a shared terminal page needs one press per seat and one settle.
+
+        The game queues a `synchronized_multiplayer` vote and waits for every
+        seat's acknowledgement, so pressing only the host leaves both seats on
+        the page until the settle deadline. The walk must press each seat that
+        actually shows the page and open exactly one bounded `walk-answer`
+        pending that closes only after every seat has left it. This must fail
+        against a host-only walk answer.
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
+        guest = types.SimpleNamespace(seat=1, name="peer1", alive=lambda: True)
+        run.peers = [host, guest]
+        run.expanded = {"walk": "full-campaign", "expect": []}
+        run.terminal_pending = []
+        run.terminals = []
+        run.debriefing_pages_seen = {0, 1}
+        run.last_fault_at = 0.0
+        events = []
+        run.events = types.SimpleNamespace(
+            event=mock.Mock(side_effect=lambda kind, **fields: events.append((kind, fields))))
+        page = {"kind": debriefing_kind("FinalDebriefing")}
+        run.latest = {0: state(None, presentation=page),
+                      1: state(None, presentation=page)}
+        requests = []
+        run.answer = mock.Mock(side_effect=lambda peer, path, body, description: (
+            requests.append((peer.seat, path, body)) or
+            {"direction": "terminal-modal-dismissal", "queued": True}))
+        step = {"action": "answer_page", "result": "Completed", "kind": page["kind"]}
+
+        run.walk_act(run.latest[0], step, host)
+
+        # One accepted step-forward per seat that actually shows the page.
+        self.assertEqual(run.answer.call_count, 2)
+        self.assertEqual({call.args[0].seat for call in run.answer.call_args_list}, {0, 1})
+        self.assertEqual({seat for seat, path, _ in requests}, {0, 1})
+        self.assertTrue(all(path == "/step-forward" for _, path, _ in requests))
+        self.assertTrue(all(body["synchronized_multiplayer"] is True
+                            and body["dismissals"] == [{"kind": page["kind"],
+                                                        "result": "Completed"}]
+                            for _, _, body in requests))
+        # Exactly one bounded pending for the shared page, not one per seat.
+        self.assertEqual(len(run.terminal_pending), 1)
+        pending = run.terminal_pending[0]
+        self.assertEqual(pending["action"], "walk-answer")
+        self.assertEqual(pending["budget_s"], suite.TERMINAL_SETTLE_BUDGET_S)
+
+        # The single pending stays open while either seat still shows the page.
+        run.latest[0] = state(None, presentation=None)
+        run.latest[1] = state(None, presentation=page)
+        run.poll = mock.Mock()
+        run.settle_terminals()
+        self.assertEqual(len(run.terminal_pending), 1)
+        self.assertEqual(run.terminals, [])
+
+        # It closes only after the second seat leaves too, recording both gone.
+        run.latest[1] = state(None, presentation=None)
+        run.settle_terminals()
+        self.assertEqual(run.terminal_pending, [])
+        self.assertEqual(len(run.terminals), 1)
+        row = run.terminals[0]
+        self.assertEqual(row["action"], "walk-answer")
+        self.assertEqual(row["pages"], {"0": "gone", "1": "gone"})
+        settled = [fields for kind, fields in events if kind == "terminal_settled"]
+        self.assertEqual(len(settled), 1)
+
     def test_a_walk_answer_waits_for_the_bounded_settle_before_the_next_step(self):
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
@@ -985,8 +1052,10 @@ class WalkAnswerSettleTest(unittest.TestCase):
         step = {"action": "answer_page", "result": "Completed", "kind": page["kind"]}
 
         run.walk_act(run.latest[0], step, host)
-        run.answer.assert_called_once()
-        # The accepted press opens the same bounded settle a terminal row uses.
+        # Both seats show the shared page, so both are pressed (D28).
+        self.assertEqual(run.answer.call_count, 2)
+        self.assertEqual({call.args[0].seat for call in run.answer.call_args_list}, {0, 1})
+        # The accepted press opens one bounded settle a terminal row uses.
         self.assertEqual(len(run.terminal_pending), 1)
         pending = run.terminal_pending[0]
         self.assertEqual(pending["action"], "walk-answer")
@@ -1006,13 +1075,12 @@ class WalkAnswerSettleTest(unittest.TestCase):
         self.assertLessEqual(run.terminals[0]["settle_s"], pending["budget_s"])
 
     def test_a_host_only_walk_answer_settles_only_after_both_seats_leave(self):
-        """A single host press never proves the guest left its debriefing.
+        """The walk-answer settle closes only after every seat left the page.
 
-        The walk presses only the host (`walk_act`); the existing
-        `settle_terminals` closes a pending only when every live seat shows no
-        presentation. This pins that two-seat contract for a walk-answer
-        pending: a host-only page clear leaves it open, and a guest page clear
-        closes it with both seats recorded gone. No corpus rerun is claimed.
+        The walk now presses every seat that shows the shared page (D28), but
+        the bounded settle still requires both seats to leave it: a host-only
+        page clear leaves the pending open, and the guest's clear closes it with
+        both seats recorded gone. No corpus rerun is claimed.
         """
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
@@ -1033,10 +1101,10 @@ class WalkAnswerSettleTest(unittest.TestCase):
             "direction": "terminal-modal-dismissal", "queued": True})
         step = {"action": "answer_page", "result": "Completed", "kind": page["kind"]}
 
-        # The host is the only seat pressed; the guest is never sent a step.
+        # Both seats show the shared page, so both are pressed (D28).
         run.walk_act(run.latest[0], step, host)
-        run.answer.assert_called_once()
-        self.assertIs(run.answer.call_args.args[0], host)
+        self.assertEqual(run.answer.call_count, 2)
+        self.assertEqual({call.args[0].seat for call in run.answer.call_args_list}, {0, 1})
         self.assertEqual(len(run.terminal_pending), 1)
 
         # Clearing the host's page alone must not close the walk-answer settle.

@@ -2178,17 +2178,35 @@ class ScenarioRun:
                 "synchronized_multiplayer": True,
                 "dismissals": [{"kind": step["kind"], "result": step["result"]}],
             }
-            reply = self.answer(host, "/step-forward", body,
-                                f"campaign walk dismissal {step['result']}")
-            if dismissal_has_no_page(reply):
-                self.events.event("walk_answered_by_session", peer=host.name, reply=reply)
-            elif not isinstance(reply, dict) or "error" in reply:
-                raise RuntimeError(f"{host.name}: /step-forward refused walk dismissal: {reply}")
-            else:
-                self.events.event("walk_answer", peer=host.name, request=body, reply=reply)
-                # The press was accepted, not settled. Hold the same bounded
-                # wait a named terminal row opens, so the walk loop cannot
-                # post another dismissal while the game retains the decision.
+            description = f"campaign walk dismissal {step['result']}"
+            # The debriefing is shared: one seat's step queues a vote and the
+            # game waits for every other seat's acknowledgement (D28). Press
+            # each seat that actually shows this page, exactly as the
+            # declarative resolve path does, but never press a page that is
+            # already gone or a seat that is no longer alive.
+            accepted = []
+            for seat_peer in self.peers:
+                presentation = (self.latest.get(seat_peer.seat) or {}).get("presentation")
+                if not presentation or not seat_peer.alive():
+                    continue
+                if presentation.get("kind") != step["kind"]:
+                    continue
+                reply = self.answer(seat_peer, "/step-forward", body, description)
+                if dismissal_has_no_page(reply):
+                    # The session closed this seat's copy before the press
+                    # landed: that is the same answer, not a failed row.
+                    self.events.event("walk_answered_by_session", peer=seat_peer.name,
+                                      reply=reply)
+                    continue
+                if not isinstance(reply, dict) or "error" in reply:
+                    raise RuntimeError(
+                        f"{seat_peer.name}: /step-forward refused {description}: {reply}")
+                self.events.event("walk_answer", peer=seat_peer.name, request=body, reply=reply)
+                accepted.append(seat_peer)
+            if accepted:
+                # The press was accepted, not settled. Hold one bounded wait
+                # for the shared page, so the walk loop cannot post another
+                # dismissal while any seat still shows the decision.
                 facts = (self.latest.get(host.seat) or {}).get("campaign") or {}
                 self.terminal_pending.append({
                     "mission_index": facts.get("current_mission"),
