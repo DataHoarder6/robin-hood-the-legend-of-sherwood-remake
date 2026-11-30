@@ -1005,6 +1005,61 @@ class WalkAnswerSettleTest(unittest.TestCase):
         self.assertEqual(run.terminals[0]["pages"], {"0": "gone", "1": "gone"})
         self.assertLessEqual(run.terminals[0]["settle_s"], pending["budget_s"])
 
+    def test_a_host_only_walk_answer_settles_only_after_both_seats_leave(self):
+        """A single host press never proves the guest left its debriefing.
+
+        The walk presses only the host (`walk_act`); the existing
+        `settle_terminals` closes a pending only when every live seat shows no
+        presentation. This pins that two-seat contract for a walk-answer
+        pending: a host-only page clear leaves it open, and a guest page clear
+        closes it with both seats recorded gone. No corpus rerun is claimed.
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
+        guest = types.SimpleNamespace(seat=1, name="peer1", alive=lambda: True)
+        run.peers = [host, guest]
+        run.expanded = {"walk": "full-campaign", "expect": []}
+        run.terminal_pending = []
+        run.terminals = []
+        run.debriefing_pages_seen = {0, 1}
+        run.last_fault_at = 0.0
+        events = []
+        run.events = types.SimpleNamespace(
+            event=mock.Mock(side_effect=lambda kind, **fields: events.append((kind, fields))))
+        page = {"kind": debriefing_kind("FinalDebriefing")}
+        run.latest = {0: state(None, presentation=page),
+                      1: state(None, presentation=page)}
+        run.answer = mock.Mock(return_value={
+            "direction": "terminal-modal-dismissal", "queued": True})
+        step = {"action": "answer_page", "result": "Completed", "kind": page["kind"]}
+
+        # The host is the only seat pressed; the guest is never sent a step.
+        run.walk_act(run.latest[0], step, host)
+        run.answer.assert_called_once()
+        self.assertIs(run.answer.call_args.args[0], host)
+        self.assertEqual(len(run.terminal_pending), 1)
+
+        # Clearing the host's page alone must not close the walk-answer settle.
+        run.latest[0] = state(None, presentation=None)
+        run.poll = mock.Mock()
+        run.settle_terminals()
+        self.assertEqual(len(run.terminal_pending), 1)
+        self.assertEqual(run.terminals, [])
+        self.assertFalse(any(kind == "terminal_settled" for kind, _ in events))
+
+        # Clearing the guest's page closes the same pending with both seats gone.
+        run.latest[1] = state(None, presentation=None)
+        run.settle_terminals()
+        self.assertEqual(run.terminal_pending, [])
+        self.assertEqual(len(run.terminals), 1)
+        row = run.terminals[0]
+        self.assertEqual(row["action"], "walk-answer")
+        self.assertEqual(row["pressed_by"], host.seat)
+        self.assertEqual(row["pages"], {"0": "gone", "1": "gone"})
+        settled = [fields for kind, fields in events if kind == "terminal_settled"]
+        self.assertEqual(len(settled), 1)
+        self.assertEqual(settled[0]["pages"], row["pages"])
+
 
 class WonMissionResultConfirmationTest(unittest.TestCase):
     """A won result raises LeaveMissionNow; the player must confirm it."""
