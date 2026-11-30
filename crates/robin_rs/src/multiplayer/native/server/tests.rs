@@ -457,11 +457,12 @@ fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
 }
 
 /// D26 fix round 1: an `ActiveReplacement` claim replaces the writer of a
-/// still-live seat. `claim_seat` preserves `sim_connected`, so
-/// `admit_provisional_sessions` skips it and `finish_seat_connections` cannot
-/// send it a begin. The opening path is this claim kind's only authority;
-/// without it the replacement receives `Welcome` + `InitialSnapshot` but no
-/// `BeginSim` and cannot leave `PeerWaitingForBegin`.
+/// seat that is still `sim_connected`. `admit_provisional_sessions` skips such
+/// a seat, so `finish_seat_connections` cannot send it a begin and the opening
+/// path is its only authority; without it the replacement receives `Welcome`
+/// + `InitialSnapshot` but no `BeginSim` and cannot leave
+/// `PeerWaitingForBegin`. An evicted owner reclaims with the same claim kind
+/// but `sim_connected == false`; that case is covered by the next test.
 #[test]
 fn active_replacement_queues_cached_begin_from_the_opening_path() {
     let (context, _events) = dispatch_test_context();
@@ -523,6 +524,76 @@ fn active_replacement_queues_cached_begin_from_the_opening_path() {
     assert!(
         epoch >= earliest && epoch <= latest,
         "the replacement's one cached BeginSim carries a single freshly computed epoch {epoch}, \
+         expected within [{earliest}, {latest}]"
+    );
+}
+
+/// Final fix wave: eviction keeps the authenticated owner in `seats` with
+/// `sim_connected = false`, so reclaiming it is an `ActiveReplacement` claim
+/// that `admit_provisional_sessions` does admit. A claim-kind gate therefore
+/// lets both the opening path and `finish_seat_connections` send a begin with
+/// two independently recomputed epochs — the D26 signature again. The gate
+/// must follow `sim_connected`, not the claim kind.
+#[test]
+fn evicted_owner_reclaim_sends_exactly_one_cached_begin() {
+    let (context, _events) = dispatch_test_context();
+    let owner = PeerOwner::Native([23; 32]);
+    let (first_writer, _first_rx) = unbounded_channel();
+    let first = {
+        let mut peers = context.peers.lock();
+        let claim = peers
+            .sessions
+            .claim_seat(owner, "peer", first_writer)
+            .unwrap();
+        peers.sessions.connect_sim_seat(claim.seat);
+        peers.readiness.host_frame = Some(10);
+        claim
+    };
+    // Eviction drops admission and the writer but keeps the owner in `seats`,
+    // so the next claim is `ActiveReplacement` with `sim_connected == false`.
+    {
+        let mut peers = context.peers.lock();
+        assert_eq!(peers.sessions.evict_unready_seats(), vec![first.seat]);
+        assert!(!peers.sessions.is_sim_connected(&first.seat));
+        assert!(peers.sessions.sender(&first.seat).is_none());
+        assert_eq!(peers.sessions.owner_seat(owner), Some(first.seat));
+        peers.readiness.begun = Some((10, 500));
+    }
+    *context
+        .initial_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
+
+    let before = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
+    let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer").unwrap();
+    let after = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
+    assert_eq!(claim.kind, super::SeatClaimKind::ActiveReplacement);
+    assert_eq!(claim.seat, first.seat);
+
+    let begins = std::iter::from_fn(|| writer.try_recv().ok())
+        .filter_map(|message| match message {
+            NetMsg::BeginSim {
+                frame,
+                start_epoch_ms,
+            } => Some((frame, start_epoch_ms)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        begins.len(),
+        1,
+        "an evicted owner reclaiming its seat is sent exactly one cached BeginSim: {begins:?}"
+    );
+    let (frame, epoch) = begins[0];
+    assert_eq!(
+        frame, 54,
+        "the snapshot-shifted begin frame is authoritative"
+    );
+    let earliest = before.saturating_add(100);
+    let latest = after.saturating_add(100);
+    assert!(
+        epoch >= earliest && epoch <= latest,
+        "the one cached BeginSim carries a single freshly computed epoch {epoch}, \
          expected within [{earliest}, {latest}]"
     );
 }

@@ -1413,13 +1413,18 @@ pub(super) fn prepare_peer_session(
                     })
                     .map_err(|_| writer_closed("writer queue closed before transition Prepare"))?;
             }
-            // Reconnect and fresh seats are admitted by
-            // `connect_all_provisional_seats` -> `finish_seat_connections`, their
-            // only cached-begin authority. An `ActiveReplacement` keeps the live
-            // seat's `sim_connected`, so `admit_provisional_sessions` skips it and
-            // that authority cannot reach it (D26 fix round 1). Each claim kind
-            // therefore has exactly one sender here or there, never both.
-            if seat_claim.kind == SeatClaimKind::ActiveReplacement
+            // `finish_seat_connections` (through `connect_all_provisional_seats`
+            // below) is the only authority for seats it admits. A seat already
+            // `sim_connected` is skipped by `admit_provisional_sessions`, so only
+            // the opening path can send its cached begin. Gate on that actual
+            // condition, not on the claim kind: an evicted owner reclaims as an
+            // `ActiveReplacement` with `sim_connected == false` and would get a
+            // second begin from that authority (D26). The claim just installed
+            // a writer, so `simulation_seats` reports exactly `sim_connected`
+            // for this seat — whether the admission path will skip it.
+            if p.sessions
+                .simulation_seats()
+                .any(|&seat| seat == assigned_seat_u8)
                 && p.transitions.pending().is_none()
                 && let Some((frame, start_epoch_ms)) = p.readiness.begun
             {
