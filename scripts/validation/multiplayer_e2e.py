@@ -2221,12 +2221,15 @@ class ScenarioRun:
             raise Unprovable(f"campaign walk cannot perform {action!r}")
 
     def commit_choice(self, state, step, host):
-        """Commit exactly the game's suggestion and read its event back.
+        """Commit the game's suggestion, deploy it, and read its event back.
 
-        The command is the same host-authoritative `CampaignSelectNextMission`
-        the Sherwood HUD sends. The event is read from `/events`, never from log
-        text, and is emitted at command admission — the mission entry is checked
-        afterwards against a new `/state` sample before the choice is proved.
+        The commands are the same host-authoritative sequence the Sherwood HUD
+        sends: `CampaignSelectNextMission`, `SetMenToBlazonConversionMode {
+        on: false }` and `DispatchStartupMessage { msg: 1000 }`. The event is
+        read from `/events`, never from log text, and is emitted at command
+        admission — the mission entry is checked afterwards against a new
+        `/state` sample before the choice is proved. Committing never fabricates
+        that entry.
         """
         facts = state.get("campaign") or {}
         hq_index = campaign_hq_index(facts)
@@ -2241,6 +2244,20 @@ class ScenarioRun:
         # the new generation can start from divergent sequence allocation.
         self.wait_for_cursors(f"commit campaign choice {index}")
         self.post(host, "command", "/command", body, f"campaign walk choose {index}")
+        # Selecting the mission is itself the deployment interaction on the
+        # Sherwood HUD: `dispatch_sherwood_mission_choice` follows the commit
+        # with a blazon-mode command and startup message 1000, the script that
+        # walks the party across the log into the chosen mission. Posting only
+        # the selection leaves the host on the HQ with an unentered choice
+        # (D29). These are replicated inputs in the same cursor-aligned window
+        # as the selection, so no second wait is needed.
+        for name, command, description in (
+            ("walk_blazon_off", {"SetMenToBlazonConversionMode": {"on": False}},
+             f"campaign walk blazon off {index}"),
+            ("walk_deploy", {"DispatchStartupMessage": {"msg": 1000, "arg1": 0, "arg2": 0}},
+             f"campaign walk deploy {index}"),
+        ):
+            self.post(host, name, "/command", command, description)
         choice = {
             "seat": host.seat,
             "mission_idx": index,

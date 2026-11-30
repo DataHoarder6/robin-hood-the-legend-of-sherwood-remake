@@ -1354,8 +1354,13 @@ class DeclarativeCampaignChoiceTest(unittest.TestCase):
         run, host, posts = self.driver(state(facts))
         with mock.patch.object(suite.time, "sleep"):
             run.commit_declarative_choice()
-        self.assertEqual(posts, [("command", "/command",
-                                  {"CampaignSelectNextMission": {"mission_idx": 5}})])
+        self.assertEqual(posts, [
+            ("command", "/command", {"CampaignSelectNextMission": {"mission_idx": 5}}),
+            ("walk_blazon_off", "/command",
+             {"SetMenToBlazonConversionMode": {"on": False}}),
+            ("walk_deploy", "/command",
+             {"DispatchStartupMessage": {"msg": 1000, "arg1": 0, "arg2": 0}}),
+        ])
         self.assertEqual(run.choices[0]["suggested_choice"], 5)
         self.assertEqual(run.choices[0]["mission_idx"], 5)
 
@@ -1433,8 +1438,13 @@ class DeclarativeCampaignChoiceTest(unittest.TestCase):
         run.poll = mock.Mock(side_effect=poll)
         with mock.patch.object(suite.time, "sleep"):
             run.commit_declarative_choice()
-        self.assertEqual(posts, [("command", "/command",
-                                  {"CampaignSelectNextMission": {"mission_idx": 5}})])
+        self.assertEqual(posts, [
+            ("command", "/command", {"CampaignSelectNextMission": {"mission_idx": 5}}),
+            ("walk_blazon_off", "/command",
+             {"SetMenToBlazonConversionMode": {"on": False}}),
+            ("walk_deploy", "/command",
+             {"DispatchStartupMessage": {"msg": 1000, "arg1": 0, "arg2": 0}}),
+        ])
         self.assertGreaterEqual(run.poll.call_count, 2)
 
 
@@ -1499,6 +1509,74 @@ class ReplicatedInputSkewTest(unittest.TestCase):
         self.assertEqual(run.poll.call_count, 1)
         self.assertEqual(posts[-1][:3],
                          ("script_win_leave", "/command", "QuitMissionRequested"))
+
+
+class SherwoodChoiceDeploymentTest(unittest.TestCase):
+    """D29: committing a Sherwood choice must deploy the chosen mission."""
+
+    def test_commit_choice_posts_the_ui_deployment_sequence(self):
+        """The driver must replay every command the Sherwood UI sends.
+
+        Selecting the mission alone leaves the host on the HQ with an
+        accepted-but-unentered choice (`awaiting_choice: true`,
+        `next_mission_idx: null`). The UI path
+        `dispatch_sherwood_mission_choice` follows `CampaignSelectNextMission`
+        with `SetMenToBlazonConversionMode { on: false }` and
+        `DispatchStartupMessage { msg: 1000, arg1: 0, arg2: 0 }`; that startup
+        message is the game-driven walk across the log that enters the mission.
+        The driver must post the same three commands in the same order, after a
+        single cursor alignment, and must not mark the choice entered until
+        `/state` publishes the field mission.
+        """
+        facts = campaign_facts(current_mission=0, awaiting_choice=True,
+                               suggested_choice=20, accessible_mission_indices=[20])
+        sample = state(facts, map="sherwood")
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
+        run.peers = [host]
+        run.trace = []
+        run.choices = []
+        run.events_cursor = 0
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.wait_for_cursors = mock.Mock()
+        posts = []
+        run.post = mock.Mock(side_effect=lambda peer, name, path, body, description:
+                             posts.append((name, path, body)) or {"ok": True})
+        run.answer = mock.Mock(return_value={
+            "next_seq": 1,
+            "events": [{"kind": "campaign_choice", "seat": 0,
+                        "detail": {"mission_idx": 20}}],
+        })
+        step = suite.campaign_walk_step(sample, "won")
+        self.assertEqual(step["action"], "choose_next")
+        self.assertEqual(step["mission_idx"], 20)
+
+        with mock.patch.object(suite.time, "sleep"):
+            run.commit_choice(sample, step, host)
+
+        self.assertEqual(posts, [
+            ("command", "/command",
+             {"CampaignSelectNextMission": {"mission_idx": 20}}),
+            ("walk_blazon_off", "/command",
+             {"SetMenToBlazonConversionMode": {"on": False}}),
+            ("walk_deploy", "/command",
+             {"DispatchStartupMessage": {"msg": 1000, "arg1": 0, "arg2": 0}}),
+        ])
+        # All three replicated inputs share the one pre-choice cursor wait.
+        run.wait_for_cursors.assert_called_once()
+        # An accepted choice is not the entry: commit leaves `entered_idx`
+        # unset and the HQ screen still waiting. Only a `/state` sample that
+        # publishes the field mission may bind the entry.
+        self.assertEqual(len(run.choices), 1)
+        self.assertIsNone(run.choices[0]["entered_idx"])
+        self.assertIsNone(run.choices[0]["screen"]["next_mission_idx"])
+        self.assertTrue(run.choices[0]["screen"]["awaiting_choice"])
+        run.trace.append(({"seat": 0, "role": "host"},
+                          state(campaign_facts(current_mission=20,
+                                               next_mission_idx=None),
+                                map="nottingham", frame=200)))
+        suite.ScenarioRun.note_entered_missions(run)
+        self.assertEqual(run.choices[0]["entered_idx"], 20)
 
 
 class H36DesyncBindingTest(unittest.TestCase):
