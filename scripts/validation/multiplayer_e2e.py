@@ -2144,6 +2144,12 @@ class ScenarioRun:
         mission that has not started. A decision is ready when a page is up, a
         choice is awaiting, or a *new* mission index is running (HQ excluded).
         """
+        # An accepted press retains a local decision until the game publishes
+        # it (the same bound a terminal row uses). Re-stepping inside that
+        # window is refused by the game and loses the row before any assertion
+        # is judged; wait for `settle_terminals` instead (D25's regression).
+        if self.terminal_pending:
+            return False
         if step["action"] in ("answer_page", "choose_next", "done"):
             return True
         campaign = state.get("campaign") or {}
@@ -2180,6 +2186,17 @@ class ScenarioRun:
                 raise RuntimeError(f"{host.name}: /step-forward refused walk dismissal: {reply}")
             else:
                 self.events.event("walk_answer", peer=host.name, request=body, reply=reply)
+                # The press was accepted, not settled. Hold the same bounded
+                # wait a named terminal row opens, so the walk loop cannot
+                # post another dismissal while the game retains the decision.
+                facts = (self.latest.get(host.seat) or {}).get("campaign") or {}
+                self.terminal_pending.append({
+                    "mission_index": facts.get("current_mission"),
+                    "action": "walk-answer",
+                    "pressed_by": host.seat,
+                    "pressed_at": time.monotonic(),
+                    "budget_s": TERMINAL_SETTLE_BUDGET_S,
+                })
         elif action == "choose_next":
             self.commit_choice(state, step, host)
         else:

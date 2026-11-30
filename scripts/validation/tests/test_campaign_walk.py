@@ -154,6 +154,7 @@ class CampaignWalkStepTest(unittest.TestCase):
 
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         run.walk_last_idx = 3
+        run.terminal_pending = []
         on_hq = state(campaign_facts(current_mission=3, sherwood_mission_idx=3))
         step = suite.campaign_walk_step(on_hq, "won")
         self.assertEqual(step["action"], "end_mission")
@@ -953,6 +954,56 @@ class TerminalMatrixTest(unittest.TestCase):
                 self.assertEqual(
                     [step["result"] for step in expanded["resolve"]],
                     [step["result"] for step in document["resolve"]], identifier)
+
+
+class WalkAnswerSettleTest(unittest.TestCase):
+    """An accepted walk dismissal must settle before the next walk step.
+
+    Exact-tree full corpus 2026-11-30, H39/H40/H41: the walk posted one
+    `/step-forward`, the game queued the local decision, and four milliseconds
+    later the walk posted another because the page was still published. The
+    game refuses a second press while `http_result` is pending, so the row
+    failed before any expectation could be judged. The press already has a
+    bounded settle in `settle_terminals`; the walk must use it too.
+    """
+
+    def test_a_walk_answer_waits_for_the_bounded_settle_before_the_next_step(self):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
+        run.peers = [host, types.SimpleNamespace(seat=1, name="peer1", alive=lambda: True)]
+        run.expanded = {"walk": "full-campaign", "expect": []}
+        run.terminal_pending = []
+        run.terminals = []
+        run.debriefing_pages_seen = {0, 1}
+        run.last_fault_at = 0.0
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        page = {"kind": debriefing_kind("FinalDebriefing")}
+        run.latest = {0: state(None, presentation=page),
+                      1: state(None, presentation=page)}
+        run.answer = mock.Mock(return_value={
+            "direction": "terminal-modal-dismissal", "queued": True})
+        step = {"action": "answer_page", "result": "Completed", "kind": page["kind"]}
+
+        run.walk_act(run.latest[0], step, host)
+        run.answer.assert_called_once()
+        # The accepted press opens the same bounded settle a terminal row uses.
+        self.assertEqual(len(run.terminal_pending), 1)
+        pending = run.terminal_pending[0]
+        self.assertEqual(pending["action"], "walk-answer")
+        self.assertEqual(pending["pressed_by"], host.seat)
+        self.assertEqual(pending["budget_s"], suite.TERMINAL_SETTLE_BUDGET_S)
+        # A second step must not be issued while that decision is pending.
+        self.assertFalse(run.walk_decision_ready(run.latest[0], step))
+
+        # Once both seats leave the page, the settle is recorded with its bound.
+        run.latest[0] = state(None, presentation=None)
+        run.latest[1] = state(None, presentation=None)
+        run.poll = mock.Mock()
+        run.settle_terminals()
+        self.assertEqual(run.terminal_pending, [])
+        self.assertEqual(run.terminals[0]["action"], "walk-answer")
+        self.assertEqual(run.terminals[0]["pages"], {"0": "gone", "1": "gone"})
+        self.assertLessEqual(run.terminals[0]["settle_s"], pending["budget_s"])
 
 
 class WonMissionResultConfirmationTest(unittest.TestCase):
