@@ -456,6 +456,77 @@ fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
     );
 }
 
+/// D26 fix round 1: an `ActiveReplacement` claim replaces the writer of a
+/// still-live seat. `claim_seat` preserves `sim_connected`, so
+/// `admit_provisional_sessions` skips it and `finish_seat_connections` cannot
+/// send it a begin. The opening path is this claim kind's only authority;
+/// without it the replacement receives `Welcome` + `InitialSnapshot` but no
+/// `BeginSim` and cannot leave `PeerWaitingForBegin`.
+#[test]
+fn active_replacement_queues_cached_begin_from_the_opening_path() {
+    let (context, _events) = dispatch_test_context();
+    let owner = PeerOwner::Native([22; 32]);
+    let (first_writer, _first_rx) = unbounded_channel();
+    let first = {
+        let mut peers = context.peers.lock();
+        let claim = peers
+            .sessions
+            .claim_seat(owner, "peer", first_writer)
+            .unwrap();
+        // A live seat: the replacement keeps `sim_connected` and is therefore
+        // invisible to `admit_provisional_sessions`.
+        peers.sessions.connect_sim_seat(claim.seat);
+        peers.readiness.host_frame = Some(10);
+        claim
+    };
+    {
+        let mut peers = context.peers.lock();
+        peers.readiness.begun = Some((10, 500));
+    }
+    *context
+        .initial_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
+
+    let before = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
+    let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer").unwrap();
+    let after = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
+    assert_eq!(claim.kind, super::SeatClaimKind::ActiveReplacement);
+    assert_eq!(claim.seat, first.seat, "the live seat is replaced in place");
+    assert_ne!(
+        claim.generation, first.generation,
+        "the replacement owns a new stream generation"
+    );
+    assert!(context.peers.lock().sessions.is_sim_connected(&claim.seat));
+
+    let begins = std::iter::from_fn(|| writer.try_recv().ok())
+        .filter_map(|message| match message {
+            NetMsg::BeginSim {
+                frame,
+                start_epoch_ms,
+            } => Some((frame, start_epoch_ms)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        begins.len(),
+        1,
+        "a live-seat replacement is sent exactly one cached BeginSim: {begins:?}"
+    );
+    let (frame, epoch) = begins[0];
+    assert_eq!(
+        frame, 54,
+        "the snapshot-shifted begin frame is authoritative"
+    );
+    let earliest = before.saturating_add(100);
+    let latest = after.saturating_add(100);
+    assert!(
+        epoch >= earliest && epoch <= latest,
+        "the replacement's one cached BeginSim carries a single freshly computed epoch {epoch}, \
+         expected within [{earliest}, {latest}]"
+    );
+}
+
 #[test]
 fn current_snapshot_ack_commits_once_and_detaches_authority() {
     let (context, events) = dispatch_test_context();
