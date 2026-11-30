@@ -1340,11 +1340,21 @@ class DeclarativeCampaignChoiceTest(unittest.TestCase):
         posts = []
         run.post = mock.Mock(side_effect=lambda peer, name, path, body, description:
                              posts.append((name, path, body)) or {"ok": True})
-        run.answer = mock.Mock(return_value={
-            "next_seq": 1,
-            "events": [{"kind": "campaign_choice", "seat": 0,
-                        "detail": {"mission_idx": 5}}],
-        })
+        def answer(peer, path, body, description):
+            if path == "/state":
+                # D29's bounded deployment readback sees the host's fresh HQ
+                # facts with the game's suggestion committed.
+                latest = run.latest.get(0) or sample
+                facts = dict(latest.get("campaign") or {})
+                facts["next_mission_idx"] = facts.get("suggested_choice")
+                return dict(latest, campaign=facts)
+            return {
+                "next_seq": 1,
+                "events": [{"kind": "campaign_choice", "seat": 0,
+                            "detail": {"mission_idx": 5}}],
+            }
+
+        run.answer = mock.Mock(side_effect=answer)
         run.poll = mock.Mock()
         return run, host, posts
 
@@ -1542,11 +1552,22 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         posts = []
         run.post = mock.Mock(side_effect=lambda peer, name, path, body, description:
                              posts.append((name, path, body)) or {"ok": True})
-        run.answer = mock.Mock(return_value={
-            "next_seq": 1,
-            "events": [{"kind": "campaign_choice", "seat": 0,
-                        "detail": {"mission_idx": 20}}],
-        })
+        def answer(peer, path, body, description):
+            if path == "/state":
+                # The game's fresh HQ facts after the posts: the choice is
+                # admitted as `next_mission_idx` while still on Sherwood. No
+                # engine-dump or log text is consulted.
+                admitted = campaign_facts(current_mission=0, awaiting_choice=True,
+                                          suggested_choice=20, accessible_mission_indices=[20],
+                                          next_mission_idx=20)
+                return state(admitted, map="sherwood", frame=101)
+            return {
+                "next_seq": 1,
+                "events": [{"kind": "campaign_choice", "seat": 0,
+                            "detail": {"mission_idx": 20}}],
+            }
+
+        run.answer = mock.Mock(side_effect=answer)
         step = suite.campaign_walk_step(sample, "won")
         self.assertEqual(step["action"], "choose_next")
         self.assertEqual(step["mission_idx"], 20)
@@ -1564,6 +1585,20 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         ])
         # All three replicated inputs share the one pre-choice cursor wait.
         run.wait_for_cursors.assert_called_once()
+        # A bounded `/state` readback pins that the deployment sequence was
+        # admitted at the HQ (mission 20 committed, still on Sherwood) before
+        # the choice event was read. It records admission, not frame grouping
+        # and not mission entry.
+        paths = [call.args[1] for call in run.answer.call_args_list]
+        self.assertIn("/state", paths)
+        self.assertTrue(any(path.startswith("/events") for path in paths))
+        admitted = [call.kwargs for call in run.events.event.call_args_list
+                    if call.args[0] == "campaign_deployment_admitted"]
+        self.assertEqual(len(admitted), 1)
+        self.assertEqual(admitted[0]["mission_idx"], 20)
+        self.assertEqual(admitted[0]["frame"], 101)
+        self.assertEqual(admitted[0]["next_mission_idx"], 20)
+        self.assertTrue(admitted[0]["at_hq"])
         # An accepted choice is not the entry: commit leaves `entered_idx`
         # unset and the HQ screen still waiting. Only a `/state` sample that
         # publishes the field mission may bind the entry.
@@ -1577,6 +1612,41 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                                 map="nottingham", frame=200)))
         suite.ScenarioRun.note_entered_missions(run)
         self.assertEqual(run.choices[0]["entered_idx"], 20)
+
+    def test_deployment_readback_fails_closed_when_the_hq_never_admits_it(self):
+        """No published HQ admission means no choice event and no invented entry.
+
+        The readback is bounded, reads only `/state`, and refuses to record an
+        admission when the game never publishes one — the same fail-closed rule
+        as the campaign_choice event readback.
+        """
+        facts = campaign_facts(current_mission=0, awaiting_choice=True,
+                               suggested_choice=20, accessible_mission_indices=[20])
+        sample = state(facts, map="sherwood")
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
+        run.peers = [host]
+        run.trace = []
+        run.choices = []
+        run.events_cursor = 0
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.wait_for_cursors = mock.Mock()
+        run.post = mock.Mock(return_value={"ok": True})
+        run.answer = mock.Mock(return_value=sample)
+        step = suite.campaign_walk_step(sample, "won")
+
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite.time, "monotonic",
+                                  side_effect=itertools.count(0, 1)), \
+                mock.patch.object(suite, "DEPLOYMENT_READBACK_S", 0.5):
+            with self.assertRaises(suite.ScenarioDeadline) as caught:
+                run.commit_choice(sample, step, host)
+
+        self.assertIn("20", str(caught.exception))
+        self.assertIn("HQ deployment admission", str(caught.exception))
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertNotIn("campaign_deployment_admitted", names)
+        self.assertEqual(run.choices, [])
 
 
 class H36DesyncBindingTest(unittest.TestCase):

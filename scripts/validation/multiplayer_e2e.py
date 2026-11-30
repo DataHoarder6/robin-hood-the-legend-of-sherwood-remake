@@ -87,6 +87,11 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 TRANSITION_WATCHDOG_S = 60
 WATCHDOG_MARGIN_S = 30
 BARRIER_DEADLINE_S = TRANSITION_WATCHDOG_S + WATCHDOG_MARGIN_S
+# A committed choice is admitted from `/command` before the engine echoes it on
+# a later frame. Bound the HQ readback that proves the deployment posts were
+# issued against a still-live map-selection screen, far below the barrier's
+# commit budget: a refusal must name the choice, not spend a whole deadline.
+DEPLOYMENT_READBACK_S = 10
 # A run settles once no peer has advanced a frame or its admission phase for
 # this long: longer than INITIAL_CONNECT_TIMEOUT (15 s,
 # crates/robin_rs/src/multiplayer/client_session.rs), so a peer that is silently
@@ -2220,6 +2225,43 @@ class ScenarioRun:
         else:
             raise Unprovable(f"campaign walk cannot perform {action!r}")
 
+    def await_deployment_admission(self, state, index, host):
+        """Bounded `/state` readback that deployment was admitted at the HQ.
+
+        The three posts are acknowledged one by one, but the game publishes no
+        startup-message or blazon-mode field on `/state` or `/events`, and the
+        driver may not read `/engine-dump` or log text. The honest observation is
+        the HQ's own campaign facts: within the bound the host must still be on
+        the map it committed from with the chosen mission published in
+        `next_mission_idx`, or already past the HQ with that mission current.
+        Neither arm sets `entered_idx` — only `note_entered_missions` binds an
+        entry from a published field mission. This pins admission, not the
+        frame grouping the UI's staged commands have; that stays a process-proof
+        question.
+        """
+        hq_map = state.get("map")
+        deadline = time.monotonic() + DEPLOYMENT_READBACK_S
+        while time.monotonic() < deadline:
+            sample = self.answer(host, "/state", None, "campaign deployment readback")
+            if isinstance(sample, dict):
+                facts = sample.get("campaign") or {}
+                at_hq = (sample.get("map") == hq_map
+                         and facts.get("next_mission_idx") == index)
+                deployed = (facts.get("current_mission") == index
+                            and facts.get("next_mission_idx") is None)
+                if at_hq or deployed:
+                    self.events.event("campaign_deployment_admitted", peer=host.name,
+                                      mission_idx=index, frame=sample.get("frame"),
+                                      map=sample.get("map"),
+                                      current_mission=facts.get("current_mission"),
+                                      next_mission_idx=facts.get("next_mission_idx"),
+                                      at_hq=at_hq)
+                    return sample
+            time.sleep(0.1)
+        raise ScenarioDeadline(
+            f"no HQ deployment admission for mission {index} in /state within "
+            f"{DEPLOYMENT_READBACK_S}s")
+
     def commit_choice(self, state, step, host):
         """Commit the game's suggestion, deploy it, and read its event back.
 
@@ -2229,7 +2271,8 @@ class ScenarioRun:
         read from `/events`, never from log text, and is emitted at command
         admission — the mission entry is checked afterwards against a new
         `/state` sample before the choice is proved. Committing never fabricates
-        that entry.
+        that entry. A bounded `/state` readback confirms the deployment posts
+        were admitted at the HQ before the choice event is read back.
         """
         facts = state.get("campaign") or {}
         hq_index = campaign_hq_index(facts)
@@ -2258,6 +2301,7 @@ class ScenarioRun:
              f"campaign walk deploy {index}"),
         ):
             self.post(host, name, "/command", command, description)
+        self.await_deployment_admission(state, index, host)
         choice = {
             "seat": host.seat,
             "mission_idx": index,
