@@ -744,36 +744,88 @@ def _hash_chain_ticks(record):
     `begin_sim_frame` is null before the first BeginSim, so a null -> int change
     is the first mission's start, not a handoff: only changes between two
     non-null generations count, and only after that seat's first non-null value
-    has been seen. `desync_count` is cumulative within a counter series, so
-    only the sample where a seat's counter increased is recorded as disagreeing.
-    The first sample of a series (initial boot, or a fresh process after a
-    session cut/rejoin) has no earlier sample to compare against: a non-zero
-    count there is attributed to that sample instead of being dropped, and a
-    drop starts a new series so later increases stay falsifiable.
+    has been seen. A campaign mission rotation starts a fresh runtime at frame
+    0 (`begin_sim_frame` returns to non-null after a null rebuild on the host,
+    or a joining seat leaves `running` for `waiting_for_start` with its
+    compared-hash counter reset on the new handoff map), so those genuine
+    mission handoffs count as transitions too. `desync_count` is cumulative
+    within a counter series, so only the sample where a seat's counter
+    increased is recorded as disagreeing. The first sample of a series (initial
+    boot, or a fresh process after a session cut/rejoin) has no earlier sample
+    to compare against: a non-zero count there is attributed to that sample
+    instead of being dropped, and a drop starts a new series so later increases
+    stay falsifiable.
     """
+    handoff_maps = {
+        choice.get("screen", {}).get("map")
+        for choice in record.get("campaign_choices", [])
+        if isinstance(choice, dict)
+        and choice.get("kind") == "handoff"
+        and choice.get("from_mission") != choice.get("mission_idx")
+        and choice.get("screen", {}).get("map")
+    }
     ticks, transition_ticks, disagreeing = set(), set(), {}
     observations = []
     generations, previous_generation, previous_desync = {}, {}, {}
+    seen_running, saw_non_null_generation = {}, set()
+    seen_waiting_admission, max_seen_compared = set(), {}
     unattributed = {}
     transitions = 0
     for peer, sample in record["trace"]:
         seat = peer["seat"]
         multiplayer = sample.get("multiplayer") or {}
         frame = sample.get("frame")
+        map_name = sample.get("map")
+        admission = multiplayer.get("admission")
         generation = multiplayer.get("begin_sim_frame")
+        compared = multiplayer.get("last_compared_hash_frame")
         desync = multiplayer.get("desync_count") or 0
 
         if generation is not None:
             seen = generations.setdefault(seat, [])
             if generation not in seen:
                 seen.append(generation)
-            if seat in previous_generation and generation != previous_generation[seat]:
+            is_new_mission_rebuild = (
+                seat in saw_non_null_generation
+                and previous_generation.get(seat) is None
+            )
+            is_new_mission_admission = (
+                seen_running.get(seat) is True
+                and (seat, map_name) not in seen_waiting_admission
+                and (
+                    map_name in handoff_maps
+                    or (compared in (0, None) and max_seen_compared.get(seat, 0) > 0)
+                )
+                and admission in (
+                    "waiting_for_start",
+                    "host_waiting_for_begin",
+                    "peer_waiting_for_begin",
+                )
+            )
+            if admission in (
+                "waiting_for_start",
+                "host_waiting_for_begin",
+                "peer_waiting_for_begin",
+            ):
+                seen_waiting_admission.add((seat, map_name))
+            if (
+                (seat in previous_generation
+                    and previous_generation[seat] is not None
+                    and generation != previous_generation[seat])
+                or is_new_mission_rebuild
+                or is_new_mission_admission
+            ):
                 transitions += 1
                 if frame is not None:
                     transition_ticks.add(frame)
-            previous_generation[seat] = generation
+            saw_non_null_generation.add(seat)
 
-        compared = multiplayer.get("last_compared_hash_frame")
+        previous_generation[seat] = generation
+        if admission == "running":
+            seen_running[seat] = True
+        if compared is not None:
+            max_seen_compared[seat] = max(max_seen_compared.get(seat, 0), compared)
+
         new_series = seat not in previous_desync or desync < previous_desync[seat]
         increased = not new_series and desync > previous_desync[seat]
         if new_series and desync > 0:
@@ -845,7 +897,7 @@ def evaluate_hash_chain(expectation, record):
                 problems.append(
                     f"compared frames jumped {before} -> {after} while the peer advanced "
                     f"only {later - earlier} frames")
-    if include and not any(len(seen) >= 2 for seen in chain["generations"].values()):
+    if include and chain["transitions"] < 1:
         problems.append("no genuine generation handoff was observed, so the handoff is unproved")
 
     first = min(disagreeing, default=None)
@@ -1651,10 +1703,16 @@ class ScenarioRun:
                 return
         if self.terminal_page_seen and self.post_terminal_dismissals >= 2:
             # The page after the debriefing is the mission-end leaderboard's
-            # notice, which needs an OK to release the session. Two attempts
-            # cover it on both seats; past that a further Return would be input
-            # on the campaign map the row is there to watch reopen.
-            return
+            # notice. Two attempts cover it on both seats. In a single-mission
+            # row, or on the campaign map itself, a further Return would be
+            # input on the map the row is there to watch; inside the next
+            # campaign mission, story scrolls still hold the frame until every
+            # seat dismisses them, and the second notice reset the per-mission
+            # dismissal budget above.
+            campaign = (self.latest.get(0) or {}).get("campaign") or {}
+            at_hq = campaign.get("current_mission") == campaign_hq_index(campaign)
+            if not self.expanded.get("campaign") or at_hq:
+                return
         multiplayer = (self.latest.get(0) or {}).get("multiplayer") or {}
         if multiplayer.get("admission") not in RUNNING_PHASES:
             return
@@ -1675,6 +1733,8 @@ class ScenarioRun:
         self.dismissals += 1
         if self.terminal_page_seen:
             self.post_terminal_dismissals += 1
+            if self.post_terminal_dismissals == 2:
+                self.dismissals = 0
         self.last_presented = time.monotonic()
         windows = []
         for peer in self.peers:

@@ -644,6 +644,109 @@ class HashChainEvaluatorTest(unittest.TestCase):
         self.assertIn("proxy", detail.lower())
         self.assertIn("no reported desync", detail.lower())
 
+    def test_a_campaign_handoff_with_repeated_begin_sim_zero_passes_on_the_host(self):
+        trace = []
+        for frame in (0, 25, 50, 75, 100):
+            trace.append(({"seat": 0, "role": "host"},
+                          state(campaign_facts(current_mission=21, completed_mission_count=0),
+                                frame=frame, map="lincoln", multiplayer={
+                                    "admission": "running", "desync_count": 0,
+                                    "begin_sim_frame": 0, "last_compared_hash_frame": None})))
+            trace.append(({"seat": 1, "role": "client"},
+                          state(None, frame=frame, map="lincoln", multiplayer={
+                              "admission": "running", "desync_count": 0,
+                              "begin_sim_frame": 0,
+                              "last_compared_hash_frame": None if frame == 0 else frame})))
+        trace.append(({"seat": 0, "role": "host"},
+                      state(campaign_facts(current_mission=30, completed_mission_count=1),
+                            frame=0, map="Nottingham", multiplayer={
+                                "admission": "host_waiting_for_begin", "desync_count": 0,
+                                "begin_sim_frame": None, "last_compared_hash_frame": None})))
+        for frame in range(18):
+            trace.append(({"seat": 0, "role": "host"},
+                          state(campaign_facts(current_mission=30, completed_mission_count=1),
+                                frame=frame, map="Nottingham", multiplayer={
+                                    "admission": "running", "desync_count": 0,
+                                    "begin_sim_frame": 0, "last_compared_hash_frame": None})))
+            trace.append(({"seat": 1, "role": "client"},
+                          state(None, frame=frame, map="Nottingham", multiplayer={
+                              "admission": "waiting_for_start" if frame == 0 else "running",
+                              "desync_count": 0, "begin_sim_frame": 0,
+                              "last_compared_hash_frame": 0})))
+        record = {"trace": trace, "peers": [{"seat": 0, "role": "host"},
+                                            {"seat": 1, "role": "client"}],
+                  "texts": {}}
+        ok, detail, observed = suite.evaluate_expectation(self.expectation, record)
+        self.assertTrue(ok, detail)
+        self.assertEqual(observed["transitions"], 2)
+        self.assertEqual(observed["ticks"], [0, 25, 50, 75, 100])
+
+    def test_a_campaign_handoff_with_repeated_begin_sim_zero_passes_on_the_client(self):
+        trace = []
+        for frame, compared in ((0, None), (25, 25), (50, 50), (75, 75), (100, 100)):
+            trace.append(hash_chain_sample(
+                1, frame, compared=compared, generation=0,
+                role="client") if compared is not None else
+                ({"seat": 1, "role": "client"},
+                 state(None, frame=frame, map="lincoln", multiplayer={
+                     "admission": "running", "desync_count": 0,
+                     "begin_sim_frame": 0, "last_compared_hash_frame": None})))
+        trace.append(({"seat": 1, "role": "client"},
+                      state(None, frame=0, map="Nottingham", multiplayer={
+                          "admission": "waiting_for_start", "desync_count": 0,
+                          "begin_sim_frame": 0, "last_compared_hash_frame": 0})))
+        for frame in range(1, 19):
+            trace.append(({"seat": 1, "role": "client"},
+                          state(None, frame=frame, map="Nottingham", multiplayer={
+                              "admission": "running", "desync_count": 0,
+                              "begin_sim_frame": 0, "last_compared_hash_frame": 0})))
+        record = {
+            "trace": trace,
+            "peers": [{"seat": 1, "role": "client"}],
+            "texts": {},
+            "campaign_choices": [{
+                "seat": 0, "kind": "handoff", "mission_idx": 30,
+                "entered_idx": 30, "from_mission": 21,
+                "screen": {"map": "Nottingham", "current_mission": 30},
+            }],
+        }
+        ok, detail, observed = suite.evaluate_expectation(self.expectation, record)
+        self.assertTrue(ok, detail)
+        self.assertEqual(observed["transitions"], 1)
+        self.assertEqual(observed["ticks"], [0, 25, 50, 75, 100])
+
+    def test_a_desync_in_the_second_campaign_mission_names_the_transition_tick(self):
+        trace = []
+        for frame, compared in ((0, None), (25, 25), (50, 50), (75, 75), (100, 100)):
+            trace.append(({"seat": 1, "role": "client"},
+                          state(None, frame=frame, map="lincoln", multiplayer={
+                              "admission": "running", "desync_count": 0,
+                              "begin_sim_frame": 0,
+                              "last_compared_hash_frame": compared})))
+        trace.append(({"seat": 1, "role": "client"},
+                      state(None, frame=0, map="Nottingham", multiplayer={
+                          "admission": "waiting_for_start", "desync_count": 1,
+                          "begin_sim_frame": 0, "last_compared_hash_frame": 0})))
+        for frame in range(1, 19):
+            trace.append(({"seat": 1, "role": "client"},
+                          state(None, frame=frame, map="Nottingham", multiplayer={
+                              "admission": "running", "desync_count": 1,
+                              "begin_sim_frame": 0, "last_compared_hash_frame": 0})))
+        record = {
+            "trace": trace,
+            "peers": [{"seat": 1, "role": "client"}],
+            "texts": {},
+            "campaign_choices": [{
+                "seat": 0, "kind": "handoff", "mission_idx": 30,
+                "entered_idx": 30, "from_mission": 21,
+                "screen": {"map": "Nottingham", "current_mission": 30},
+            }],
+        }
+        ok, detail, observed = suite.evaluate_expectation(self.expectation, record)
+        self.assertFalse(ok, detail)
+        self.assertEqual(observed["first_disagreeing_tick"], 0)
+        self.assertIn("transition tick 0", detail)
+
     def test_hash_chain_token_is_verbatim(self):
         self.assertEqual(scenario_corpus.canonical(self.expectation),
                          "hash-chain(every=25,include_transitions=true)")
@@ -1647,6 +1750,51 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         names = [call.args[0] for call in run.events.event.call_args_list]
         self.assertNotIn("campaign_deployment_admitted", names)
         self.assertEqual(run.choices, [])
+
+
+class KeepMovingCampaignHandoffTest(unittest.TestCase):
+    """After a campaign mission's leaderboard notice clears, the next mission's story scrolls are dismissed."""
+
+    def make_run(self, *, campaign):
+        with tempfile.TemporaryDirectory() as directory:
+            run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+            run.run = Path(directory)
+            run.expanded = {"campaign": campaign}
+            run.latest = {
+                0: state(campaign_facts(current_mission=30), frame=18, map="Nottingham",
+                         multiplayer={"admission": "running", "desync_count": 0,
+                                      "begin_sim_frame": 0, "last_compared_hash_frame": None}),
+                1: state(None, frame=18, map="Nottingham",
+                         multiplayer={"admission": "running", "desync_count": 0,
+                                      "begin_sim_frame": 0, "last_compared_hash_frame": 0}),
+            }
+            run.peers = [
+                types.SimpleNamespace(seat=0, name="host", display=":101", alive=lambda: True),
+                types.SimpleNamespace(seat=1, name="peer1", display=":102", alive=lambda: True),
+            ]
+            run.last_frame = 18
+            run.last_presented = 0.0
+            run.dismissals, run.post_terminal_dismissals = 6, 1
+            run.terminal_page_seen = True
+            run.events = types.SimpleNamespace(event=mock.Mock())
+            return run
+
+    def test_a_campaign_mission_dismisses_story_scrolls_after_the_leaderboard_notice(self):
+        run = self.make_run(campaign=True)
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+            run.keep_moving()
+        self.assertEqual(run.dismissals, 0)
+        self.assertEqual(dismiss.call_count, 2)
+
+    def test_a_non_campaign_row_still_stops_after_two_post_terminal_dismissals(self):
+        run = self.make_run(campaign=False)
+        run.post_terminal_dismissals = 2
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+            run.keep_moving()
+        self.assertEqual(run.dismissals, 6)
+        dismiss.assert_not_called()
 
 
 class H36DesyncBindingTest(unittest.TestCase):

@@ -335,10 +335,12 @@ added here. The claim is *no reported desync on the observed cadence plus a
 genuine generation handoff*. `/state` reports disagreement through a
 cumulative `desync_count`, so the oracle attributes a desync only to the sample
 where that counter increased — a single desync does not condemn every later
-tick. A handoff requires two distinct non-null `begin_sim_frame` generations on
-one seat: a pre-BeginSim `null` value is not a generation, so a `null -> int`
-change at first mission start is not a snapshot transition, and a single-
-mission run fails. A mismatch at a genuine handoff names that transition tick.
+tick. A genuine handoff is a non-null `begin_sim_frame` change on one seat, a
+re-armed `int -> null -> int` `begin_sim_frame` on the host when a campaign
+mission rebuilds, or a joining seat leaving `running` for `waiting_for_start`
+with its compared-hash counter reset on the new mission map; a first-mission
+`null -> int` start or a single-mission run is not a handoff and fails. A
+mismatch at a genuine handoff names that transition tick.
 The step tolerance is `hash_cadence`'s: a step wider than `every` passes only
 when the peer advanced far enough that the boundary could not have been
 sampled in between. Its `observed` record carries `ticks`, `transitions`,
