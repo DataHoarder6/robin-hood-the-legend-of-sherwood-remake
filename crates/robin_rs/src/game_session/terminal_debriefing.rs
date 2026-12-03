@@ -503,7 +503,9 @@ impl TerminalDebriefingState {
             || local_seat == engine_player_command::PlayerId::HOST
             || !matches!(
                 outcome,
-                SettledDebriefingOutcome::Load { .. } | SettledDebriefingOutcome::Ok
+                SettledDebriefingOutcome::Load { .. }
+                    | SettledDebriefingOutcome::Ok
+                    | SettledDebriefingOutcome::EmergencyEnd
             )
         {
             return false;
@@ -634,18 +636,20 @@ impl TerminalDebriefingState {
     /// Keeping the phase choice here lets the phase chain be driven without a
     /// window or renderer; `tick` calls the same method.
     ///
-    /// `Some` is the emergency end, which has no leaderboard phase. `None`
-    /// means the phase now waits for the mission-end leaderboard.
+    /// `Some` is a single-player emergency end, which has no leaderboard phase.
+    /// `None` means the phase now waits for the mission-end leaderboard (and in
+    /// co-op, the `CampaignExit` snapshot that confirms it).
     fn settle_final_decision(
         &mut self,
         result: engine_player_command::DialogResult,
+        net_available: bool,
     ) -> Option<SettledDebriefingOutcome> {
         self.decisions
             .accept(&self.page.kind)
             .unwrap_or_else(|error| panic!("terminal final admission: {error}"));
         self.final_dismissal.retire();
         let outcome = final_debriefing_outcome_from_replay(result);
-        if matches!(&outcome, SettledDebriefingOutcome::EmergencyEnd) {
+        if matches!(&outcome, SettledDebriefingOutcome::EmergencyEnd) && !net_available {
             return Some(outcome);
         }
         self.phase = TerminalDebriefingPhase::LeaderboardPendingStart { outcome };
@@ -672,10 +676,10 @@ impl TerminalDebriefingState {
         LeaderboardPreparationStep::Started(preparation)
     }
 
-    /// Decide what the leaderboard handoff settles into. A host that won a
-    /// networked mission begins the campaign-exit transition and holds in
-    /// `AwaitingSnapshot`; the commit itself is applied by the outer frame
-    /// loop, not by this phase machine.
+    /// Decide what the leaderboard handoff settles into. A host that won or
+    /// aborted a networked mission begins the campaign-exit transition and
+    /// holds in `AwaitingSnapshot`; the commit itself is applied by the outer
+    /// frame loop, not by this phase machine.
     fn finish_leaderboard(
         &mut self,
         leaderboard_active: bool,
@@ -693,7 +697,10 @@ impl TerminalDebriefingState {
             unreachable!()
         };
         if !playing_back
-            && matches!(outcome, SettledDebriefingOutcome::Ok)
+            && matches!(
+                outcome,
+                SettledDebriefingOutcome::Ok | SettledDebriefingOutcome::EmergencyEnd
+            )
             && local_seat == engine_player_command::PlayerId::HOST
             && net_available
         {
@@ -712,7 +719,7 @@ impl TerminalDebriefingState {
         context: &mut TerminalDebriefingContext<'_>,
         result: engine_player_command::DialogResult,
     ) -> TerminalDebriefingProgress {
-        let emergency = self.settle_final_decision(result);
+        let emergency = self.settle_final_decision(result, context.host.transport.net().is_some());
         context
             .frame
             .modal_dismissals
@@ -2161,7 +2168,7 @@ mod tests {
 
         assert!(
             state
-                .settle_final_decision(DialogResult::Completed)
+                .settle_final_decision(DialogResult::Completed, true)
                 .is_none(),
             "a completed debriefing hands its outcome to the leaderboard"
         );
@@ -2218,5 +2225,164 @@ mod tests {
                 "Complete",
             ]
         );
+    }
+
+    /// D27 / H45: aborting a co-op campaign mission (`LevelInterrupted`) and
+    /// dismissing the debriefing as `Aborted` must prepare and commit a
+    /// `CampaignExit` snapshot on the host and wait for that commit on the peer,
+    /// returning the party to Sherwood instead of taking the single-player
+    /// emergency-end exit.
+    #[test]
+    fn aborted_campaign_mission_prepares_and_commits_campaign_exit() {
+        use crate::host::{HostTransport, PendingSnapshotTransitionPayload};
+        use crate::ingame_menu::{DebriefingContent, DebriefingModalState, IngameMenuResources};
+        use robin_engine::multiplayer::MultiplayerSessionId;
+        use robin_engine::player_command::{DialogResult, PlayerId};
+
+        let mission = robin_engine::profiles::MissionProfile {
+            mission_filename: crate::leaderboard::test_fixtures::MISSION_ID.into(),
+            ..Default::default()
+        };
+        let mut runtime = super::super::leaderboard_runtime::MissionLeaderboardRuntime::new();
+        let preparation = runtime
+            .capture_terminal(
+                crate::leaderboard_mission_end::MissionEndOutcome::Interrupted,
+                PlayerId::HOST,
+                &mission,
+                robin_engine::engine::SimConfig::default(),
+            )
+            .expect("board endpoint preparation");
+
+        let resources = IngameMenuResources::stub();
+
+        // Host abort path: settling the aborted page as `Aborted` enters the
+        // leaderboard, begins the `CampaignExit` transition, prepares the
+        // snapshot, and holds in `AwaitingSnapshot` until the peer commits.
+        let (net, _incoming, _outgoing, _, _) = crate::multiplayer::NetChannels::new();
+        net.install_session_id(MultiplayerSessionId([45; 32]))
+            .unwrap();
+        let mut transport = HostTransport::test_session(net, PlayerId::HOST);
+        let mut host_state = terminal_state();
+        host_state.exit_code = GameCode::LevelInterrupted;
+        host_state.leaderboard_preparation = Some(preparation);
+        host_state.phase = TerminalDebriefingPhase::Debriefing(DebriefingModalState::new(
+            &resources,
+            DebriefingContent::default(),
+        ));
+
+        // Client abort path: settling the aborted page as `Aborted` also enters
+        // the leaderboard and then holds in `AwaitingSnapshot` for the host's commit.
+        let (client_net, _client_incoming, _client_outgoing, _, _) =
+            crate::multiplayer::NetChannels::new();
+        client_net
+            .install_session_id(MultiplayerSessionId([45; 32]))
+            .unwrap();
+        let client_transport = HostTransport::test_session(client_net, PlayerId(1));
+        let mut client_state = terminal_state();
+        client_state.exit_code = GameCode::LevelInterrupted;
+        client_state.phase = TerminalDebriefingPhase::Debriefing(DebriefingModalState::new(
+            &resources,
+            DebriefingContent::default(),
+        ));
+
+        assert!(
+            host_state
+                .settle_final_decision(DialogResult::Aborted, true)
+                .is_none(),
+            "a co-op aborted debriefing must hand its outcome to the leaderboard and campaign-exit snapshot"
+        );
+        assert!(matches!(
+            host_state.phase,
+            TerminalDebriefingPhase::LeaderboardPendingStart {
+                outcome: SettledDebriefingOutcome::EmergencyEnd
+            }
+        ));
+
+        let LeaderboardPreparationStep::Started(_) = host_state.start_leaderboard(false) else {
+            panic!("host leaderboard UI task must start");
+        };
+        assert!(matches!(
+            host_state.phase,
+            TerminalDebriefingPhase::AwaitingLeaderboard {
+                outcome: SettledDebriefingOutcome::EmergencyEnd
+            }
+        ));
+
+        assert!(
+            matches!(
+                host_state.finish_leaderboard(false, false, PlayerId::HOST, true),
+                LeaderboardCompletionStep::BeginExit
+            ),
+            "an aborted co-op host mission must begin the campaign-exit transition"
+        );
+        assert!(host_state.awaiting_snapshot());
+
+        assert!(
+            client_state
+                .settle_final_decision(DialogResult::Aborted, true)
+                .is_none(),
+            "a co-op aborted client debriefing must hand its outcome to the leaderboard"
+        );
+        assert!(matches!(
+            client_state.phase,
+            TerminalDebriefingPhase::LeaderboardPendingStart {
+                outcome: SettledDebriefingOutcome::EmergencyEnd
+            }
+        ));
+        client_state.phase = TerminalDebriefingPhase::AwaitingLeaderboard {
+            outcome: SettledDebriefingOutcome::EmergencyEnd,
+        };
+        assert!(
+            matches!(
+                client_state.finish_leaderboard(false, false, PlayerId(1), true),
+                LeaderboardCompletionStep::WaitForSnapshot
+            ),
+            "an aborted co-op client mission must wait for the host snapshot"
+        );
+        assert!(client_state.awaiting_snapshot());
+
+        // The snapshot payload prepared by the host for an aborted mission must
+        // carry `CampaignExit` with `LevelInterrupted` so `apply_committed_transition`
+        // returns the party to Sherwood with `GameCode::LevelInterrupted`.
+        let host_engine = robin_engine::test_support::fresh_engine_sized(640.0, 480.0).0;
+        let host_bytes = host_engine.encode_native_snapshot();
+        let host_wire_bytes = host_bytes.len() as u64;
+        let id = transport
+            .net()
+            .unwrap()
+            .begin_campaign_exit_transition(GameCode::LevelInterrupted, host_bytes)
+            .unwrap();
+        transport.prepare_snapshot_transition(crate::host::PendingSnapshotTransition::new(
+            id,
+            PendingSnapshotTransitionPayload::CampaignExit {
+                exit_code: GameCode::LevelInterrupted,
+                engine: None,
+            },
+            host_wire_bytes,
+        ));
+        assert!(transport.has_snapshot_transition());
+        transport.commit_snapshot_transition(id).unwrap();
+        let committed = transport.take_committed_snapshot_transition().unwrap();
+        let PendingSnapshotTransitionPayload::CampaignExit { exit_code, engine } =
+            committed.into_payload()
+        else {
+            panic!("aborted mission must commit a CampaignExit transition");
+        };
+        assert_eq!(exit_code, GameCode::LevelInterrupted);
+        assert!(engine.is_none());
+        assert!(!transport.has_snapshot_transition());
+        assert!(client_transport.net().is_some());
+        assert!(client_state.awaiting_snapshot());
+        assert!(!host_state.snapshot_wait_expired(std::time::Instant::now()));
+        assert!(!client_state.snapshot_wait_expired(std::time::Instant::now()));
+
+        // Single-player emergency exit (Alt-F4 / window close with no transport)
+        // is unchanged and still settles immediately as `EmergencyEnd`.
+        let mut single_player = terminal_state();
+        single_player.exit_code = GameCode::LevelInterrupted;
+        assert!(matches!(
+            single_player.settle_final_decision(DialogResult::Aborted, false),
+            Some(SettledDebriefingOutcome::EmergencyEnd)
+        ));
     }
 }
