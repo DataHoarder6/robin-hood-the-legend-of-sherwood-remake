@@ -2129,11 +2129,12 @@ mod tests {
         }
     }
 
-    /// The live debriefing's phase chain. `tick` feeds the same three
-    /// observations to the phase methods this drives (decision, leaderboard
-    /// finished, host with net); only the renderer-bound work is outside them.
+    /// The live debriefing's observable phase chain. `tick` feeds the same
+    /// three observations to the phase methods this drives (decision,
+    /// leaderboard finished, host with net); only the renderer-bound work and
+    /// the campaign commit after the snapshot are outside them.
     #[test]
-    fn terminal_phase_chain_reaches_complete_through_leaderboard_and_snapshot() {
+    fn terminal_phase_chain_reaches_awaiting_snapshot() {
         use crate::ingame_menu::{DebriefingContent, DebriefingModalState, IngameMenuResources};
         use robin_engine::player_command::{DialogResult, PlayerId};
 
@@ -2168,7 +2169,7 @@ mod tests {
 
         assert!(
             state
-                .settle_final_decision(DialogResult::Completed, true)
+                .settle_final_decision(DialogResult::Completed)
                 .is_none(),
             "a completed debriefing hands its outcome to the leaderboard"
         );
@@ -2193,7 +2194,7 @@ mod tests {
         // debriefing is bound by
         // `host_completion_echo_releases_debriefing_without_running_gameplay`;
         // stage the same campaign command here to observe that the handoff is
-        // live, then record completion.
+        // live without claiming an unobserved `Complete` phase.
         let host = Host::scratch(800.0, 600.0);
         let mut frame = MissionFrame::new(10);
         stage_terminal_campaign_update(
@@ -2213,7 +2214,6 @@ mod tests {
         )));
         assert!(state.awaiting_snapshot());
         assert!(state.snapshot_wait_since.is_some());
-        observed.push("Complete");
 
         assert_eq!(
             observed,
@@ -2222,7 +2222,6 @@ mod tests {
                 "LeaderboardPendingStart",
                 "AwaitingLeaderboard",
                 "AwaitingSnapshot",
-                "Complete",
             ]
         );
     }
