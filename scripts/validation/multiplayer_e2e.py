@@ -2018,11 +2018,16 @@ class ScenarioRun:
                 continue
             if not self.due(fault):
                 continue
-            # Both verbs inject a host-authored command that every seat applies
+            # These verbs inject a host-authored command that every seat applies
             # at its own frame. A lagging seat would read it as a late input and
-            # roll it back into a different mission phase (D12 / #83), so H38's
-            # scripted win needs the same zero-skew precondition as `command`.
-            if fault["fault"] in ("command", "script-win") and not self.cursors_aligned():
+            # roll it back into a different mission phase (D12 / #83): H38's
+            # scripted win, the walk's mission result, and H23's `/mission-result`
+            # all need the same zero-skew precondition as `command`. A
+            # `mission-result` posted while the client predicts ahead races the
+            # client's own per-frame orientation echo into a rollback that
+            # reconstructs the target frame without the host's mission-end
+            # command, desyncing the frame-50 hash comparison.
+            if fault["fault"] in ("command", "script-win", "mission-result") and not self.cursors_aligned():
                 continue
             self.faults.remove(fault)
             self.apply(fault)

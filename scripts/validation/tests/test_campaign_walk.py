@@ -1412,6 +1412,35 @@ class ScriptWinSkewTest(unittest.TestCase):
         self.assertEqual(run.faults, [])
         run.apply.assert_called_once_with(fault)
 
+    def test_a_skewed_pair_does_not_fire_the_mission_result_fault(self):
+        """H23: `/mission-result` posts a host-authored `ForceMissionEnd` that
+        every seat applies at its own frame. A predicting client that is frames
+        ahead reads the echo as a late input; its rollback reconstructs the
+        target frame from an incomplete journal (the host's mission-end command
+        has not been recorded into the client's buffer yet), so the client
+        applies the terminal flow at a different frame and the frame-50 hash
+        comparison desyncs (D12 / #83, D24 / #128 family). The mission-result
+        fault needs the same zero-skew precondition `command` / `script-win`
+        already hold.
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        run.latest = {0: {"frame": 100}, 1: {"frame": 103}}
+        run.peers = [types.SimpleNamespace(seat=0, alive=lambda: True),
+                     types.SimpleNamespace(seat=1, alive=lambda: True)]
+        fault = {"at": {"frame": 40}, "peer": 0, "fault": "mission-result",
+                 "result": "aborted"}
+        run.faults = [dict(fault)]
+        run.due = mock.Mock(return_value=True)
+        run.apply = mock.Mock()
+        run.dispatch_faults()
+        self.assertEqual(run.faults, [fault])
+        run.apply.assert_not_called()
+
+        run.latest[1]["frame"] = 100
+        run.dispatch_faults()
+        self.assertEqual(run.faults, [])
+        run.apply.assert_called_once_with(fault)
+
 
 class ScriptWinReplicatedTest(unittest.TestCase):
     """H38: the scripted win is one replicated command, not per-seat natives.
