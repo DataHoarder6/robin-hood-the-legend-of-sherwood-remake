@@ -2284,11 +2284,17 @@ class ScenarioRun:
             # already answered), polling briefly while a live seat has not yet
             # published its page (including a null-frame mission rebuild, H39,
             # or a sample that arrives just after the host's, H40).
+            #
+            # The wait is per decision: `debriefing_pages_seen` is a global
+            # ever-seen set, so by a campaign's second debriefing it already
+            # holds every seat. Gating on it would skip the wait and press only
+            # the host, whose sample lands first, leaving both seats on the page
+            # until the settle deadline (H39 mission 30). A live seat with no
+            # page is waited for; a dead seat is not.
             pending_seats = [
                 seat_peer for seat_peer in self.peers
                 if seat_peer.alive()
                 and not (self.latest.get(seat_peer.seat) or {}).get("presentation")
-                and seat_peer.seat not in self.debriefing_pages_seen
             ]
             deadline = time.monotonic() + TERMINAL_SETTLE_BUDGET_S
             while pending_seats and time.monotonic() < deadline:
@@ -2297,7 +2303,6 @@ class ScenarioRun:
                     seat_peer for seat_peer in pending_seats
                     if seat_peer.alive()
                     and not (self.latest.get(seat_peer.seat) or {}).get("presentation")
-                    and seat_peer.seat not in self.debriefing_pages_seen
                 ]
                 if pending_seats:
                     time.sleep(0.1)

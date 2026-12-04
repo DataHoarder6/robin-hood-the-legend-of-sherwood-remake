@@ -1255,6 +1255,63 @@ class WalkAnswerSettleTest(unittest.TestCase):
                 settled = [fields for kind, fields in events if kind == "terminal_settled"]
                 self.assertEqual(len(settled), 1)
 
+    def test_a_second_debriefing_waits_for_a_late_guest_page(self):
+        """H39: a campaign's second debriefing must still press every live seat.
+
+        `debriefing_pages_seen` accumulates every seat that has ever shown a
+        debriefing page and is never reset between missions, so by mission 30 it
+        holds both seats. The pending-seat wait must not read that as "already
+        answered": the guest publishes this mission's page a sample after the
+        host, and pressing the host alone leaves both seats on the page until the
+        30 s settle deadline expires. This must fail against the stale-set gate.
+        """
+        page = {"kind": debriefing_kind("FinalDebriefing")}
+        step = {"action": "answer_page", "result": "Completed", "kind": page["kind"]}
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", port=1, alive=lambda: True)
+        guest = types.SimpleNamespace(seat=1, name="peer1", port=2, alive=lambda: True)
+        run.peers = [host, guest]
+        run.expanded = {"walk": "full-campaign", "expect": []}
+        run.terminal_pending = []
+        run.terminals = []
+        # Both seats showed the previous mission's debriefing (global, never reset).
+        run.debriefing_pages_seen = {0, 1}
+        run.pages_seen = {0, 1}
+        run.terminal_page_seen = True
+        run.last_fault_at = 0.0
+        events = []
+        run.events = types.SimpleNamespace(
+            event=mock.Mock(side_effect=lambda kind, **fields: events.append((kind, fields))))
+        # The host already shows this mission's page; the guest has not yet.
+        run.latest = {
+            0: state(None, presentation=page, frame=19),
+            1: state(None, presentation=None, frame=19),
+        }
+        requests = []
+
+        def answer(peer, path, body, description):
+            requests.append((peer.seat, path, body))
+            return {"direction": "terminal-modal-dismissal", "queued": True}
+
+        run.answer = mock.Mock(side_effect=answer)
+
+        # The guest publishes the page on the first poll after the host.
+        def poll():
+            if run.latest[1].get("presentation") is None:
+                run.latest[1] = state(None, presentation=page, frame=19)
+                run.debriefing_pages_seen.add(1)
+
+        run.poll = mock.Mock(side_effect=poll)
+
+        run.walk_act(run.latest[0], step, host)
+
+        # One accepted step-forward per live seat, not the host alone.
+        self.assertEqual({seat for seat, _, _ in requests}, {0, 1})
+        self.assertEqual(run.answer.call_count, 2)
+        self.assertTrue(all(path == "/step-forward" for _, path, _ in requests))
+        self.assertEqual(len(run.terminal_pending), 1)
+        self.assertEqual(run.terminal_pending[0]["action"], "walk-answer")
+
     def test_a_walk_answer_waits_for_the_bounded_settle_before_the_next_step(self):
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
