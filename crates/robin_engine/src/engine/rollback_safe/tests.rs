@@ -98,6 +98,66 @@ fn win_command_raises_leave_prompt_and_does_not_latch_quit_won() {
 }
 
 #[test]
+fn harness_scripted_win_is_a_replicated_win_not_a_per_seat_native() {
+    use crate::engine::HostSignal;
+    use crate::game_operation::GameCode;
+    use crate::player_command::{PlayerCommand, PlayerId};
+
+    // H38: `HarnessScriptedWin` is the replicated form of the per-seat
+    // `HarnessMarkMissionWon` native. It must mark the win exactly as a scripted
+    // `win(true)` does — raise the 235 leave prompt and keep the mission running
+    // until the player confirms — so both seats that apply the one command freeze
+    // on the same frame and the replicated leave posts at zero skew.
+    let (mut engine, assets) = frame_api_fixture();
+    let tick = engine
+        .advance_frame(
+            &assets,
+            SimulationFrameInput::new(vec![PlayerCommand::HarnessScriptedWin.into()]),
+        )
+        .expect("apply the replicated scripted-win command");
+
+    assert_eq!(
+        tick.events.code,
+        GameCode::LevelInProgress,
+        "the scripted win keeps the mission running until the leave is confirmed"
+    );
+    let mission = engine.inner.mission();
+    assert!(
+        !mission.quit_won,
+        "the scripted win must not end the mission outright"
+    );
+    assert!(
+        mission.mission_won,
+        "the won state is recorded so the finish badge survives a decline"
+    );
+    assert!(
+        tick.events.has_signal(HostSignal::MissionStatePopup),
+        "the 235 leave-mission popup is raised this frame"
+    );
+
+    // A client's copy is refused, exactly as a client's ForceMissionEnd is: a
+    // mission end is the session authority's decision, not a peer's.
+    let (mut engine, assets) = frame_api_fixture();
+    engine
+        .advance_frame(
+            &assets,
+            SimulationFrameInput::new(vec![SimCommand::new(
+                PlayerId(1),
+                PlayerCommand::HarnessScriptedWin,
+            )]),
+        )
+        .expect("a client's scripted-win command is refused, not applied");
+    assert!(
+        !engine.inner.mission().mission_won,
+        "a client's scripted win must not latch the host's mission won state"
+    );
+    let output = engine
+        .advance_frame(&assets, SimulationFrameInput::default())
+        .expect("the mission keeps running");
+    assert_eq!(output.events.code, GameCode::LevelInProgress);
+}
+
+#[test]
 fn only_the_host_seat_ends_a_mission() {
     use crate::game_operation::{GameCode, MissionResult};
     use crate::player_command::{PlayerCommand, PlayerId};

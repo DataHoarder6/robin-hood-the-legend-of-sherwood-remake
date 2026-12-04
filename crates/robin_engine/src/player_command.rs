@@ -1262,6 +1262,19 @@ pub enum PlayerCommand {
     ForceMissionEnd {
         result: crate::game_operation::MissionResult,
     },
+    /// The harness's scripted-victory path as one replicated command.
+    ///
+    /// `HarnessMarkMissionWon` is a per-seat native: invoking it on each seat
+    /// separately freezes the seats on the frames they each *processed* it, so
+    /// a sequential pair of calls leaves a one-frame cursor skew. The leave
+    /// confirmation is itself replicated, so that skew makes it a late input
+    /// on the predicting seat (D12 / #83, D24 / #128) and blocks the clean
+    /// post. This command rides the stream like [`Self::ForceMissionEnd`] so
+    /// every seat latches the win at one authoritative frame — the same
+    /// `win(true)` a scripted objective completion yields — and the leave
+    /// prompt, debriefing and campaign handoff stay in lockstep. Only the host
+    /// may issue it; a client's copy is refused by the engine.
+    HarnessScriptedWin,
     /// F7 `TELEPORT` cheat — teleport every currently-selected PC to
     /// the mouse map position.  The first selected PC lands on
     /// `dest`; subsequent PCs keep their relative offset from it.

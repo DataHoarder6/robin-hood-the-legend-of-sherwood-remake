@@ -504,6 +504,26 @@ impl EngineInner {
                     tracing::debug!(%reason, "mission-end trigger was already satisfied");
                 }
             }
+            HarnessScriptedWin if seat != PlayerId::HOST.0 as usize => {
+                // The session authority marks a scripted victory. A client that
+                // latched one locally would win a mission its host is still
+                // running, and the next host snapshot would contradict it.
+                tracing::warn!(seat, "refused a scripted-win trigger from a non-host seat");
+            }
+            HarnessScriptedWin => {
+                // The replicated scripted-victory path: mark the win exactly as
+                // the script's own `win(true)` does, so the 235 "leave now"
+                // prompt fires next frame and accepting it finishes the mission.
+                // The marker is emitted on every seat that applies the command,
+                // so the harness log proves both seats reached the scripted win.
+                if !self.mission_domain.state.quit_won
+                    && !self.mission_domain.state.quit_lost
+                    && !self.mission_domain.state.quit_interrupted
+                {
+                    tracing::info!(target: "rh_harness", "harness native victory path: HarnessMarkMissionWon yielded the scripted Win command");
+                    self.win(true);
+                }
+            }
             TeleportSelectedToPoint { .. } => {
                 self.apply_teleport_selected_to_point_command(tcx, cmd)
             }

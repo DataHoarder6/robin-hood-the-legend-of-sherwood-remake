@@ -2131,23 +2131,25 @@ class ScenarioRun:
     def script_win(self, peer):
         """Win by the game's own scripted path, then leave as a player would.
 
-        `HarnessMarkMissionWon` yields the `EngineCommand::Win` a scripted
-        objective completion yields, so the engine marks `mission_won` itself.
-        The second request is the real `QuitMissionRequested` player command a
-        player sends to confirm the leave prompt; the engine sets `quit_won`
-        and its own mission phase returns `LevelSucceeded`. No `/mission-result`
-        is used, so the debriefing is the one a scripted win reaches.
+        `HarnessScriptedWin` is the replicated form of the `HarnessMarkMissionWon`
+        native: it rides the command stream so every seat latches the
+        `EngineCommand::Win` at one authoritative frame, exactly as
+        `ForceMissionEnd { Won }` does. Posting the per-seat native to each seat
+        separately froze the seats on the frames they each processed it (a
+        one-frame skew), which made the replicated leave a late input on the
+        predicting seat (D12 / #83, D24 / #128) and blocked `confirm_win_leave`'s
+        zero-skew precondition. The second request is the real
+        `QuitMissionRequested` player command a player sends to confirm the leave
+        prompt; the engine sets `quit_won` and its own mission phase returns
+        `LevelSucceeded`. No `/mission-result` is used, so the debriefing is the
+        one a scripted win reaches.
         """
-        # Every seat marks the win at its own frame 40: the leave command is
-        # replicated, so a seat that never marked the win would read it as an
-        # abort and open a different debriefing from the host's.
-        # TODO: a replicated `PlayerCommand` for the scripted victory would
-        # latch this at one authoritative frame instead of per-seat HTTP calls;
-        # the native is the smallest mechanism that reaches the real path today.
-        for seat_peer in self.peers:
-            self.post(seat_peer, "script_win_native", "/native",
-                      {"op": "HarnessMarkMissionWon", "args": []},
-                      "scripted victory engine command")
+        # One host-issued command, replicated to every seat at one frame: the
+        # host is the session authority for a mission end, and the engine refuses
+        # a client's copy. Both seats then freeze on the same frame, so the leave
+        # confirmation posts at zero skew instead of racing a per-seat win.
+        self.post(peer, "script_win", "/command", "HarnessScriptedWin",
+                  "scripted victory engine command")
         self.confirm_win_leave(peer, "script_win_leave")
 
     def resolve(self):

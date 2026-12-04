@@ -1413,6 +1413,47 @@ class ScriptWinSkewTest(unittest.TestCase):
         run.apply.assert_called_once_with(fault)
 
 
+class ScriptWinReplicatedTest(unittest.TestCase):
+    """H38: the scripted win is one replicated command, not per-seat natives.
+
+    A per-seat `HarnessMarkMissionWon` native froze the seats on the frames they
+    each processed it (a one-frame skew), so `confirm_win_leave` could never see
+    zero skew and H38 hung. The replicated `HarnessScriptedWin` command latches
+    the win at one authoritative frame on both seats, exactly as
+    `ForceMissionEnd { Won }` does, so the leave confirmation posts cleanly.
+    """
+
+    def driver(self):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        run.latest = {0: {"frame": 100}, 1: {"frame": 100}}
+        host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
+        run.peers = [host, types.SimpleNamespace(seat=1, name="peer1", alive=lambda: True)]
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        posts = []
+        run.post = mock.Mock(side_effect=lambda peer, name, path, body, description:
+                             posts.append((peer.seat, name, path, body)) or {"ok": True})
+
+        def poll():
+            for sample in run.latest.values():
+                sample["frame"] += 1
+
+        run.poll = mock.Mock(side_effect=poll)
+        return run, host, posts
+
+    def test_script_win_posts_one_replicated_command_to_the_host(self):
+        run, host, posts = self.driver()
+        with mock.patch.object(suite.time, "sleep"):
+            run.script_win(host)
+        # Exactly one win command, host-issued and replicated, never a per-seat
+        # native. Then the leave confirmation, at zero skew.
+        self.assertEqual(posts[0], (0, "script_win", "/command", "HarnessScriptedWin"))
+        self.assertEqual(posts[1],
+                         (0, "script_win_leave", "/command", "QuitMissionRequested"))
+        self.assertEqual(len(posts), 2)
+        self.assertFalse(any(path == "/native" for _, _, path, _ in posts),
+                         "the scripted win must not be a per-seat native call")
+
+
 class SessionCutConnectTest(unittest.TestCase):
     """The relaunched host has a new connect string; peer1 must use it."""
 
