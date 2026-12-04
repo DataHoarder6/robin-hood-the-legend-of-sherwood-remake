@@ -2169,7 +2169,7 @@ mod tests {
 
         assert!(
             state
-                .settle_final_decision(DialogResult::Completed)
+                .settle_final_decision(DialogResult::Completed, true)
                 .is_none(),
             "a completed debriefing hands its outcome to the leaderboard"
         );
