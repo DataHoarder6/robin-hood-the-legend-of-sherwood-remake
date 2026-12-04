@@ -1421,6 +1421,24 @@ def free_port():
         return probe.getsockname()[1]
 
 
+def campaign_slot_files(directory):
+    """Campaign save slot filenames under one install's `saves/` root, sorted.
+
+    The save root also holds install-wide metadata and configuration
+    (`profiles.json`, `keyconfigs.json`, `spellforge-trust.json`). Only
+    per-profile campaign save slots live under `Profile_NNN/` (H41).
+    """
+    if not directory.is_dir():
+        return []
+    return sorted(
+        str(relative)
+        for path in directory.rglob("*")
+        if path.is_file()
+        and (relative := path.relative_to(directory)).parts
+        and relative.parts[0].startswith("Profile_")
+    )
+
+
 def request(port, path, body=None, timeout=5):
     payload = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=payload,
@@ -1673,11 +1691,20 @@ class ScenarioRun:
             except (OSError, ValueError, RuntimeError, urllib.error.URLError):
                 continue
             # A null frame is the HTTP layer answering during a mission rebuild,
-            # not an observation. Keeping it would replace the last live sample
-            # with an empty one and make any decision read a peer as absent.
+            # not a live frame observation. Keep the last live frame/multiplayer
+            # sample, but still record any terminal presentation the peer is
+            # showing while its mission rebuilds (D28 / H39).
             if (isinstance(state, dict) and "frame" in state
                     and state["frame"] is not None):
                 self.sample(peer, state)
+            elif isinstance(state, dict) and "frame" in state:
+                presentation = state.get("presentation")
+                self.latest.setdefault(peer.seat, {})["presentation"] = presentation
+                if presentation:
+                    self.terminal_page_seen = True
+                    self.pages_seen.add(peer.seat)
+                    if presentation_kind_name(presentation) in DEBRIEFING_KINDS:
+                        self.debriefing_pages_seen.add(peer.seat)
         self.seconds_since_change()
         self.keep_moving()
         self.resolve()
@@ -2246,9 +2273,27 @@ class ScenarioRun:
             description = f"campaign walk dismissal {step['result']}"
             # The debriefing is shared: one seat's step queues a vote and the
             # game waits for every other seat's acknowledgement (D28). Press
-            # each seat that actually shows this page, exactly as the
-            # declarative resolve path does, but never press a page that is
-            # already gone or a seat that is no longer alive.
+            # each live seat that shows this page (or whose page the session
+            # already answered), polling briefly while a live seat has not yet
+            # published its page (including a null-frame mission rebuild, H39,
+            # or a sample that arrives just after the host's, H40).
+            pending_seats = [
+                seat_peer for seat_peer in self.peers
+                if seat_peer.alive()
+                and not (self.latest.get(seat_peer.seat) or {}).get("presentation")
+                and seat_peer.seat not in self.debriefing_pages_seen
+            ]
+            deadline = time.monotonic() + TERMINAL_SETTLE_BUDGET_S
+            while pending_seats and time.monotonic() < deadline:
+                self.poll()
+                pending_seats = [
+                    seat_peer for seat_peer in pending_seats
+                    if seat_peer.alive()
+                    and not (self.latest.get(seat_peer.seat) or {}).get("presentation")
+                    and seat_peer.seat not in self.debriefing_pages_seen
+                ]
+                if pending_seats:
+                    time.sleep(0.1)
             accepted = []
             for seat_peer in self.peers:
                 presentation = (self.latest.get(seat_peer.seat) or {}).get("presentation")
@@ -2766,8 +2811,7 @@ class ScenarioRun:
             if peer.seat == 0:
                 continue
             directory = peer.install / "saves"
-            files = sorted(str(path.relative_to(directory)) for path in directory.rglob("*")
-                           if path.is_file()) if directory.exists() else []
+            files = campaign_slot_files(directory)
             baseline = set(self.save_baseline.get(peer.seat, []))
             total += sum(name not in baseline for name in files)
         return total
@@ -2948,10 +2992,7 @@ class ScenarioRun:
         # Files present before any fault are the install's own startup state,
         # not a campaign slot a guest wrote during the run (H41/H40).
         for peer in self.peers:
-            directory = peer.install / "saves"
-            self.save_baseline[peer.seat] = sorted(
-                str(path.relative_to(directory)) for path in directory.rglob("*")
-                if path.is_file()) if directory.exists() else []
+            self.save_baseline[peer.seat] = campaign_slot_files(peer.install / "saves")
         if self.faults and not self.expanded.get("walk"):
             self.wait("every fault's trigger", lambda: not self.faults,
                       seconds=BARRIER_DEADLINE_S + BOOT_S)

@@ -893,6 +893,28 @@ class TwoSessionResumeTest(unittest.TestCase):
             peer.launch.assert_called_once()
         run.await_session_resume.assert_called_once_with(row)
 
+    def test_guest_key_config_writes_are_not_campaign_slot_writes(self):
+        """H41: root-level guest config files are not campaign save slots."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            saves = root / "saves"
+            (saves / "Profile_000").mkdir(parents=True)
+            (saves / "profiles.json").write_text("{}")
+            run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+            run.peers = [
+                types.SimpleNamespace(seat=0, name="host", install=root),
+                types.SimpleNamespace(seat=1, name="peer1", install=root),
+            ]
+            run.save_baseline = {
+                1: ["Profile_000/saves.json", "profiles.json"],
+            }
+            self.assertEqual(run.count_guest_save_writes(), 0)
+            (saves / "keyconfigs.json").write_text("{}")
+            (saves / "spellforge-trust.json").write_text("{}")
+            self.assertEqual(run.count_guest_save_writes(), 0)
+            (saves / "Profile_000" / "Restart.json").write_text("{}")
+            self.assertEqual(run.count_guest_save_writes(), 1)
+
     def test_the_token_and_H41_binding_are_verbatim(self):
         expectation = self.expectation
         self.assertEqual(scenario_corpus.canonical(expectation),
@@ -1136,6 +1158,102 @@ class WalkAnswerSettleTest(unittest.TestCase):
         self.assertEqual(row["pages"], {"0": "gone", "1": "gone"})
         settled = [fields for kind, fields in events if kind == "terminal_settled"]
         self.assertEqual(len(settled), 1)
+
+    def test_imperative_walk_answer_presses_every_seat_showing_the_page(self):
+        """H39/H40: the imperative walk must press every live seat showing the page.
+
+        A shared `FinalDebriefing` requires one `/step-forward` per live seat, even
+        when one seat publishes the page with a null rebuild frame (H39) or one
+        sample after the host (H40 mission 30). Pressing seat 0 alone leaves both
+        seats on the page until the 30 s settle deadline expires. The walk must
+        observe every live seat's matching page within the settle bound, hold
+        exactly one bounded `walk-answer` pending, and close only after every
+        seat has left it.
+        """
+        page = {"kind": debriefing_kind("FinalDebriefing")}
+        step = {"action": "answer_page", "result": "Completed", "kind": page["kind"]}
+
+        for label, initial_guest, guest_rebuild in (
+            ("null-frame rebuild (H39)", None, True),
+            ("post-host sample (H40)", None, False),
+        ):
+            with self.subTest(label=label):
+                run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+                host = types.SimpleNamespace(seat=0, name="host", port=1, alive=lambda: True)
+                guest = types.SimpleNamespace(seat=1, name="peer1", port=2, alive=lambda: True)
+                run.peers = [host, guest]
+                run.expanded = {"walk": "full-campaign", "expect": []}
+                run.terminal_pending = []
+                run.terminals = []
+                run.debriefing_pages_seen = {0}
+                run.pages_seen = {0}
+                run.terminal_page_seen = True
+                run.last_fault_at = 0.0
+                events = []
+                run.events = types.SimpleNamespace(
+                    event=mock.Mock(side_effect=lambda kind, **fields: events.append((kind, fields))))
+                run.latest = {
+                    0: state(None, presentation=page, frame=9),
+                    1: state(None, presentation=initial_guest, frame=1),
+                }
+                requests = []
+
+                def answer(peer, path, body, description):
+                    requests.append((peer.seat, path, body))
+                    return {"direction": "terminal-modal-dismissal", "queued": True}
+
+                run.answer = mock.Mock(side_effect=answer)
+
+                guest_sample = (
+                    {"frame": None, "presentation": page}
+                    if guest_rebuild
+                    else state(None, presentation=page, frame=4)
+                )
+
+                def poll():
+                    if not run.debriefing_pages_seen or 1 not in run.debriefing_pages_seen:
+                        run.latest[1] = guest_sample
+                        run.debriefing_pages_seen.add(1)
+                        run.pages_seen.add(1)
+
+                if guest_rebuild:
+                    run.activity, run.last_change = {}, 0.0
+                    for name in ("keep_moving", "resolve"):
+                        setattr(run, name, mock.Mock())
+                    with mock.patch.object(suite, "request", return_value=guest_sample):
+                        suite.ScenarioRun.poll(run)
+                        run.walk_act(run.latest[0], step, host)
+                else:
+                    run.poll = mock.Mock(side_effect=poll)
+                    run.walk_act(run.latest[0], step, host)
+
+                self.assertEqual(run.answer.call_count, 2)
+                self.assertEqual({call.args[0].seat for call in run.answer.call_args_list}, {0, 1})
+                self.assertEqual({seat for seat, path, _ in requests}, {0, 1})
+                self.assertTrue(all(path == "/step-forward" for _, path, _ in requests))
+                self.assertTrue(all(body["synchronized_multiplayer"] is True
+                                    and body["dismissals"] == [{"kind": page["kind"],
+                                                                "result": "Completed"}]
+                                    for _, _, body in requests))
+                self.assertEqual(len(run.terminal_pending), 1)
+                pending = run.terminal_pending[0]
+                self.assertEqual(pending["action"], "walk-answer")
+                self.assertEqual(pending["budget_s"], suite.TERMINAL_SETTLE_BUDGET_S)
+
+                run.latest[0] = state(None, presentation=None, frame=10)
+                run.settle_terminals()
+                self.assertEqual(len(run.terminal_pending), 1)
+                self.assertEqual(run.terminals, [])
+
+                run.latest[1] = state(None, presentation=None, frame=5)
+                run.settle_terminals()
+                self.assertEqual(run.terminal_pending, [])
+                self.assertEqual(len(run.terminals), 1)
+                row = run.terminals[0]
+                self.assertEqual(row["action"], "walk-answer")
+                self.assertEqual(row["pages"], {"0": "gone", "1": "gone"})
+                settled = [fields for kind, fields in events if kind == "terminal_settled"]
+                self.assertEqual(len(settled), 1)
 
     def test_a_walk_answer_waits_for_the_bounded_settle_before_the_next_step(self):
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
