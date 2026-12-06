@@ -753,6 +753,11 @@ struct InteractiveLoadStage {
     host: Host,
     game: Game,
     process: MissionProcessResources,
+    /// The mission this stage builds. A campaign client adopts the host's
+    /// mission on a mid-campaign rejoin, so this may differ from the launch's
+    /// forced `--mission`.
+    mission_idx: usize,
+    location: MissionLocation,
 }
 
 enum InteractiveLoadStart {
@@ -791,6 +796,39 @@ struct MultiplayerSessionEntry<'a> {
     failure_policy: MultiplayerSetupFailurePolicy,
 }
 
+/// The mission index an interactive load must build.
+///
+/// A campaign client is launched with a forced local `--mission`, but the host
+/// owns the campaign and may be on a different mission when the client rejoins
+/// mid-campaign (H40). The client must build the host's mission so its
+/// `LevelAssets` match the host snapshot; otherwise it aborts at
+/// `MissionMismatch` (rejected launch) or `FastGridLengthMismatch` (the local
+/// mission's grid vs the host snapshot). `host_mission` is the host's Welcome
+/// mission filename, or `None` when this launch is not a client session. Falls
+/// back to `local_idx` when the host mission is unknown or absent here.
+pub(crate) fn campaign_client_mission_idx(
+    campaign: &Campaign,
+    profiles: &ProfileManager,
+    local_idx: usize,
+    host_mission: Option<&str>,
+) -> usize {
+    let Some(host_mission) = host_mission else {
+        return local_idx;
+    };
+    if campaign.missions[local_idx]
+        .profile(profiles)
+        .mission_filename
+        == host_mission
+    {
+        return local_idx;
+    }
+    campaign
+        .missions
+        .iter()
+        .position(|mission| mission.profile(profiles).mission_filename == host_mission)
+        .unwrap_or(local_idx)
+}
+
 impl InteractiveLoadStage {
     async fn begin(
         window: &mut GameWindow,
@@ -808,9 +846,9 @@ impl InteractiveLoadStage {
         } = multiplayer;
         let super::MissionStart {
             mission_idx,
-            location,
             rng_seed,
             sim_config,
+            ..
         } = start;
         let mission_id = campaign.missions[mission_idx]
             .profile(profiles)
@@ -852,6 +890,34 @@ impl InteractiveLoadStage {
             return Ok(InteractiveLoadStart::Finished(code));
         }
 
+        // A campaign client adopts the host's mission: a mid-campaign rejoin is
+        // launched with a stale forced `--mission` while the host is on a later
+        // mission. Build that mission's assets so the host snapshot restores
+        // cleanly instead of aborting at MissionMismatch/FastGridLengthMismatch.
+        let mission_idx = campaign_client_mission_idx(
+            &campaign,
+            profiles,
+            mission_idx,
+            host.transport.mission_id(),
+        );
+        let location = campaign.missions[mission_idx].profile(profiles).location;
+        let adopted_mission_id = &campaign.missions[mission_idx]
+            .profile(profiles)
+            .mission_filename;
+        if adopted_mission_id != &mission_id
+            && let Err(error) = super::ensure_shipping_mission(
+                args,
+                adopted_mission_id,
+                campaign,
+                profiles,
+                false,
+                |progress| loading.shipping_component(window, progress),
+            )
+            .await
+        {
+            return Err(error);
+        }
+
         let mut game = Game::new(location);
         game.global_options = args.config.global_options.clone();
         loading.status(
@@ -868,23 +934,30 @@ impl InteractiveLoadStage {
             host,
             game,
             process,
+            mission_idx,
+            location,
         }))
     }
 
     fn load_level(
         mut self,
         window: &mut GameWindow,
-        campaign: Campaign,
+        mut campaign: Campaign,
         profiles: &ProfileManager,
         start: super::MissionStart,
         args: &crate::main_entry::MissionRequest,
     ) -> Result<LoadedInteractiveStage, MissionLoadError> {
         let super::MissionStart {
-            mission_idx,
-            location,
             rng_seed,
             sim_config,
+            ..
         } = start;
+        // A campaign client builds the host's mission (set in `begin`), not the
+        // launch's forced `--mission`; `prepare_mission` reads the mission from
+        // `current_mission_idx`, so align it with the spec.
+        let mission_idx = self.mission_idx;
+        let location = self.location;
+        campaign.current_mission_idx = Some(mission_idx);
         self.loading.status(
             "Loading interface resources...",
             LoadingPhase::InterfaceResources.end(),
@@ -1203,6 +1276,8 @@ struct HeadlessLoadStage {
 impl HeadlessLoadStage {
     async fn begin(
         multiplayer_campaign: &crate::multiplayer::MultiplayerCampaignSession,
+        campaign: &Campaign,
+        profiles: &ProfileManager,
         location: MissionLocation,
         args: &crate::main_entry::MissionRequest,
         mission_id: &str,
@@ -1242,6 +1317,20 @@ impl HeadlessLoadStage {
             setup_exit.is_none(),
             "fatal headless multiplayer setup cannot return a menu outcome"
         );
+        if let Some(host_mission) = host.transport.mission_id()
+            && host_mission != mission_id
+            && let Err(error) = super::ensure_shipping_mission(
+                args,
+                host_mission,
+                campaign,
+                profiles,
+                false,
+                |_| {},
+            )
+            .await
+        {
+            return Err(error);
+        }
         let mut game = Game::new(location);
         game.global_options = args.config.global_options.clone();
         let resources = MissionEngineResources::load(&host)?;
@@ -1254,14 +1343,25 @@ impl HeadlessLoadStage {
 
     fn load_level(
         mut self,
-        campaign: Campaign,
+        mut campaign: Campaign,
         profiles: &ProfileManager,
         mission_idx: usize,
-        location: MissionLocation,
+        _location: MissionLocation,
         args: &crate::main_entry::MissionRequest,
         rng_seed: u64,
         sim_config: engine_api::SimConfig,
     ) -> Result<MissionBootstrap, MissionLoadError> {
+        // A campaign client builds the host's mission (a mid-campaign rejoin is
+        // launched with a stale forced `--mission`); align the campaign and spec
+        // so `prepare_mission` loads that mission's assets.
+        let mission_idx = campaign_client_mission_idx(
+            &campaign,
+            profiles,
+            mission_idx,
+            self.host.transport.mission_id(),
+        );
+        let location = campaign.missions[mission_idx].profile(profiles).location;
+        campaign.current_mission_idx = Some(mission_idx);
         let (ground_mark, titbit_rows, minimap_widget) =
             self.resources.engine_setup_resources(&mut self.host);
         let mut loading_screen = None;
@@ -1407,6 +1507,8 @@ impl HeadlessMissionBuilder {
         };
         let loading = match HeadlessLoadStage::begin(
             &callbacks.multiplayer_campaign,
+            &campaign,
+            profiles,
             location,
             args,
             &mission_id,
@@ -1725,16 +1827,73 @@ impl InteractiveMissionBuilder {
 mod tests {
     use super::{
         AudioPreparedBootstrap, MissionFrontendKind, MissionSpec, MultiplayerSetupFailurePolicy,
-        RestartSaveState, built_in_mission_assets_for_loaded_level,
+        RestartSaveState, built_in_mission_assets_for_loaded_level, campaign_client_mission_idx,
     };
     use robin_engine::campaign::{Campaign, CampaignValue};
     use robin_engine::game_operation::GameCode;
-    use robin_engine::profiles::MissionLocation;
+    use robin_engine::mission::Mission;
+    use robin_engine::profiles::{MissionLocation, MissionProfile, MissionType, ProfileManager};
     use std::cell::Cell;
     use std::future::Future;
     use std::pin::Pin;
     use std::rc::Rc;
     use std::task::{Context, Poll, Waker};
+
+    /// H40: a campaign client rejoined mid-campaign must build the host's
+    /// mission (Nottingham), not its stale forced local launch mission
+    /// (Lincoln), so the host snapshot's grid matches the loaded assets.
+    #[test]
+    fn campaign_client_builds_the_hosts_mission_not_the_forced_launch() {
+        let mut profiles = ProfileManager::new();
+        profiles.missions.push(MissionProfile {
+            id: 1,
+            mission_filename: "H01_Lin_VL".into(),
+            mission_name: "Lincoln".into(),
+            mission_type: MissionType::Historical,
+            location: MissionLocation::Lincoln,
+            ..Default::default()
+        });
+        profiles.missions.push(MissionProfile {
+            id: 2,
+            mission_filename: "S01_Not_VL".into(),
+            mission_name: "Nottingham".into(),
+            mission_type: MissionType::Historical,
+            location: MissionLocation::Nottingham,
+            ..Default::default()
+        });
+        let campaign = Campaign {
+            missions: (0..profiles.missions.len())
+                .map(|index| Mission {
+                    profile_idx: Some(index as u32),
+                    ..Mission::new()
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        // Local launch forces Lincoln (idx 0); the host is on Nottingham (idx 1).
+        let host_mission = Some("S01_Not_VL");
+        assert_eq!(
+            campaign_client_mission_idx(&campaign, &profiles, 0, host_mission),
+            1,
+            "the client adopts the host's Nottingham mission"
+        );
+        // A non-campaign launch (no host mission) keeps its local mission.
+        assert_eq!(
+            campaign_client_mission_idx(&campaign, &profiles, 0, None),
+            0
+        );
+        // A host already on the local mission is a no-op.
+        assert_eq!(
+            campaign_client_mission_idx(&campaign, &profiles, 0, Some("H01_Lin_VL")),
+            0
+        );
+        // An unknown host mission falls back to the local mission.
+        assert_eq!(
+            campaign_client_mission_idx(&campaign, &profiles, 0, Some("X99_Unknown")),
+            0
+        );
+    }
 
     struct PendingCampaignFuture {
         campaign: Campaign,

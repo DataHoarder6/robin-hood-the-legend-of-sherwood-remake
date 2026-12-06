@@ -1900,6 +1900,8 @@ pub(super) async fn setup_multiplayer_session(
 #[cfg(feature = "multiplayer")]
 #[path = "multiplayer/session_setup.rs"]
 mod session_setup;
+#[cfg(feature = "multiplayer")]
+pub(crate) use session_setup::accepts_welcomed_mission;
 #[cfg(not(feature = "multiplayer"))]
 #[path = "multiplayer/session_setup_disabled.rs"]
 mod session_setup;

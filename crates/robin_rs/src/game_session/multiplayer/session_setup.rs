@@ -6,6 +6,22 @@ use super::resolve_publication_preference;
 use super::{SessionSetupFailure, validate_multiplayer_launch_args, validate_preflighted_content};
 use crate::host::Host;
 
+/// Whether a joining client accepts the host's Welcome mission.
+///
+/// A campaign is one host-owned session spanning its missions: a mid-campaign
+/// rejoin is launched with a stale forced `--mission` while the host is on a
+/// later mission. The host's mission is authoritative, so a campaign client
+/// adopts it (the caller loads that mission's assets before engine
+/// construction) instead of aborting at `MissionMismatch`. A non-campaign join
+/// still requires an exact match, so a stale lobby join is refused.
+pub(crate) fn accepts_welcomed_mission(
+    campaign: bool,
+    welcomed_mission: &str,
+    authoritative_mission_id: &str,
+) -> bool {
+    welcomed_mission == authoritative_mission_id || campaign
+}
+
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 pub(super) async fn establish(
     host: &mut Host,
@@ -151,9 +167,13 @@ pub(super) async fn establish(
                     .install_session_id(session.session_id)
                     .map_err(SessionSetupFailure::SessionIdentity)?;
                 let welcomed_mission = session.mission_id;
-                if welcomed_mission != authoritative_mission_id {
+                if !accepts_welcomed_mission(
+                    args.multiplayer.coop.campaign,
+                    &welcomed_mission,
+                    authoritative_mission_id,
+                ) {
                     return Err(SessionSetupFailure::MissionMismatch {
-                        host: welcomed_mission,
+                        host: welcomed_mission.to_owned(),
                         requested: authoritative_mission_id.to_owned(),
                     });
                 }
@@ -481,5 +501,33 @@ mod tests {
             .add_overlay_path(overlay.path().to_str().unwrap())
             .unwrap();
         assert!(super::browser_invitation_content_identity(&files).is_none());
+    }
+
+    /// H40: a campaign client rejoining mid-campaign is launched with a stale
+    /// forced `--mission` while the host is on a later mission. It must adopt
+    /// the host's Welcome mission instead of aborting at `MissionMismatch`.
+    #[test]
+    fn campaign_client_adopts_a_differing_host_mission() {
+        assert!(super::accepts_welcomed_mission(
+            true,
+            "S01_Not_VL",
+            "H01_Lin_VL",
+        ));
+    }
+
+    /// A non-campaign join still requires an exact mission match: a stale lobby
+    /// join is refused.
+    #[test]
+    fn non_campaign_client_refuses_a_differing_host_mission() {
+        assert!(!super::accepts_welcomed_mission(
+            false,
+            "S01_Not_VL",
+            "H01_Lin_VL",
+        ));
+        assert!(super::accepts_welcomed_mission(
+            false,
+            "H01_Lin_VL",
+            "H01_Lin_VL",
+        ));
     }
 }

@@ -2398,6 +2398,196 @@ fn campaign_endpoint_survives_mission_rotation_and_frozen_addr_reconnects() {
     second.shutdown();
 }
 
+/// H40: a campaign client rejoining mid-campaign is launched with a stale
+/// forced `--mission` (`H01_Lin_VL` / Lincoln) while the host is mid-mission
+/// on a later map (`S01_Not_VL` / Nottingham). The client must accept the
+/// host's Welcome mission, adopt that mission's index and `LevelAssets` grid
+/// before engine construction (avoiding both `MissionMismatch` and
+/// `FastGridLengthMismatch`), and reach an admitted running frame.
+#[test]
+fn mid_campaign_rejoin_adopts_host_mission_and_reaches_admitted_running_frame() {
+    let mut profiles = robin_engine::profiles::ProfileManager::new();
+    profiles
+        .missions
+        .push(robin_engine::profiles::MissionProfile {
+            id: 1,
+            mission_filename: "H01_Lin_VL".into(),
+            mission_name: "Lincoln".into(),
+            mission_type: robin_engine::profiles::MissionType::Historical,
+            location: robin_engine::profiles::MissionLocation::Lincoln,
+            ..Default::default()
+        });
+    profiles
+        .missions
+        .push(robin_engine::profiles::MissionProfile {
+            id: 2,
+            mission_filename: "S01_Not_VL".into(),
+            mission_name: "Nottingham".into(),
+            mission_type: robin_engine::profiles::MissionType::Historical,
+            location: robin_engine::profiles::MissionLocation::Nottingham,
+            ..Default::default()
+        });
+    let lincoln_idx = 0;
+    let nottingham_idx = 1;
+    let mut campaign = robin_engine::campaign::Campaign {
+        missions: (0..profiles.missions.len())
+            .map(|index| robin_engine::mission::Mission {
+                profile_idx: Some(index as u32),
+                ..robin_engine::mission::Mission::new()
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    // Client session setup accepts the host's differing mission for a campaign
+    // client (and continues to reject stale non-campaign joins).
+    assert!(
+        crate::game_session::accepts_welcomed_mission(true, "S01_Not_VL", "H01_Lin_VL"),
+        "a campaign client must accept the host's Welcome mission instead of aborting at MissionMismatch"
+    );
+    assert!(
+        !crate::game_session::accepts_welcomed_mission(false, "S01_Not_VL", "H01_Lin_VL"),
+        "a non-campaign client must still reject a differing host mission"
+    );
+
+    // Pre-engine mission selection adopts the host's mission index so the
+    // client loads Nottingham's `LevelAssets` grid before snapshot restore.
+    let adopted_idx = crate::game_session::campaign_client_mission_idx(
+        &campaign,
+        &profiles,
+        lincoln_idx,
+        Some("S01_Not_VL"),
+    );
+    assert_eq!(
+        adopted_idx, nottingham_idx,
+        "the rejoining client adopts the host's Nottingham mission index"
+    );
+    assert_eq!(
+        campaign.missions[adopted_idx].profile(&profiles).location,
+        robin_engine::profiles::MissionLocation::Nottingham
+    );
+    campaign.current_mission_idx = Some(adopted_idx);
+
+    // Host campaign rotates from mission 1 (Lincoln) to mission 2 (Nottingham)
+    // and is mid-mission at frame 17 when the client rejoins.
+    let mp_campaign = super::MultiplayerCampaignSession::default();
+    let key = iroh::SecretKey::from_bytes(&[12; 32]);
+    let (first_in_tx, _first_in_rx) = channel();
+    let (_first_out_tx, first_out_rx) = channel();
+    let mut first = super::start_server_inner(
+        &mp_campaign,
+        key.clone(),
+        ServerConfig {
+            host_nickname: "host".into(),
+            mission_id: "H01_Lin_VL".into(),
+            mission_seed: 7,
+            sim_config: robin_engine::engine::SimConfig::default(),
+            speech_timing_locale: None,
+            expected_players: 2,
+            browser_join_enabled: false,
+        },
+        ServerChannels {
+            incoming_tx: first_in_tx,
+            outgoing_rx: first_out_rx,
+            frame_cursor: Arc::new(AtomicU32::new(0)),
+            initial_snapshot: Arc::new(StdMutex::new(None)),
+            session_seats: Default::default(),
+        },
+        None,
+    )
+    .expect("start mission 1 host");
+    let frozen_addr = first.connect_string();
+    first.preserve_session_for_next_mission();
+    first.shutdown();
+    drop(first);
+
+    let (second_in_tx, second_in_rx) = channel();
+    let (second_out_tx, second_out_rx) = channel();
+    let initial_snapshot = Arc::new(StdMutex::new(Some((17, vec![1, 2, 3]))));
+    let session_seats = robin_engine::multiplayer::SessionSeats::default();
+    let mut second = super::start_server_inner(
+        &mp_campaign,
+        key,
+        ServerConfig {
+            host_nickname: "host".into(),
+            mission_id: "S01_Not_VL".into(),
+            mission_seed: 8,
+            sim_config: robin_engine::engine::SimConfig::default(),
+            speech_timing_locale: None,
+            expected_players: 2,
+            browser_join_enabled: false,
+        },
+        ServerChannels {
+            incoming_tx: second_in_tx,
+            outgoing_rx: second_out_rx,
+            frame_cursor: Arc::new(AtomicU32::new(17)),
+            initial_snapshot: Arc::clone(&initial_snapshot),
+            session_seats: session_seats.clone(),
+        },
+        None,
+    )
+    .expect("start mission 2 host on the same campaign endpoint");
+
+    let (client_in_tx, client_in_rx) = channel();
+    let (client_out_tx, client_out_rx) = channel();
+    let mut client = connect_client_with_key(
+        iroh::SecretKey::from_bytes(&[13; 32]),
+        &frozen_addr,
+        "peer1".into(),
+        client_in_tx,
+        client_out_rx,
+    )
+    .expect("rejoin client with stale local launch mission");
+    recv_matching(&client_in_rx, Duration::from_secs(10), |event| {
+        matches!(event, NetEvent::AssignedLocalSeat(PlayerId(1)))
+    });
+    let metadata = client
+        .session_metadata()
+        .expect("rejoining client receives host Welcome metadata");
+    assert_eq!(
+        metadata.mission_id, "S01_Not_VL",
+        "the client adopts the host's Welcome mission identity"
+    );
+
+    second_out_tx
+        .send(NetOutbound::ReadyToSim { frame: 17 })
+        .unwrap();
+    recv_matching(&second_in_rx, Duration::from_secs(10), |event| {
+        matches!(
+            event,
+            NetEvent::Input { input, .. }
+                if matches!(
+                    input.command,
+                    robin_engine::player_command::PlayerCommand::ConnectSeat {
+                        player_id: PlayerId(1),
+                        ..
+                    }
+                )
+        )
+    });
+
+    client_out_tx
+        .send(NetOutbound::ReadyToSim { frame: 17 })
+        .unwrap();
+    recv_matching(&client_in_rx, Duration::from_secs(10), |event| {
+        matches!(
+            event,
+            NetEvent::BeginSim {
+                frame: 17,
+                start_epoch_ms: _
+            }
+        )
+    });
+    assert_eq!(
+        session_seats.mask(),
+        0b11,
+        "both host and rejoining peer are admitted into the running simulation"
+    );
+
+    client.shutdown();
+    second.shutdown();
+}
+
 /// Finding 2: a failed thread spawn must not leave a dead context installed as
 /// the accept loop's dispatch (which would route every opening to a corpse).
 #[test]
