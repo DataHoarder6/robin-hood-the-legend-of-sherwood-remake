@@ -754,10 +754,8 @@ struct InteractiveLoadStage {
     game: Game,
     process: MissionProcessResources,
     /// The mission this stage builds. A campaign client adopts the host's
-    /// mission on a mid-campaign rejoin, so this may differ from the launch's
-    /// forced `--mission`.
+    /// mission on a mid-campaign rejoin (H40).
     mission_idx: usize,
-    location: MissionLocation,
 }
 
 enum InteractiveLoadStart {
@@ -827,6 +825,25 @@ pub(crate) fn campaign_client_mission_idx(
         .iter()
         .position(|mission| mission.profile(profiles).mission_filename == host_mission)
         .unwrap_or(local_idx)
+}
+
+/// Adopt the host's Welcome mission on a campaign client rejoin and align the
+/// campaign's `current_mission_idx` before any `LevelAssets` or `Engine` exist.
+///
+/// Returns `(mission_idx, location)`. On a pre-fix bootstrap the campaign stayed
+/// on `local_idx`, so the constructed `LevelAssets` carried the local launch
+/// mission's navigation grid and `Engine::adopt_authoritative_snapshot` rejected
+/// the host snapshot with `SnapshotRestoreError::FastGridLengthMismatch`.
+pub(crate) fn adopt_campaign_client_mission(
+    campaign: &mut Campaign,
+    profiles: &ProfileManager,
+    local_idx: usize,
+    host_mission: Option<&str>,
+) -> (usize, MissionLocation) {
+    let mission_idx = campaign_client_mission_idx(campaign, profiles, local_idx, host_mission);
+    campaign.current_mission_idx = Some(mission_idx);
+    let location = campaign.missions[mission_idx].profile(profiles).location;
+    (mission_idx, location)
 }
 
 impl InteractiveLoadStage {
@@ -935,7 +952,6 @@ impl InteractiveLoadStage {
             game,
             process,
             mission_idx,
-            location,
         }))
     }
 
@@ -953,11 +969,14 @@ impl InteractiveLoadStage {
             ..
         } = start;
         // A campaign client builds the host's mission (set in `begin`), not the
-        // launch's forced `--mission`; `prepare_mission` reads the mission from
-        // `current_mission_idx`, so align it with the spec.
-        let mission_idx = self.mission_idx;
-        let location = self.location;
-        campaign.current_mission_idx = Some(mission_idx);
+        // launch's forced `--mission`; align `campaign.current_mission_idx` with
+        // the adopted spec before `prepare_mission` loads mission assets.
+        let (mission_idx, location) = adopt_campaign_client_mission(
+            &mut campaign,
+            profiles,
+            self.mission_idx,
+            self.host.transport.mission_id(),
+        );
         self.loading.status(
             "Loading interface resources...",
             LoadingPhase::InterfaceResources.end(),
@@ -1271,6 +1290,7 @@ struct HeadlessLoadStage {
     host: Host,
     game: Game,
     resources: MissionEngineResources,
+    mission_idx: usize,
 }
 
 impl HeadlessLoadStage {
@@ -1281,6 +1301,7 @@ impl HeadlessLoadStage {
         location: MissionLocation,
         args: &crate::main_entry::MissionRequest,
         mission_id: &str,
+        mission_idx: usize,
         rng_seed: u64,
         sim_config: engine_api::SimConfig,
         cold_save_lua: Option<(String, robin_engine::spellforge::SpellforgePackage)>,
@@ -1317,20 +1338,26 @@ impl HeadlessLoadStage {
             setup_exit.is_none(),
             "fatal headless multiplayer setup cannot return a menu outcome"
         );
-        if let Some(host_mission) = host.transport.mission_id()
-            && host_mission != mission_id
-            && let Err(error) = super::ensure_shipping_mission(
-                args,
-                host_mission,
-                campaign,
-                profiles,
-                false,
-                |_| {},
-            )
-            .await
-        {
-            return Err(error);
-        }
+        let (mission_idx, location) = if let Some(host_mission) = host.transport.mission_id() {
+            if host_mission != mission_id
+                && let Err(error) = super::ensure_shipping_mission(
+                    args,
+                    host_mission,
+                    campaign,
+                    profiles,
+                    false,
+                    |_| {},
+                )
+                .await
+            {
+                return Err(error);
+            }
+            let idx =
+                campaign_client_mission_idx(campaign, profiles, mission_idx, Some(host_mission));
+            (idx, campaign.missions[idx].profile(profiles).location)
+        } else {
+            (mission_idx, location)
+        };
         let mut game = Game::new(location);
         game.global_options = args.config.global_options.clone();
         let resources = MissionEngineResources::load(&host)?;
@@ -1338,6 +1365,7 @@ impl HeadlessLoadStage {
             host,
             game,
             resources,
+            mission_idx,
         })
     }
 
@@ -1354,14 +1382,12 @@ impl HeadlessLoadStage {
         // A campaign client builds the host's mission (a mid-campaign rejoin is
         // launched with a stale forced `--mission`); align the campaign and spec
         // so `prepare_mission` loads that mission's assets.
-        let mission_idx = campaign_client_mission_idx(
-            &campaign,
+        let (mission_idx, location) = adopt_campaign_client_mission(
+            &mut campaign,
             profiles,
             mission_idx,
             self.host.transport.mission_id(),
         );
-        let location = campaign.missions[mission_idx].profile(profiles).location;
-        campaign.current_mission_idx = Some(mission_idx);
         let (ground_mark, titbit_rows, minimap_widget) =
             self.resources.engine_setup_resources(&mut self.host);
         let mut loading_screen = None;
@@ -1512,6 +1538,7 @@ impl HeadlessMissionBuilder {
             location,
             args,
             &mission_id,
+            mission_idx,
             rng_seed,
             sim_config,
             cold_save_lua,

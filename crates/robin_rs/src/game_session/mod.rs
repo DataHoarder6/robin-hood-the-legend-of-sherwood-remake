@@ -72,7 +72,7 @@ pub fn setup_mission_audio_for_tool(
 }
 
 #[cfg(all(feature = "multiplayer", not(target_arch = "wasm32")))]
-pub(crate) use bootstrap::campaign_client_mission_idx;
+pub(crate) use bootstrap::adopt_campaign_client_mission;
 use bootstrap::{
     HeadlessBuildOutcome, HeadlessMissionBuilder, InteractiveBuildOutcome,
     InteractiveMissionBuilder, MultiplayerSetupFailurePolicy,

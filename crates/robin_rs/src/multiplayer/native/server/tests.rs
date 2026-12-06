@@ -2450,10 +2450,69 @@ fn mid_campaign_rejoin_adopts_host_mission_and_reaches_admitted_running_frame() 
         "a non-campaign client must still reject a differing host mission"
     );
 
-    // Pre-engine mission selection adopts the host's mission index so the
-    // client loads Nottingham's `LevelAssets` grid before snapshot restore.
-    let adopted_idx = crate::game_session::campaign_client_mission_idx(
-        &campaign,
+    // Build distinct level payloads for Lincoln (local launch, 4-sided walkable polygon)
+    // and Nottingham (host mission, 5-sided walkable polygon) and construct the host engine.
+    let lincoln_loaded = robin_engine::level_data::LoadedLevel::hackable_from_json(
+        br#"{"map_filename":"LincolnMap","spawn":[50,50],"spawn_player":false,
+             "walkable_polygon":[[0,0],[640,0],[640,480],[0,480]]}"#,
+    )
+    .unwrap();
+    let nottingham_loaded = robin_engine::level_data::LoadedLevel::hackable_from_json(
+        br#"{"map_filename":"NottinghamMap","spawn":[50,50],"spawn_player":false,
+             "walkable_polygon":[[0,0],[1024,0],[1024,384],[1024,768],[0,768]]}"#,
+    )
+    .unwrap();
+
+    let sim_config = robin_engine::engine::SimConfig {
+        script_enabled: false,
+        ..Default::default()
+    };
+    let construct_test_engine = |campaign: robin_engine::campaign::Campaign,
+                                 loaded: robin_engine::level_data::LoadedLevel|
+     -> (
+        robin_engine::engine::Engine,
+        robin_engine::engine::LevelAssets,
+    ) {
+        let mut assets = robin_engine::engine::LevelAssets::new();
+        assets.profile_manager = std::sync::Arc::new(profiles.clone());
+        let engine = robin_engine::engine::Engine::new(robin_engine::engine::EngineArgs {
+            campaign,
+            level: robin_engine::engine::LevelLoadArgs {
+                assets: &mut assets,
+                level_directory: "",
+                progress: &mut |_| {},
+                loaded,
+                bg_pixel_dims: (1024.0, 768.0),
+            },
+            ground_mark_sprite: None,
+            titbit_row_frame_counts: Vec::new(),
+            rng_seed: 8,
+            original_rng_replay: None,
+            sim_config,
+        })
+        .expect("construct test mission engine");
+        (engine, assets)
+    };
+
+    let mut host_campaign = campaign.clone();
+    host_campaign.current_mission_idx = Some(nottingham_idx);
+    let (mut host_engine, host_assets) =
+        construct_test_engine(host_campaign, nottingham_loaded.clone());
+    for _ in 0..17 {
+        host_engine
+            .advance_frame_without_hash(
+                &host_assets,
+                robin_engine::engine::SimulationFrameInput::default(),
+            )
+            .expect("advance host engine to frame 17");
+    }
+    let host_snapshot_bytes = host_engine.encode_native_snapshot();
+    let host_hash = robin_engine::replay::state_hash(&host_engine);
+
+    // Pre-engine mission selection on the rejoining client: adopt the host's
+    // mission index on `campaign` BEFORE constructing `LevelAssets` and `Engine`.
+    let (adopted_idx, adopted_location) = crate::game_session::adopt_campaign_client_mission(
+        &mut campaign,
         &profiles,
         lincoln_idx,
         Some("S01_Not_VL"),
@@ -2463,10 +2522,36 @@ fn mid_campaign_rejoin_adopts_host_mission_and_reaches_admitted_running_frame() 
         "the rejoining client adopts the host's Nottingham mission index"
     );
     assert_eq!(
-        campaign.missions[adopted_idx].profile(&profiles).location,
+        adopted_location,
         robin_engine::profiles::MissionLocation::Nottingham
     );
-    campaign.current_mission_idx = Some(adopted_idx);
+    assert_eq!(
+        campaign.current_mission_idx,
+        Some(nottingham_idx),
+        "the campaign's current_mission_idx is aligned before level preparation"
+    );
+
+    // Construct the client engine from the adopted campaign mission and verify
+    // that the host's frame-17 snapshot restores cleanly without FastGridLengthMismatch.
+    let client_loaded = if campaign.current_mission_idx == Some(nottingham_idx) {
+        nottingham_loaded
+    } else {
+        lincoln_loaded
+    };
+    let (_client_engine, client_assets) = construct_test_engine(campaign.clone(), client_loaded);
+    let decoded_snapshot =
+        robin_engine::engine::Engine::decode_native_snapshot(&host_snapshot_bytes)
+            .expect("decode host frame-17 snapshot");
+    let adopted_client_engine = robin_engine::engine::Engine::adopt_authoritative_snapshot(
+        decoded_snapshot,
+        &client_assets,
+    )
+    .expect("adopting the host snapshot must succeed without FastGridLengthMismatch");
+    assert_eq!(
+        robin_engine::replay::state_hash(&adopted_client_engine),
+        host_hash,
+        "the adopted client engine matches the host's authoritative state hash"
+    );
 
     // Host campaign rotates from mission 1 (Lincoln) to mission 2 (Nottingham)
     // and is mid-mission at frame 17 when the client rejoins.
