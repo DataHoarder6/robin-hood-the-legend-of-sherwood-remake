@@ -1177,6 +1177,23 @@ impl NetDrain<'_> {
         let assets = &*self.assets;
         let rewind_buffer = &mut *self.rewind_buffer;
         let mut late_inputs = std::mem::take(&mut self.late_inputs);
+        // H38/H41: a replicated command can arrive one frame late while another
+        // input for the same target frame is still a pending future input (it
+        // arrived while that frame was still in the local future). The rewind
+        // reconstructs the target frame from the command log, which does not yet
+        // contain the queued input, so the reconstructed journal is incomplete
+        // and the two seats diverge at the next hash boundary. Drain those
+        // pending inputs and fold them into the same splice/reconstruct batch so
+        // the journal is whole before reconstruction.
+        let late_target_frames: Vec<u32> = late_inputs.iter().map(|(frame, _)| *frame).collect();
+        for frame in late_target_frames {
+            late_inputs.extend(
+                network
+                    .take_inputs(TimelineFrame::from_wire(frame))
+                    .into_iter()
+                    .map(|input| (frame, input)),
+            );
+        }
         let mut indexed: Vec<(usize, (u32, PlayerInput))> =
             late_inputs.drain(..).enumerate().collect();
         indexed.sort_by(|(a_idx, (a_frame, a_input)), (b_idx, (b_frame, b_input))| {
@@ -2856,6 +2873,89 @@ mod tests {
                 robin_engine::replay::state_hash(&expected)
             );
         }
+    }
+
+    #[test]
+    fn late_input_rewind_drains_pending_future_inputs_for_the_target_frame() {
+        use robin_engine::engine::{EngineStateRequest, SimulationFrameInput};
+
+        // H38/H41 (the D24 residual): the peer predicts frame 2 as empty. Two
+        // replicated commands target frame 2 — the host's `late` (which arrives
+        // one frame late, after the peer is already at frame 3) and seat 2's
+        // `pending` (which arrived while frame 2 was still in the local future,
+        // so it sits in `NetworkReconciliation::pending_inputs`). The late input
+        // forces a rollback that reconstructs frame 2 from the rewind buffer's
+        // command log. Without draining the still-pending future input for that
+        // frame first, the reconstruction drops seat 2's command and the seats
+        // diverge at the next hash boundary.
+        let (mut host, mut manager, mut assets, incoming, _outgoing) = network_drain_fixture();
+        let late = PlayerInput::new(
+            PlayerId::HOST,
+            PlayerCommand::ChangeState(EngineStateRequest::ZoomingUp),
+        );
+        let pending = PlayerInput::new(PlayerId(2), PlayerCommand::SetLockAlt(true));
+
+        // `expected` is a seat that applied both commands on their target frame.
+        let mut expected = manager.engine.clone();
+        let mut rewind = RewindBuffer::new();
+        for frame in 0..3 {
+            rewind.begin_frame(frame, &manager.engine);
+            let input = SimulationFrameInput::default();
+            manager
+                .engine
+                .advance_frame(&assets, input.clone())
+                .unwrap();
+            rewind.end_frame_input(input);
+            let authoritative = if frame == 2 {
+                SimulationFrameInput::new(vec![late.clone().into(), pending.clone().into()])
+            } else {
+                SimulationFrameInput::default()
+            };
+            expected.advance_frame(&assets, authoritative).unwrap();
+        }
+        assert_ne!(
+            robin_engine::replay::state_hash(&manager.engine),
+            robin_engine::replay::state_hash(&expected),
+            "the empty prediction must diverge before the late input arrives"
+        );
+
+        // Seat 2's command for frame 2 is still a pending future input.
+        let mut network = super::super::runtime::reconciliation::NetworkReconciliation::default();
+        network.queue_input(robin_engine::replay::TimelineFrame::from_wire(2), pending);
+        // The host's command for frame 2 arrives one frame late and triggers the
+        // rollback reconstruction of frame 2.
+        incoming
+            .send(NetEvent::Input {
+                server_frame: 3,
+                origin_frame: 2,
+                target_frame: 2,
+                input: late,
+            })
+            .unwrap();
+
+        let drain = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            3,
+            &mut network,
+            &mut assets,
+            &mut rewind,
+        )
+        .expect("peer reconstructs the late frame");
+
+        assert!(drain.rollback.is_some());
+        assert!(!host.transport.reconnecting());
+        assert_eq!(
+            robin_engine::replay::state_hash(&manager.engine),
+            robin_engine::replay::state_hash(&expected),
+            "the reconstructed frame must include the still-pending future input"
+        );
+        assert!(
+            network
+                .take_inputs(robin_engine::replay::TimelineFrame::from_wire(2))
+                .is_empty(),
+            "the still-pending future input for the target frame must be drained"
+        );
     }
 
     #[test]
