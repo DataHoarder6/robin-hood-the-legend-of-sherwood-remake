@@ -2398,6 +2398,134 @@ fn campaign_endpoint_survives_mission_rotation_and_frozen_addr_reconnects() {
     second.shutdown();
 }
 
+/// H40 pre-fix failure mode (RED): the pre-fix bootstrap left the campaign on
+/// the client's stale local launch mission, so `LevelAssets` carried the LOCAL
+/// mission's navigation grid. `Engine::adopt_authoritative_snapshot` then
+/// rejected the host's differing-mission snapshot with
+/// `SnapshotRestoreError::FastGridLengthMismatch` — the deeper blocker behind
+/// the transport-level `MissionMismatch`. This reproduces that exact failure at
+/// the engine seam: a client engine built from the local launch mission's assets
+/// rejects the host's mid-mission snapshot.
+#[test]
+fn local_launch_mission_assets_reject_host_snapshot_with_fast_grid_length_mismatch() {
+    let mut profiles = robin_engine::profiles::ProfileManager::new();
+    profiles
+        .missions
+        .push(robin_engine::profiles::MissionProfile {
+            id: 1,
+            mission_filename: "H01_Lin_VL".into(),
+            mission_name: "Lincoln".into(),
+            mission_type: robin_engine::profiles::MissionType::Historical,
+            location: robin_engine::profiles::MissionLocation::Lincoln,
+            ..Default::default()
+        });
+    profiles
+        .missions
+        .push(robin_engine::profiles::MissionProfile {
+            id: 2,
+            mission_filename: "S01_Not_VL".into(),
+            mission_name: "Nottingham".into(),
+            mission_type: robin_engine::profiles::MissionType::Historical,
+            location: robin_engine::profiles::MissionLocation::Nottingham,
+            ..Default::default()
+        });
+    let nottingham_idx = 1;
+    let lincoln_loaded = robin_engine::level_data::LoadedLevel::hackable_from_json(
+        br#"{"map_filename":"LincolnMap","spawn":[50,50],"spawn_player":false,
+             "walkable_polygon":[[0,0],[640,0],[640,480],[0,480]]}"#,
+    )
+    .unwrap();
+    let nottingham_loaded = robin_engine::level_data::LoadedLevel::hackable_from_json(
+        br#"{"map_filename":"NottinghamMap","spawn":[50,50],"spawn_player":false,
+             "walkable_polygon":[[0,0],[1024,0],[1024,384],[1024,768],[0,768]]}"#,
+    )
+    .unwrap();
+    let sim_config = robin_engine::engine::SimConfig {
+        script_enabled: false,
+        ..Default::default()
+    };
+    let construct_test_engine = |campaign: robin_engine::campaign::Campaign,
+                                 loaded: robin_engine::level_data::LoadedLevel|
+     -> (
+        robin_engine::engine::Engine,
+        robin_engine::engine::LevelAssets,
+    ) {
+        let mut assets = robin_engine::engine::LevelAssets::new();
+        assets.profile_manager = std::sync::Arc::new(profiles.clone());
+        let engine = robin_engine::engine::Engine::new(robin_engine::engine::EngineArgs {
+            campaign,
+            level: robin_engine::engine::LevelLoadArgs {
+                assets: &mut assets,
+                level_directory: "",
+                progress: &mut |_| {},
+                loaded,
+                bg_pixel_dims: (1024.0, 768.0),
+            },
+            ground_mark_sprite: None,
+            titbit_row_frame_counts: Vec::new(),
+            rng_seed: 8,
+            original_rng_replay: None,
+            sim_config,
+        })
+        .expect("construct test mission engine");
+        (engine, assets)
+    };
+
+    // Host is mid-mission on Nottingham at frame 17.
+    let host_campaign = robin_engine::campaign::Campaign {
+        missions: (0..profiles.missions.len())
+            .map(|index| robin_engine::mission::Mission {
+                profile_idx: Some(index as u32),
+                ..robin_engine::mission::Mission::new()
+            })
+            .collect(),
+        current_mission_idx: Some(nottingham_idx),
+        ..Default::default()
+    };
+    let (mut host_engine, host_assets) =
+        construct_test_engine(host_campaign, nottingham_loaded.clone());
+    for _ in 0..17 {
+        host_engine
+            .advance_frame_without_hash(
+                &host_assets,
+                robin_engine::engine::SimulationFrameInput::default(),
+            )
+            .expect("advance host engine to frame 17");
+    }
+    let host_snapshot_bytes = host_engine.encode_native_snapshot();
+
+    // Pre-fix client: the campaign stayed on the local launch mission (Lincoln),
+    // so its `LevelAssets` carry Lincoln's grid, not Nottingham's.
+    let client_campaign = robin_engine::campaign::Campaign {
+        missions: (0..profiles.missions.len())
+            .map(|index| robin_engine::mission::Mission {
+                profile_idx: Some(index as u32),
+                ..robin_engine::mission::Mission::new()
+            })
+            .collect(),
+        current_mission_idx: Some(0),
+        ..Default::default()
+    };
+    let (_client_engine, client_assets) = construct_test_engine(client_campaign, lincoln_loaded);
+    let decoded = robin_engine::engine::Engine::decode_native_snapshot(&host_snapshot_bytes)
+        .expect("decode host frame-17 snapshot");
+    let error = robin_engine::engine::Engine::adopt_authoritative_snapshot(decoded, &client_assets)
+        .err()
+        .expect(
+            "the local launch mission's grid must reject the host's differing-mission snapshot",
+        );
+    assert!(
+        matches!(
+            error,
+            robin_engine::engine::SnapshotRestoreError::FastGridLengthMismatch {
+                component: robin_engine::engine::SnapshotGridComponent::Lines,
+                ..
+            }
+        ),
+        "pre-fix adoption must fail with FastGridLengthMismatch, got {error:?}"
+    );
+}
+
 /// H40: a campaign client rejoining mid-campaign is launched with a stale
 /// forced `--mission` (`H01_Lin_VL` / Lincoln) while the host is mid-mission
 /// on a later map (`S01_Not_VL` / Nottingham). The client must accept the

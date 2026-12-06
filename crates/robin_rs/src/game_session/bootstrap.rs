@@ -1290,7 +1290,6 @@ struct HeadlessLoadStage {
     host: Host,
     game: Game,
     resources: MissionEngineResources,
-    mission_idx: usize,
 }
 
 impl HeadlessLoadStage {
@@ -1338,7 +1337,7 @@ impl HeadlessLoadStage {
             setup_exit.is_none(),
             "fatal headless multiplayer setup cannot return a menu outcome"
         );
-        let (mission_idx, location) = if let Some(host_mission) = host.transport.mission_id() {
+        let location = if let Some(host_mission) = host.transport.mission_id() {
             if host_mission != mission_id
                 && let Err(error) = super::ensure_shipping_mission(
                     args,
@@ -1354,9 +1353,9 @@ impl HeadlessLoadStage {
             }
             let idx =
                 campaign_client_mission_idx(campaign, profiles, mission_idx, Some(host_mission));
-            (idx, campaign.missions[idx].profile(profiles).location)
+            campaign.missions[idx].profile(profiles).location
         } else {
-            (mission_idx, location)
+            location
         };
         let mut game = Game::new(location);
         game.global_options = args.config.global_options.clone();
@@ -1365,7 +1364,6 @@ impl HeadlessLoadStage {
             host,
             game,
             resources,
-            mission_idx,
         })
     }
 
