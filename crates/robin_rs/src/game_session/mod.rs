@@ -71,7 +71,7 @@ pub fn setup_mission_audio_for_tool(
         .expect("tool mission audio preparation failed");
 }
 
-#[cfg(feature = "multiplayer")]
+#[cfg(all(feature = "multiplayer", not(target_arch = "wasm32")))]
 pub(crate) use bootstrap::campaign_client_mission_idx;
 use bootstrap::{
     HeadlessBuildOutcome, HeadlessMissionBuilder, InteractiveBuildOutcome,
@@ -105,7 +105,7 @@ use mouse_input::{
     handle_sherwood_campaign_map_overlay, handle_sherwood_hud_buttons,
     request_sherwood_trading_panel, sherwood_trading_access,
 };
-#[cfg(feature = "multiplayer")]
+#[cfg(all(feature = "multiplayer", not(target_arch = "wasm32")))]
 pub(crate) use multiplayer::accepts_welcomed_mission;
 use multiplayer::{drain_mission_network, setup_multiplayer_session};
 pub use render::RenderContext;

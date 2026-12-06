@@ -217,6 +217,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn game_identity_claim_verifies_under_the_advertised_endpoint_id() {
         let key = secret_key_from_seed([0x11; 32]);
         let claim = b"domain separated matchmaking claim";
