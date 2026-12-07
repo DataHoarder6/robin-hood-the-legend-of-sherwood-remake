@@ -1899,9 +1899,7 @@ pub(super) async fn setup_multiplayer_session(
 // the stand-in only rejects multiplayer requests.
 #[cfg(feature = "multiplayer")]
 #[path = "multiplayer/session_setup.rs"]
-mod session_setup;
-#[cfg(feature = "multiplayer")]
-pub(crate) use session_setup::accepts_welcomed_mission;
+pub(crate) mod session_setup;
 #[cfg(not(feature = "multiplayer"))]
 #[path = "multiplayer/session_setup_disabled.rs"]
 mod session_setup;

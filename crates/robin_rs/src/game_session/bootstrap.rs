@@ -912,7 +912,7 @@ impl InteractiveLoadStage {
         // mission. Build that mission's assets so the host snapshot restores
         // cleanly instead of aborting at MissionMismatch/FastGridLengthMismatch.
         let mission_idx = campaign_client_mission_idx(
-            &campaign,
+            campaign,
             profiles,
             mission_idx,
             host.transport.mission_id(),

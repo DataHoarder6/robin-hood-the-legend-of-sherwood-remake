@@ -2664,11 +2664,19 @@ fn mid_campaign_rejoin_adopts_host_mission_and_reaches_admitted_running_frame() 
     // Client session setup accepts the host's differing mission for a campaign
     // client (and continues to reject stale non-campaign joins).
     assert!(
-        crate::game_session::accepts_welcomed_mission(true, "S01_Not_VL", "H01_Lin_VL"),
+        crate::game_session::multiplayer::session_setup::accepts_welcomed_mission(
+            true,
+            "S01_Not_VL",
+            "H01_Lin_VL"
+        ),
         "a campaign client must accept the host's Welcome mission instead of aborting at MissionMismatch"
     );
     assert!(
-        !crate::game_session::accepts_welcomed_mission(false, "S01_Not_VL", "H01_Lin_VL"),
+        !crate::game_session::multiplayer::session_setup::accepts_welcomed_mission(
+            false,
+            "S01_Not_VL",
+            "H01_Lin_VL"
+        ),
         "a non-campaign client must still reject a differing host mission"
     );
 
@@ -2733,12 +2741,13 @@ fn mid_campaign_rejoin_adopts_host_mission_and_reaches_admitted_running_frame() 
 
     // Pre-engine mission selection on the rejoining client: adopt the host's
     // mission index on `campaign` BEFORE constructing `LevelAssets` and `Engine`.
-    let (adopted_idx, adopted_location) = crate::game_session::adopt_campaign_client_mission(
-        &mut campaign,
-        &profiles,
-        lincoln_idx,
-        Some("S01_Not_VL"),
-    );
+    let (adopted_idx, adopted_location) =
+        crate::game_session::bootstrap::adopt_campaign_client_mission(
+            &mut campaign,
+            &profiles,
+            lincoln_idx,
+            Some("S01_Not_VL"),
+        );
     assert_eq!(
         adopted_idx, nottingham_idx,
         "the rejoining client adopts the host's Nottingham mission index"

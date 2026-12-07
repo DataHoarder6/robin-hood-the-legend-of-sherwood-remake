@@ -1,6 +1,6 @@
 //! Game session: mission selection loop and the per-mission game loop.
 
-mod bootstrap;
+pub(crate) mod bootstrap;
 mod debriefing;
 mod dispatch;
 mod error;
@@ -18,7 +18,7 @@ mod live_gameplay;
 mod loading_progress;
 mod modal_state;
 mod mouse_input;
-mod multiplayer;
+pub(crate) mod multiplayer;
 pub(crate) mod remote_cursor;
 /// The voluntary bug report's game-state half. Desktop-only, like the bundle
 /// writer it drains: every surface that queues a report (`/bug`, the pause-menu
@@ -71,8 +71,6 @@ pub fn setup_mission_audio_for_tool(
         .expect("tool mission audio preparation failed");
 }
 
-#[cfg(all(feature = "multiplayer", not(target_arch = "wasm32")))]
-pub(crate) use bootstrap::adopt_campaign_client_mission;
 use bootstrap::{
     HeadlessBuildOutcome, HeadlessMissionBuilder, InteractiveBuildOutcome,
     InteractiveMissionBuilder, MultiplayerSetupFailurePolicy,
@@ -105,8 +103,6 @@ use mouse_input::{
     handle_sherwood_campaign_map_overlay, handle_sherwood_hud_buttons,
     request_sherwood_trading_panel, sherwood_trading_access,
 };
-#[cfg(all(feature = "multiplayer", not(target_arch = "wasm32")))]
-pub(crate) use multiplayer::accepts_welcomed_mission;
 use multiplayer::{drain_mission_network, setup_multiplayer_session};
 pub use render::RenderContext;
 use render::{
