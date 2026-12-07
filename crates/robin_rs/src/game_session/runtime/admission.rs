@@ -67,6 +67,8 @@ impl MultiplayerAdmission {
                 },
             ) if frame == waiting_frame && start_epoch_ms == waiting_epoch => *self,
 
+            // Cached BeginSim resend after the barrier already opened.
+            (MultiplayerAdmission::Running, MultiplayerAdmissionEvent::BeginSim { .. }) => *self,
             (
                 MultiplayerAdmission::Running | MultiplayerAdmission::WaitingForStart { .. },
                 MultiplayerAdmissionEvent::HostResynchronizing { frame },

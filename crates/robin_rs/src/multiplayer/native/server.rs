@@ -1212,6 +1212,13 @@ pub(super) fn finish_seat_connections(context: &ServerContext, seats: &[u8]) {
     } else {
         start_epoch_ms
     };
+    // Mirror announce_begin_sim: the host local session must also receive the
+    // BeginSim (HQ-return reset can leave host in HostWaitingForBegin while the
+    // barrier is already cached-begun).
+    let _ = context.incoming_tx.send(NetEvent::BeginSim {
+        frame: begin_frame,
+        start_epoch_ms: begin_start_epoch_ms,
+    });
     for writer in writers {
         server_dispatch::queue_cached_begin(context, &writer, begin_frame, begin_start_epoch_ms);
     }
