@@ -2039,12 +2039,17 @@ pub(super) fn apply_authenticated_peer_message(
             try_publish_event(context, NetEvent::CoopPauseAck { seat, ack }, "peer")?;
         }
         NetMsg::ReadyToSim { frame } => {
-            let begin = {
+            let (begin, cached) = {
                 let mut p = context.peers.lock();
                 let ceiling = p.readiness.peer_ready_ceiling();
                 p.sessions
                     .record_ready(seat.0, session_generation, frame, ceiling)?;
-                maybe_begin_sim_locked(&mut p, elapsed_ms(context))
+                let begin = maybe_begin_sim_locked(&mut p, elapsed_ms(context));
+                let cached = match &begin {
+                    Ok(None) => p.readiness.begun,
+                    _ => None,
+                };
+                (begin, cached)
             };
             let begin = match begin {
                 Ok(begin) => begin,
@@ -2054,6 +2059,14 @@ pub(super) fn apply_authenticated_peer_message(
                 }
             };
             announce_begin_sim(context, begin);
+            if let Some((frame, start_epoch_ms)) = cached {
+                // Barrier already begun (stale/cached): mirror BeginSim to host
+                // so a replacement mission cannot strand host in HostWaitingForBegin.
+                let _ = context.incoming_tx.send(NetEvent::BeginSim {
+                    frame,
+                    start_epoch_ms,
+                });
+            }
             // `maybe_begin_sim_locked` either releases the barrier or evicts
             // the seats that never became ready.
             publish_session_seats(context);

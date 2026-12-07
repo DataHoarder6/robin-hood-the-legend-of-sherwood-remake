@@ -3295,3 +3295,93 @@ fn peer_budget_is_released_with_its_seat() {
         "a reclaimed seat starts with a full budget again, got {admitted}"
     );
 }
+
+/// HQ return (snapshot transition commit) must deliver a fresh BeginSim to the
+/// host as well as the peer for the replacement mission. Regression: the
+/// cached/fresh begin path delivered to peer writers but the host missed it,
+/// leaving host host_waiting_for_begin while peer reached waiting_for_start.
+#[test]
+fn hq_return_replacement_mission_delivers_begin_sim_to_host_and_peer() {
+    let (context, host_rx) = dispatch_test_context();
+    let id = robin_engine::multiplayer::SnapshotTransitionId {
+        session_id: robin_engine::multiplayer::MultiplayerSessionId([4; 32]),
+        sequence: 9,
+    };
+    // Mission 1: one peer ready, host ready -> barrier releases.
+    let (peer1_tx, mut peer1_rx) = unbounded_channel();
+    {
+        let mut peers = context.peers.lock();
+        let claim = peers
+            .sessions
+            .claim_seat(PeerOwner::Native([1; 32]), "peer1", peer1_tx)
+            .unwrap();
+        peers.sessions.connect_sim_seat(1);
+        peers.readiness.host_frame = Some(0);
+        peers
+            .sessions
+            .record_ready(1, claim.generation, 0, None)
+            .unwrap();
+    }
+    super::retry_begin_sim(&context);
+    let host_begin1 = host_rx
+        .try_recv()
+        .expect("host must receive mission 1 BeginSim");
+    assert!(matches!(host_begin1, NetEvent::BeginSim { frame: 0, .. }));
+    let peer_begin1 = peer1_rx
+        .try_recv()
+        .expect("peer must receive mission 1 BeginSim");
+    assert!(matches!(peer_begin1, NetMsg::BeginSim { frame: 0, .. }));
+
+    // HQ return / replacement mission: snapshot transition commits.
+    {
+        let mut peers = context.peers.lock();
+        peers.transitions.begin(PendingSnapshotTransition {
+            id,
+            payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
+                mission_id: 7,
+                save_bytes: vec![1, 2, 3],
+            },
+            awaiting: HashSet::from([1]),
+            answered: HashSet::new(),
+            started_ms: 0,
+            deadline_ms: u64::MAX,
+        });
+        peers.transitions.acknowledge(PlayerId(1), id).unwrap();
+        let committed = take_committed_snapshot_transition(&mut peers);
+        assert!(committed.is_some(), "transition must be committed");
+    }
+
+    // Mission 2: peer reconnects with fresh writer and becomes ready.
+    let (peer1_tx2, mut peer1_rx2) = unbounded_channel();
+    let generation2 = {
+        let mut peers = context.peers.lock();
+        let claim = peers
+            .sessions
+            .claim_seat(PeerOwner::Native([1; 32]), "peer1", peer1_tx2)
+            .unwrap();
+        peers.sessions.connect_sim_seat(1);
+        claim.generation
+    };
+    // Host sends ReadyToSim for mission 2.
+    {
+        let mut peers = context.peers.lock();
+        peers.readiness.host_frame = Some(0);
+    }
+    // Peer sends ReadyToSim.
+    super::dispatch_server_peer_message(
+        &context,
+        PlayerId(1),
+        generation2,
+        NetMsg::ReadyToSim { frame: 0 },
+    )
+    .unwrap();
+
+    let host_begin2 = host_rx
+        .try_recv()
+        .expect("host must receive mission 2 BeginSim (asymmetry bug)");
+    assert!(matches!(host_begin2, NetEvent::BeginSim { frame: 0, .. }));
+    let peer_begin2 = peer1_rx2
+        .try_recv()
+        .expect("peer must receive mission 2 BeginSim");
+    assert!(matches!(peer_begin2, NetMsg::BeginSim { frame: 0, .. }));
+}
