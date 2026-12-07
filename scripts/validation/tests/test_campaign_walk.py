@@ -349,6 +349,31 @@ class MidCampaignRejoinTest(unittest.TestCase):
         run = self.run_with_facts(mission=2, guest_frame=None)
         self.assertFalse(run.due(self.fault()))
 
+    def test_walk_does_not_end_a_fresh_mission_before_cursors_align(self):
+        # H40: the rejoin fault only fires once cursors align mid-mission
+        # (walk_last_idx != index, no presentation, cursors_aligned). The walk
+        # must not end the mission at frame 0 while the guest is still ahead of
+        # the rebuild, or it consumes the only window the fault has.
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        facts = campaign_facts(current_mission=2, sherwood_mission_idx=0)
+        host = state(facts, frame=0)
+        guest = state(None, frame=31, multiplayer={
+            "admission": "running", "desync_count": 0, "begin_sim_frame": 0})
+        run.latest = {0: host, 1: guest}
+        run.peers = [types.SimpleNamespace(seat=0, alive=lambda: True),
+                     types.SimpleNamespace(seat=1, alive=lambda: True)]
+        run.terminal_pending = []
+        run.walk_last_idx = 1
+        step = {"action": "end_mission", "result": "won"}
+        # Guest still ahead from the previous mission: not ready to end.
+        self.assertFalse(run.walk_decision_ready(host, step),
+                         "misaligned cursors must not let the walk end the mission")
+        # Aligned, no page, live mission: the walk may end it (and the fault
+        # had its chance on the same aligned tick).
+        run.latest[1] = state(None, frame=0, multiplayer={
+            "admission": "running", "desync_count": 0, "begin_sim_frame": 0})
+        self.assertTrue(run.walk_decision_ready(host, step))
+
     def test_rejoin_records_the_live_index_before_the_drop(self):
         run = self.run_with_facts(mission=4)
         peer = types.SimpleNamespace(

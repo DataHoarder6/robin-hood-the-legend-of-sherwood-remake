@@ -2242,6 +2242,11 @@ class ScenarioRun:
         look like a mission that could be ended, so acting then would end a
         mission that has not started. A decision is ready when a page is up, a
         choice is awaiting, or a *new* mission index is running (HQ excluded).
+
+        An end_mission step also waits for aligned cursors: a rejoin fault (H40)
+        is staged by the live mission index and may only fire once cursors align
+        mid-mission, and ending at frame 0 while the guest is still ahead of the
+        rebuild would consume that window before the fault ever becomes due.
         """
         # An accepted press retains a local decision until the game publishes
         # it (the same bound a terminal row uses). Re-stepping inside that
@@ -2253,8 +2258,17 @@ class ScenarioRun:
             return True
         campaign = state.get("campaign") or {}
         index = campaign.get("current_mission")
-        return (isinstance(index, int) and index != campaign_hq_index(campaign)
-                and index != self.walk_last_idx)
+        ready = (isinstance(index, int) and index != campaign_hq_index(campaign)
+                 and index != self.walk_last_idx)
+        if not ready:
+            return False
+        # Let mission-index faults (rejoin) fire on the first aligned tick.
+        # The gate only applies when the run tracks live peers; unit stubs that
+        # construct a bare ScenarioRun keep the structural index check only.
+        if step["action"] == "end_mission":
+            if getattr(self, "peers", None):
+                return self.cursors_aligned(max_skew=1)
+        return True
 
     def walk_act(self, state, step, host):
         """Issue the one HTTP request the current decision calls for."""
