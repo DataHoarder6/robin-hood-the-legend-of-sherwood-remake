@@ -488,6 +488,13 @@ pub(super) fn take_committed_snapshot_transition(
 )> {
     let id = peers.transitions.take_completed()?;
     let senders = peers.sessions.detach_all_writers_with_seats();
+    // HQ return / replacement mission: the committed transition replaces the
+    // mission, so the old ready barrier is stale. Without this reset the next
+    // ReadyToSim finds begun already set and maybe_begin_sim_locked returns
+    // Wait (no fresh announce_begin_sim to host/peers). Mirrors the reset in
+    // drop_all_peers_for_snapshot, but keeps seats/owners so reconnect works.
+    peers.readiness.reset();
+    peers.sessions.clear_ready();
     Some((id, senders))
 }
 

@@ -1646,6 +1646,100 @@ fn snapshot_transition_waits_for_every_current_peer() {
 }
 
 #[test]
+fn snapshot_transition_commit_resets_readiness_for_next_mission() {
+    let session_id = robin_engine::multiplayer::MultiplayerSessionId([4; 32]);
+    let id = robin_engine::multiplayer::SnapshotTransitionId {
+        session_id,
+        sequence: 2,
+    };
+    let mut peers = ServerPeers::new(3);
+    let mut generations = HashMap::new();
+    for seat in [1u8, 2] {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let claim = peers
+            .sessions
+            .claim_seat(PeerOwner::Native([seat; 32]), "test peer", sender)
+            .unwrap();
+        assert_eq!(claim.seat, seat);
+        peers.sessions.connect_sim_seat(seat);
+        generations.insert(seat, claim.generation);
+    }
+
+    // Mission 1: both peers ready, host ready -> barrier releases.
+    peers.readiness.host_frame = Some(0);
+    for seat in [1u8, 2] {
+        peers
+            .sessions
+            .record_ready(seat, generations[&seat], 0)
+            .unwrap();
+    }
+    let begin = super::maybe_begin_sim_locked(&mut peers, 1_000).unwrap();
+    let (begin_frame, start_epoch_ms, senders) = begin.expect("mission 1 should begin");
+    assert_eq!(begin_frame, 0);
+    assert!(start_epoch_ms > 0);
+    assert_eq!(senders.len(), 2);
+    assert!(peers.readiness.begun.is_some());
+
+    // HQ return / replacement mission: snapshot transition commits.
+    peers.transitions.begin(PendingSnapshotTransition {
+        id,
+        payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
+            mission_id: 7,
+            save_bytes: vec![1, 2, 3],
+        },
+        awaiting: HashSet::from([1, 2]),
+        answered: HashSet::new(),
+        started_ms: 0,
+        deadline_ms: u64::MAX,
+    });
+    peers.transitions.acknowledge(PlayerId(1), id).unwrap();
+    peers.transitions.acknowledge(PlayerId(2), id).unwrap();
+    let (committed_id, detached) =
+        take_committed_snapshot_transition(&mut peers).expect("all peers acknowledged");
+    assert_eq!(committed_id, id);
+    assert_eq!(detached.len(), 2);
+
+    // After commit the barrier must be reset for the replacement mission.
+    assert!(
+        peers.readiness.begun.is_none(),
+        "stale begun blocks next mission announce_begin_sim"
+    );
+    assert!(
+        peers.readiness.host_frame.is_none(),
+        "host frame must be re-announced for new mission"
+    );
+    assert!(
+        peers
+            .sessions
+            .readiness()
+            .all(|(_in_sim, _attached, ready)| ready.is_none()),
+        "stale ready flags must not leak into next mission"
+    );
+
+    // Mission 2: peers reconnect (fresh writers) and host sends ReadyToSim again.
+    let mut generations2 = HashMap::new();
+    for seat in [1u8, 2] {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let claim = peers
+            .sessions
+            .claim_seat(PeerOwner::Native([seat; 32]), "test peer", sender)
+            .unwrap();
+        generations2.insert(claim.seat, claim.generation);
+        peers.sessions.connect_sim_seat(claim.seat);
+        peers
+            .sessions
+            .record_ready(claim.seat, claim.generation, 0)
+            .unwrap();
+    }
+    peers.readiness.host_frame = Some(0);
+    let begin2 = super::maybe_begin_sim_locked(&mut peers, 2_000).unwrap();
+    let (frame2, epoch2, senders2) = begin2.expect("mission 2 must produce fresh begin");
+    assert_eq!(frame2, 0);
+    assert!(epoch2 > 0);
+    assert_eq!(senders2.len(), 2);
+}
+
+#[test]
 fn disconnected_transition_peer_must_ack_again_after_reconnect() {
     let id = robin_engine::multiplayer::SnapshotTransitionId {
         session_id: robin_engine::multiplayer::MultiplayerSessionId([6; 32]),
