@@ -539,7 +539,7 @@ fn prepared_transition_suppresses_new_and_cached_simulation_barriers() {
 /// stable epoch.
 #[test]
 fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
-    let (context, _events) = dispatch_test_context();
+    let (context, mut events) = dispatch_test_context();
     let owner = PeerOwner::Native([21; 32]);
     let (old_writer, _old_rx) = writer_pair();
     let first = {
@@ -602,6 +602,21 @@ fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
         epoch >= earliest && epoch <= latest,
         "the one cached BeginSim carries a single freshly computed epoch {epoch}, \
          expected within [{earliest}, {latest}]"
+    );
+
+    let host_begins = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            NetEvent::BeginSim {
+                frame,
+                start_epoch_ms,
+            } => Some((frame, start_epoch_ms)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        host_begins,
+        vec![(frame, epoch)],
+        "host must also receive the cached BeginSim mirrored on handshake reopen (H40)"
     );
 }
 

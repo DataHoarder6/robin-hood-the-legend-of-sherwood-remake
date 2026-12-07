@@ -1589,6 +1589,15 @@ pub(super) fn prepare_peer_session(
                 } else {
                     start_epoch_ms
                 };
+                // Mirror cached BeginSim to host too: a reconnecting/replacement
+                // peer can receive the cached barrier on handshake while the host
+                // is still waiting (H40). The host admission machine tolerates
+                // a duplicate BeginSim while Running (admission.rs), so this
+                // mirror cannot double-begin the host.
+                let _ = context.incoming_tx.send(NetEvent::BeginSim {
+                    frame: begin_frame,
+                    start_epoch_ms: begin_start_epoch_ms,
+                });
                 writer
                     .try_send(NetMsg::BeginSim {
                         frame: begin_frame,
