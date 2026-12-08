@@ -1734,4 +1734,114 @@ mod operation_outcome_tests {
         assert!(!next.restart_requested());
         assert!(next.restore().is_none());
     }
+
+    /// Every file under a save root, recursively: a campaign slot write may
+    /// create `Profile_NNN/` and its index, not only one payload.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_root_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return files;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files.extend(save_root_files(&path));
+            } else {
+                files.push(path);
+            }
+        }
+        files
+    }
+
+    /// Run one save request as `seat` and report the outcome, the registered
+    /// slot count and every file left under the save root.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_save_request(
+        request: SaveLoadRequest,
+        directory: &std::path::Path,
+        seat: robin_engine::player_command::PlayerId,
+    ) -> (OperationOutcome, usize, Vec<std::path::PathBuf>) {
+        let (mut callbacks, mut host, mut engine, assets, mut game, profiles) =
+            diagnostic_callback_fixture(directory);
+        host.transport.test_local_seat(seat);
+        callbacks.queue_operation(request);
+        let outcome = pollster::block_on(perform_pending_save_load(
+            &mut host,
+            &mut game,
+            &mut callbacks,
+            &mut engine,
+            &assets,
+            &profiles,
+            None,
+        ));
+        let files = save_root_files(std::path::Path::new(
+            callbacks.save_manager.save_directory(),
+        ));
+        (outcome, callbacks.save_manager.count(), files)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn guest_requests() -> [SaveLoadRequest; 4] {
+        [
+            SaveLoadRequest::Continue { mission_id: 17 },
+            SaveLoadRequest::Save {
+                slot: None,
+                mission_id: 17,
+            },
+            SaveLoadRequest::QuickSave { mission_id: 17 },
+            SaveLoadRequest::Sherwood { mission_id: 17 },
+        ]
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn request_label(request: &SaveLoadRequest) -> &'static str {
+        match request {
+            SaveLoadRequest::Continue { .. } => "Continue",
+            SaveLoadRequest::Save { .. } => "Save",
+            SaveLoadRequest::QuickSave { .. } => "QuickSave",
+            SaveLoadRequest::Sherwood { .. } => "Sherwood",
+            _ => "other",
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn guest_seat_writes_no_campaign_slot() {
+        for request in guest_requests() {
+            let directory = tempfile::tempdir().unwrap();
+            let label = request_label(&request);
+            let (outcome, count, files) = run_save_request(
+                request,
+                directory.path(),
+                robin_engine::player_command::PlayerId(1),
+            );
+            assert!(outcome.processed(), "guest {label} was not processed");
+            assert_eq!(
+                count, 0,
+                "guest {label} registered a campaign slot; files: {files:?}"
+            );
+            assert!(
+                files.is_empty(),
+                "guest {label} wrote campaign slot files: {files:?}"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn host_seat_writes_the_campaign_slot() {
+        for request in guest_requests() {
+            let directory = tempfile::tempdir().unwrap();
+            let label = request_label(&request);
+            let (outcome, count, files) = run_save_request(
+                request,
+                directory.path(),
+                robin_engine::player_command::PlayerId::HOST,
+            );
+            assert!(outcome.processed(), "host {label} was not processed");
+            assert_eq!(count, 1, "host {label} wrote no slot; files: {files:?}");
+            assert!(!files.is_empty(), "host {label} left no save file behind");
+        }
+    }
 }

@@ -5,6 +5,7 @@ use super::{
     SaveBannerKind, SaveLoadEvent, SaveLoadRequest, begin_multiplayer_snapshot_transition,
     current_mission_id, replay_save_written_event,
 };
+use crate::game_session::save_authority::{SlotWrite, campaign_slot_writable};
 use crate::save_file::special_slots;
 use crate::savegame::{SaveGameManager, SpecialSlot};
 use robin_engine::{engine as engine_api, game_operation::GameCode, profiles::ProfileManager};
@@ -97,7 +98,7 @@ pub(super) async fn execute(
             }
         }
         SaveLoadRequest::Restart => {
-            if !crate::game_session::save_authority::campaign_slot_writable(host) {
+            if !campaign_slot_writable(host, SlotWrite::Restart) {
                 return outcome;
             }
             let campaign = engine.campaign();
@@ -148,28 +149,20 @@ pub(super) async fn execute(
             }
         }
         SaveLoadRequest::Continue { mission_id } => {
-            if host.transport.net().is_some()
-                && engine.sim_config().coop.campaign
-                && host.transport.local_seat() != robin_engine::player_command::PlayerId::HOST
-            {
-                // A campaign belongs to its host: a guest seat keeps no copy,
-                // so returning to this install can never resume a forked run.
-                tracing::info!(
+            if campaign_slot_writable(host, SlotWrite::Continue) {
+                if let Err(err) = save_manager.write_continue_save(
+                    host,
+                    game,
+                    engine,
                     mission_id,
-                    "campaign guest leaves the campaign slot to the host"
-                );
-            } else if let Err(err) = save_manager.write_continue_save(
-                host,
-                game,
-                engine,
-                mission_id,
-                Some(profiles),
-                thumb_ref,
-            ) {
-                tracing::error!("Continue save failed: {err:#}");
-                outcome.banner = Some(SaveBannerKind::SaveFailed);
-            } else {
-                event = replay_save_written_event(engine, host, game);
+                    Some(profiles),
+                    thumb_ref,
+                ) {
+                    tracing::error!("Continue save failed: {err:#}");
+                    outcome.banner = Some(SaveBannerKind::SaveFailed);
+                } else {
+                    event = replay_save_written_event(engine, host, game);
+                }
             }
         }
         SaveLoadRequest::QuickSave { mission_id } => {
@@ -234,6 +227,9 @@ pub(super) async fn execute(
             }
         }
         SaveLoadRequest::Sherwood { mission_id } => {
+            if !campaign_slot_writable(host, SlotWrite::Sherwood) {
+                return outcome;
+            }
             match save_manager.write_sherwood_save(
                 host,
                 game,
@@ -288,41 +284,46 @@ fn execute_save(
             return outcome;
         }
     };
-    if host.transport.net().is_some()
-        && (!engine.sim_config().coop.campaign
-            || host.transport.local_seat() != robin_engine::player_command::PlayerId::HOST)
-    {
-        let target = slot
-            .map(persistence::DiagnosticTarget::Existing)
-            .unwrap_or(persistence::DiagnosticTarget::New("Multiplayer diagnostic"));
-        match persistence::diagnostic(
-            target,
-            save_manager,
-            host,
-            game,
-            engine,
-            mission_id,
-            profiles,
-            thumb_ref,
-        ) {
-            Ok(idx) => {
-                outcome.banner = Some(SaveBannerKind::Saved);
-                tracing::info!(
-                    slot = idx,
-                    mission_id,
-                    "multiplayer diagnostic save written locally"
-                );
-            }
-            Err(persistence::DiagnosticFailure::Allocation(error)) => {
-                tracing::error!("Multiplayer diagnostic draft failed: {error:#}");
-                outcome.banner = Some(SaveBannerKind::SaveFailed);
-            }
-            Err(persistence::DiagnosticFailure::Publication(error)) => {
-                tracing::error!("Multiplayer diagnostic save failed: {error:#}");
-                outcome.banner = Some(SaveBannerKind::SaveFailed);
-            }
+    if host.transport.net().is_some() {
+        if !campaign_slot_writable(host, SlotWrite::Save) {
+            // A guest writes no campaign-shaped snapshot, not even a
+            // diagnostic: any full save under `Profile_NNN/` is loadable
+            // offline as a forked campaign whatever its label says.
+            return outcome;
         }
-        return outcome;
+        if !engine.sim_config().coop.campaign {
+            let target = slot
+                .map(persistence::DiagnosticTarget::Existing)
+                .unwrap_or(persistence::DiagnosticTarget::New("Multiplayer diagnostic"));
+            match persistence::diagnostic(
+                target,
+                save_manager,
+                host,
+                game,
+                engine,
+                mission_id,
+                profiles,
+                thumb_ref,
+            ) {
+                Ok(idx) => {
+                    outcome.banner = Some(SaveBannerKind::Saved);
+                    tracing::info!(
+                        slot = idx,
+                        mission_id,
+                        "multiplayer diagnostic save written locally"
+                    );
+                }
+                Err(persistence::DiagnosticFailure::Allocation(error)) => {
+                    tracing::error!("Multiplayer diagnostic draft failed: {error:#}");
+                    outcome.banner = Some(SaveBannerKind::SaveFailed);
+                }
+                Err(persistence::DiagnosticFailure::Publication(error)) => {
+                    tracing::error!("Multiplayer diagnostic save failed: {error:#}");
+                    outcome.banner = Some(SaveBannerKind::SaveFailed);
+                }
+            }
+            return outcome;
+        }
     }
     // `slot = None` ⇒ auto Continue-save.
     // `slot = Some(idx)` ⇒ player-chosen slot.
@@ -397,38 +398,42 @@ fn execute_quick_save(
     } = world;
     let mut outcome = OperationOutcome::NO_EVENT;
     let mut event = None;
-    if host.transport.net().is_some()
-        && (!engine.sim_config().coop.campaign
-            || host.transport.local_seat() != robin_engine::player_command::PlayerId::HOST)
-    {
-        match persistence::diagnostic(
-            persistence::DiagnosticTarget::New("Multiplayer quick diagnostic"),
-            save_manager,
-            host,
-            game,
-            engine,
-            mission_id,
-            profiles,
-            thumb_ref,
-        ) {
-            Ok(idx) => {
-                outcome.banner = Some(SaveBannerKind::Saved);
-                tracing::info!(
-                    slot = idx,
-                    mission_id,
-                    "multiplayer quick-save captured as a local diagnostic"
-                );
-            }
-            Err(persistence::DiagnosticFailure::Allocation(error)) => {
-                tracing::error!("Multiplayer quick diagnostic draft failed: {error:#}");
-                outcome.banner = Some(SaveBannerKind::SaveFailed);
-            }
-            Err(persistence::DiagnosticFailure::Publication(error)) => {
-                tracing::error!("Multiplayer quick diagnostic failed: {error:#}");
-                outcome.banner = Some(SaveBannerKind::SaveFailed);
-            }
+    if host.transport.net().is_some() {
+        if !campaign_slot_writable(host, SlotWrite::QuickSave) {
+            // Same rule as the manual save: a guest keeps no
+            // `Profile_NNN/` snapshot a later launch could resume.
+            return outcome;
         }
-        return outcome;
+        if !engine.sim_config().coop.campaign {
+            match persistence::diagnostic(
+                persistence::DiagnosticTarget::New("Multiplayer quick diagnostic"),
+                save_manager,
+                host,
+                game,
+                engine,
+                mission_id,
+                profiles,
+                thumb_ref,
+            ) {
+                Ok(idx) => {
+                    outcome.banner = Some(SaveBannerKind::Saved);
+                    tracing::info!(
+                        slot = idx,
+                        mission_id,
+                        "multiplayer quick-save captured as a local diagnostic"
+                    );
+                }
+                Err(persistence::DiagnosticFailure::Allocation(error)) => {
+                    tracing::error!("Multiplayer quick diagnostic draft failed: {error:#}");
+                    outcome.banner = Some(SaveBannerKind::SaveFailed);
+                }
+                Err(persistence::DiagnosticFailure::Publication(error)) => {
+                    tracing::error!("Multiplayer quick diagnostic failed: {error:#}");
+                    outcome.banner = Some(SaveBannerKind::SaveFailed);
+                }
+            }
+            return outcome;
+        }
     }
     match save_manager.write_quick_save_and_continue(
         host,
@@ -548,6 +553,7 @@ async fn execute_load(
         let mirror = completion.mirrors_continue().then(|| save.save().clone());
         let applied = load::apply(save, engine, host, game, assets)?;
         if let Some(mirror) = mirror
+            && campaign_slot_writable(host, SlotWrite::LoadContinueMirror)
             && let Err(error) = save_manager.write_loaded_continue_background(
                 mirror,
                 profiles,

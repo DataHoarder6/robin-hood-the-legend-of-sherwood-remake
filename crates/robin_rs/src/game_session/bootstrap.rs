@@ -265,7 +265,10 @@ impl MissionBootstrap {
         if !playing_back
             && !self.game.is_sherwood
             && args.config.capture.map_output.is_none()
-            && super::save_authority::campaign_slot_writable(&self.host)
+            && super::save_authority::campaign_slot_writable(
+                &self.host,
+                super::save_authority::SlotWrite::BootstrapRestart,
+            )
         {
             let campaign = self.loaded.engine.campaign();
             let mission_id = current_mission_id(campaign, &self.loaded.assets.profile_manager);
