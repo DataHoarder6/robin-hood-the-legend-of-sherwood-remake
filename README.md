@@ -219,16 +219,12 @@ The runtime Worker stores only wasm builds under `/wasm/`, indexed by the same
 
 The dedicated datadir Worker stores only the Demo closures. Its objects are served `immutable`, so every native datadir format
 is a separate generation directory, and so is any rebuild that changes bytes.
-The current generation (format 18, AVIF web images) is:
-
-    /datadirs/demo-leicester/v18/v18-web-opus-q80.rhdata.zst
-    /datadirs/demo-leicester/v18/robinhood-web-content.json
-    /datadirs/demo-leicester/v18/missions/*.rhmission.zst
-    /datadirs/demo-leicester/v18/rhs/*.rhmission.zst
-    /datadirs/demo-leicester/v18/terrain/*.rhmission.zst
-    /datadirs/demo-leicester/v18/audio/*.rhmission.zst
-    /datadirs/demo-leicester/v18/audio/assets/*.opus
-    /datadirs/demo-leicester/v18/audio/bundles/*.bin
+`DEMO_ROOT` (`wasm-www/scripts/verify-datadir-corpus.mjs`) is the current
+generation directory, `DEMO_PATH` its datadir object, and
+`SHIPPING_DATADIR_VERSION` (`crates/robin_assets/src/shipping_datadir/codec.rs`)
+the format it holds. Beside those sit `robinhood-web-content.json` and the
+`missions/`, `rhs/`, `terrain/` and `audio/` closures (`audio/assets/*.opus`,
+`audio/bundles/*.bin`).
 
 Earlier generations stay published byte-for-byte because older wasm builds and
 replay links pin them. They are listed with their digests in
@@ -272,8 +268,8 @@ window):
     scripts/build_web_shipping_datadir.sh \
         datadirs/demo_leicester_ecoste /tmp/robin-web-shipping
 
-Publish the generated `Data/datadir.bin` as
-`/datadirs/demo-leicester/v18/v18-web-opus-q80.rhdata.zst`, preserving its generated
+Publish the generated `Data/datadir.bin` as `DEMO_PATH`
+(`wasm-www/scripts/verify-datadir-corpus.mjs`), preserving its generated
 `Data/robinhood-web-content.json`, `Data/missions/`, `Data/rhs/`,
 `Data/terrain/`, and `Data/audio/` closure beside it
 (`node wasm-www/scripts/assemble-datadir-corpus.mjs --update PRIOR_CORPUS
@@ -416,7 +412,6 @@ Logging verbosity is controlled by `RUST_LOG` (`info`, `debug`,
 - `--whatsup` — show the AI debug overlay
 - `--goldeneye` — NPCs cannot see the player (debug cheat)
 - `--no-default-loose` — ignore the default mission-lost condition
-- `--record-default-key-config` — record the current shortcut config as default
 - `--check-sound-data` — validate cached sound data during startup
 - `--record <file.rhrec.jsonl>` — record a replay of this session
 - `--replay <file.rhrec.jsonl>` — replay a previously recorded session
@@ -427,8 +422,9 @@ Logging verbosity is controlled by `RUST_LOG` (`info`, `debug`,
 - `--custom-mission <zip>` — mount a vanilla custom-mission archive for a
   direct `--mission` launch
 - `--view-cones` — render every NPC's view cone continuously
-- `--rollback-check` / `--no-rollback-check` — per-frame rewind + replay
-  desync detector (on by default in debug builds)
+- `--rollback-check=false` — disable the per-frame rewind + replay desync
+  detector (on by default; it does not run during replay playback, on wasm, or
+  in multiplayer)
 
 ### Developer tools
 
@@ -436,7 +432,7 @@ The native release packages include four command-line [modding tools](docs/slop/
 alongside the game executable: `cpf_to_json`, `encode_mod_sprites`, `disasm_scb`,
 and `dump_res`. Build them with `cargo build -p robin_modding_tools --bins`.
 
-Other examples, built on demand with `cargo run --example <name>`:
+Other examples, built on demand with `cargo run -p robin_app --example <name>`:
 
     run_script        — run a mission script headlessly
     count_quads       — render diagnostics

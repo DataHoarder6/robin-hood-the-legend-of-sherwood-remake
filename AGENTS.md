@@ -57,8 +57,10 @@
 ## Running the game and its tools
 
 - `README.md` has the binary, the dev game-data directory (`ROBINHOOD_DATA_DIR`)
-  and the wasm workflow. Developer tools are `robin_rs` examples: `cargo run -p
-  robin_rs --example <name>`.
+  and the wasm workflow. Developer tools are Cargo examples in
+  `crates/robin_app/examples/` and `crates/robin_assets/examples/`: run one with
+  `cargo run -p robin_app --example run_script` (or `-p robin_assets` for its
+  examples).
 - `docs/PLAY.md` maps playing: stable tag versus dev worktree, which machine
   runs which, the build-host wake path, the laptop store-path copy, the Windows
   tunnel, and the version check before a session.
