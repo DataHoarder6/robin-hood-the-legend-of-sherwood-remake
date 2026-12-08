@@ -606,17 +606,65 @@ fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
 
     let host_begins = std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {
-            NetEvent::BeginSim {
-                frame,
-                start_epoch_ms,
-            } => Some((frame, start_epoch_ms)),
+            NetEvent::BeginSim { frame, .. } => Some(frame),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        host_begins.is_empty(),
+        "a seat rejoin is not a host generation: the running host must not be sent the \
+         replacement's barrier {host_begins:?}"
+    );
+}
+
+/// H40: the killed guest reclaims its seat mid-mission as an `ActiveReplacement`
+/// while the host is already running on its own barrier. The replacement's join
+/// barrier is shifted to the frozen snapshot frame and carries a fresh epoch;
+/// it belongs to that seat alone. Delivering it to the host would present a
+/// second generation to a session that never reset its admission.
+#[test]
+fn mid_generation_replacement_does_not_rebegin_the_running_host() {
+    let (context, mut events) = dispatch_test_context();
+    let owner = PeerOwner::Native([24; 32]);
+    let (first_writer, _first_rx) = unbounded_channel();
+    let first = {
+        let mut peers = context.peers.lock();
+        let claim = peers
+            .sessions
+            .claim_seat(owner, "peer", first_writer)
+            .unwrap();
+        peers.sessions.connect_sim_seat(claim.seat);
+        peers.readiness.host_frame = Some(0);
+        claim
+    };
+    {
+        let mut peers = context.peers.lock();
+        peers.readiness.begun = Some((0, 500));
+    }
+    *context
+        .initial_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((1, vec![1, 2, 3]));
+
+    let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer").unwrap();
+    assert_eq!(claim.kind, super::SeatClaimKind::ActiveReplacement);
+    assert_eq!(claim.seat, first.seat);
+    let begins = std::iter::from_fn(|| writer.try_recv().ok())
+        .filter_map(|message| match message {
+            NetMsg::BeginSim { frame, .. } => Some(frame),
             _ => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        host_begins,
-        vec![(frame, epoch)],
-        "host must also receive the cached BeginSim mirrored on handshake reopen (H40)"
+        begins,
+        vec![1],
+        "the replacement seat still gets its snapshot-shifted join barrier"
+    );
+    assert!(
+        events
+            .try_iter()
+            .all(|event| !matches!(event, NetEvent::BeginSim { .. })),
+        "the running host must not receive the replacement's join barrier"
     );
 }
 

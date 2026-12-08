@@ -1219,13 +1219,12 @@ pub(super) fn finish_seat_connections(context: &ServerContext, seats: &[u8]) {
     } else {
         start_epoch_ms
     };
-    // Mirror announce_begin_sim: the host local session must also receive the
-    // BeginSim (HQ-return reset can leave host in HostWaitingForBegin while the
-    // barrier is already cached-begun).
-    let _ = context.incoming_tx.send(NetEvent::BeginSim {
-        frame: begin_frame,
-        start_epoch_ms: begin_start_epoch_ms,
-    });
+    // The cached barrier belongs to the current generation, and this path runs
+    // because a seat rejoined it. The host already opened that barrier (or is
+    // waiting on a newer one after a resync, whose readiness reset re-announces
+    // through `announce_begin_sim`), so the join barrier goes to the joining
+    // seat only: a second generation handed to a running host is an ordering
+    // violation, not a recovery.
     for writer in writers {
         server_dispatch::queue_cached_begin(context, &writer, begin_frame, begin_start_epoch_ms);
     }
@@ -1589,15 +1588,10 @@ pub(super) fn prepare_peer_session(
                 } else {
                     start_epoch_ms
                 };
-                // Mirror cached BeginSim to host too: a reconnecting/replacement
-                // peer can receive the cached barrier on handshake while the host
-                // is still waiting (H40). The host admission machine tolerates
-                // a duplicate BeginSim while Running (admission.rs), so this
-                // mirror cannot double-begin the host.
-                let _ = context.incoming_tx.send(NetEvent::BeginSim {
-                    frame: begin_frame,
-                    start_epoch_ms: begin_start_epoch_ms,
-                });
+                // The host is not a joining seat: it keeps the generation it
+                // already opened. Only `announce_begin_sim` releases a host
+                // barrier, and it does so after the readiness reset that starts
+                // the generation, never from a seat-join path.
                 writer
                     .try_send(NetMsg::BeginSim {
                         frame: begin_frame,
@@ -2048,17 +2042,12 @@ pub(super) fn apply_authenticated_peer_message(
             try_publish_event(context, NetEvent::CoopPauseAck { seat, ack }, "peer")?;
         }
         NetMsg::ReadyToSim { frame } => {
-            let (begin, cached) = {
+            let begin = {
                 let mut p = context.peers.lock();
                 let ceiling = p.readiness.peer_ready_ceiling();
                 p.sessions
                     .record_ready(seat.0, session_generation, frame, ceiling)?;
-                let begin = maybe_begin_sim_locked(&mut p, elapsed_ms(context));
-                let cached = match &begin {
-                    Ok(None) => p.readiness.begun,
-                    _ => None,
-                };
-                (begin, cached)
+                maybe_begin_sim_locked(&mut p, elapsed_ms(context))
             };
             let begin = match begin {
                 Ok(begin) => begin,
@@ -2067,15 +2056,11 @@ pub(super) fn apply_authenticated_peer_message(
                     return Err(error);
                 }
             };
+            // A seat that becomes ready inside a begun barrier gets no second
+            // barrier, and the host gets nothing either: the host is released
+            // only by `announce_begin_sim` when this generation's barrier is
+            // first committed.
             announce_begin_sim(context, begin);
-            if let Some((frame, start_epoch_ms)) = cached {
-                // Barrier already begun (stale/cached): mirror BeginSim to host
-                // so a replacement mission cannot strand host in HostWaitingForBegin.
-                let _ = context.incoming_tx.send(NetEvent::BeginSim {
-                    frame,
-                    start_epoch_ms,
-                });
-            }
             // `maybe_begin_sim_locked` either releases the barrier or evicts
             // the seats that never became ready.
             publish_session_seats(context);

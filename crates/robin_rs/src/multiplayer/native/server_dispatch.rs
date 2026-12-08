@@ -183,26 +183,15 @@ pub(super) async fn run_server_outgoing_pump(
                 );
             }
             NetOutbound::ReadyToSim { frame } => {
-                let (begin, cached) = {
+                let begin = {
                     let mut p = context.peers.lock();
                     p.readiness.host_frame = Some(frame);
-                    let begin = maybe_begin_sim_locked(&mut p, super::elapsed_ms(&context))?;
-                    let cached = if begin.is_none() {
-                        p.readiness.begun
-                    } else {
-                        None
-                    };
-                    (begin, cached)
+                    maybe_begin_sim_locked(&mut p, super::elapsed_ms(&context))?
                 };
                 super::connect_all_provisional_seats(&context);
+                // The host's readiness can only commit this generation's
+                // barrier; a barrier it already opened is not re-sent to it.
                 announce_begin_sim(&context, begin);
-                if let Some((frame, start_epoch_ms)) = cached {
-                    // Mirror cached BeginSim to host (barrier already begun).
-                    let _ = context.incoming_tx.send(NetEvent::BeginSim {
-                        frame,
-                        start_epoch_ms,
-                    });
-                }
             }
             NetOutbound::ModalProposal { .. } => {
                 tracing::error!("multiplayer host attempted to send a client-only modal proposal");
