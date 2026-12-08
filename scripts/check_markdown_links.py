@@ -6,6 +6,16 @@ checked. A link is local when it has no URI scheme and no query string; its
 path (with the fragment removed) must exist relative to the linking file, or
 at the repository root when it starts with `/`. External links, mail links,
 same-file anchors and query endpoints are not this checker's business.
+
+Backticked tokens are checked too when they claim to be repository paths: the
+token must start at a tracked top-level entry, name a file (an extension on
+its last segment) and carry no glob or placeholder. A trailing `:line[,line-
+line]` citation and a `#fragment` are stripped first. Anything else in code
+spans (commands, flags, crate names, generated or external paths) is left
+alone, and a path git ignores is not expected in the checkout. This runs for
+the files named on the command line (the maintained docs a landing touches);
+the argument-less whole-tree audit keeps its sweep of bracketed links over
+retained historical and vendor docs.
 """
 from __future__ import annotations
 
@@ -25,6 +35,39 @@ REFERENCE = re.compile(r"^ {0,3}\[([^\^\]]+)\]:\s*(<[^>]*>|\S+)(?:\s+[\"'(].*)?$
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 INLINE_CODE = re.compile(r"`[^`]*`")
+CODE_SPAN = re.compile(r"`([^`]+)`")
+# A path citation may end in a line reference (`foo.rs:12`, `foo.rs:12,40-44`)
+# or an anchor; neither is part of the path.
+CITATION = re.compile(r"(?::\d[\d,\-]*)?(?:#.*)?$")
+# `<name>`, `{a,b}`, `*` and `...` mark a pattern, not a path.
+PLACEHOLDER = re.compile(r"[*?<>{}]|\.\.\.|\$\{")
+
+
+def tracked_top_level() -> set[str]:
+    output = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True)
+    return {line.split("/", 1)[0] for line in output.splitlines() if line}
+
+
+def is_repo_path(token: str, top_level: set[str]) -> str | None:
+    """Return the repository-relative path a backticked token claims, if any."""
+    token = token.strip()
+    if not token or any(char.isspace() for char in token):
+        return None
+    if (
+        token.startswith(("/", "~"))
+        or SCHEME.match(token)
+        or PLACEHOLDER.search(token)
+    ):
+        return None
+    path = CITATION.sub("", token)
+    if "/" not in path:
+        return None
+    head, _, tail = path.rpartition("/")
+    if not head or not tail or "." not in tail:
+        return None
+    if path.split("/", 1)[0] not in top_level:
+        return None
+    return path
 
 
 def tracked_markdown() -> list[str]:
@@ -47,8 +90,16 @@ def local_target(raw: str) -> str | None:
     return path or None  # a same-file anchor needs no file check
 
 
-def check_file(relative: str) -> list[str]:
+def check_file(
+    relative: str, top_level: set[str], check_backticked: bool
+) -> list[str]:
     text = (ROOT / relative).read_text(encoding="utf-8", errors="replace")
+    return check_text(relative, text, top_level, check_backticked)
+
+
+def check_text(
+    relative: str, text: str, top_level: set[str], check_backticked: bool
+) -> list[str]:
     errors: list[str] = []
     references: list[tuple[int, str]] = []
     fence: str | None = None
@@ -64,6 +115,9 @@ def check_file(relative: str) -> list[str]:
             continue
         if fence is not None:
             continue
+        if check_backticked:
+            for span in CODE_SPAN.findall(line):
+                errors.extend(check_backtick(relative, lineno, span, top_level))
         code_free = INLINE_CODE.sub("", line)
 
         definition = REFERENCE.match(code_free)
@@ -94,17 +148,44 @@ def check_target(relative: str, lineno: int, raw: str) -> list[str]:
     return []
 
 
+_IGNORED: dict[str, bool] = {}
+
+
+def is_ignored(path: str) -> bool:
+    if path not in _IGNORED:
+        _IGNORED[path] = (
+            subprocess.run(
+                ["git", "check-ignore", "-q", "--", path],
+                cwd=ROOT,
+                check=False,
+            ).returncode
+            == 0
+        )
+    return _IGNORED[path]
+
+
+def check_backtick(
+    relative: str, lineno: int, token: str, top_level: set[str]
+) -> list[str]:
+    path = is_repo_path(token, top_level)
+    if path is None or (ROOT / path).exists() or is_ignored(path):
+        return []
+    return [f"{relative}:{lineno}: missing backticked path {token.strip()!r}"]
+
+
 def main(argv: list[str] | None = None) -> int:
     # Paths are supplied by the landing gate: it checks the Markdown files a
     # change touches, not the retained historical/vendor docs that already
     # carry known rot. With no arguments this audits the whole tree.
     files = list(argv) if argv else tracked_markdown()
+    top_level = tracked_top_level()
+    check_backticked = bool(argv)
     errors: list[str] = []
     for relative in files:
         if not (ROOT / relative).is_file():
             errors.append(f"{relative}: not a file in this checkout")
             continue
-        errors.extend(check_file(relative))
+        errors.extend(check_file(relative, top_level, check_backticked))
     if errors:
         for error in errors:
             print(error)
