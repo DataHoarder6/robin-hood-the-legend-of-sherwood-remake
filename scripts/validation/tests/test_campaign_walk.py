@@ -2045,6 +2045,8 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
             run.last_frame = 18
             run.last_presented = 0.0
             run.dismissals, run.post_terminal_dismissals = 6, 1
+            run.hq_dismissals = 0
+            run.hq_dismissals = 0
             run.terminal_page_seen = True
             run.events = types.SimpleNamespace(event=mock.Mock())
             return run
@@ -2057,6 +2059,28 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
         self.assertEqual(run.dismissals, 0)
         self.assertEqual(dismiss.call_count, 2)
 
+    def test_a_campaign_hq_still_dismisses_a_story_popup_within_a_budget(self):
+        run = self.make_run(campaign=True)
+        # Returning to the HQ leaves the map on screen with a synchronized
+        # story popup that holds frame 0 until every seat acknowledges it.
+        run.latest[0]["campaign"] = campaign_facts(current_mission=0)
+        run.post_terminal_dismissals = 2
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+            run.keep_moving()
+        self.assertEqual(dismiss.call_count, 2)
+        self.assertEqual(run.hq_dismissals, 1)
+
+    def test_a_campaign_hq_stops_after_its_dismissal_budget(self):
+        run = self.make_run(campaign=True)
+        run.latest[0]["campaign"] = campaign_facts(current_mission=0)
+        run.post_terminal_dismissals = 2
+        run.hq_dismissals = suite.HQ_DISMISSAL_BUDGET
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+            run.keep_moving()
+        dismiss.assert_not_called()
+
     def test_a_non_campaign_row_still_stops_after_two_post_terminal_dismissals(self):
         run = self.make_run(campaign=False)
         run.post_terminal_dismissals = 2
@@ -2064,6 +2088,27 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
                 mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
             run.keep_moving()
         self.assertEqual(run.dismissals, 6)
+        dismiss.assert_not_called()
+
+    def test_the_hq_still_dismisses_a_story_popup_within_a_budget(self):
+        run = self.make_run(campaign=True)
+        run.latest[0]["campaign"] = campaign_facts(current_mission=0, awaiting_choice=True)
+        run.post_terminal_dismissals = 2
+        run.hq_dismissals = 0
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+            run.keep_moving()
+        self.assertEqual(dismiss.call_count, 2)
+        self.assertEqual(run.hq_dismissals, 1)
+
+    def test_the_hq_stops_dismissing_after_its_budget(self):
+        run = self.make_run(campaign=True)
+        run.latest[0]["campaign"] = campaign_facts(current_mission=0, awaiting_choice=True)
+        run.post_terminal_dismissals = 2
+        run.hq_dismissals = suite.HQ_DISMISSAL_BUDGET
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+            run.keep_moving()
         dismiss.assert_not_called()
 
 

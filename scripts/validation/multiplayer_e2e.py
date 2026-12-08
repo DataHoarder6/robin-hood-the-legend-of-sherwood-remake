@@ -123,6 +123,15 @@ SESSION_DEADLINE_S = max(BARRIER_DEADLINE_S,
 # story scroll: the driver presses Return on the real window again.
 SURFACE_RETRY_S = 4
 MAX_DISMISSALS = 8
+# Presses allowed on the campaign HQ map after the terminal page cleared. A
+# mission entry can leave a synchronized story popup holding frame 0 until
+# every seat acknowledges it; the map itself is not to be peppered with Return.
+HQ_DISMISSAL_BUDGET = 4
+# Bounded story-popup dismissals on the campaign HQ map, where a mission entry
+# can leave a synchronized PopupText holding frame 0 until every seat
+# acknowledges it. Once the budget is spent, a further Return would be plain
+# map input and the row stops dismissing.
+HQ_DISMISSAL_BUDGET = 4
 DEFAULT_BUDGET_S = 600
 BOOT_S = 120
 
@@ -1628,6 +1637,8 @@ class ScenarioRun:
         self.last_presented = time.monotonic()
         self.dismissals = 0
         self.post_terminal_dismissals = 0
+        self.hq_dismissals = 0
+        self.hq_dismissals = 0
         self.terminal_page_seen = False
         self.pages_seen = set()
         self.debriefing_pages_seen = set()
@@ -1738,8 +1749,17 @@ class ScenarioRun:
             # dismissal budget above.
             campaign = (self.latest.get(0) or {}).get("campaign") or {}
             at_hq = campaign.get("current_mission") == campaign_hq_index(campaign)
-            if not self.expanded.get("campaign") or at_hq:
+            if not self.expanded.get("campaign"):
                 return
+            if at_hq:
+                # The HQ is not only a map: entering a mission can leave a
+                # synchronized story popup holding frame 0 until every seat
+                # acknowledges it, exactly like a mission scroll. Spend a
+                # bounded budget on those dismissals; once it is gone, a
+                # further Return would be plain map input, so stop.
+                if self.hq_dismissals >= HQ_DISMISSAL_BUDGET:
+                    return
+                self.hq_dismissals += 1
         multiplayer = (self.latest.get(0) or {}).get("multiplayer") or {}
         if multiplayer.get("admission") not in RUNNING_PHASES:
             return
@@ -1762,6 +1782,7 @@ class ScenarioRun:
             self.post_terminal_dismissals += 1
             if self.post_terminal_dismissals == 2:
                 self.dismissals = 0
+                self.hq_dismissals = 0
         self.last_presented = time.monotonic()
         windows = []
         for peer in self.peers:
