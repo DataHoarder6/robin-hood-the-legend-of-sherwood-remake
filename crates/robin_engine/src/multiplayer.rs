@@ -1087,6 +1087,11 @@ pub struct NetChannels {
     /// Byte budget shared with the event sender; released as events leave the
     /// transport and deferred queues.
     event_bytes: Arc<EventByteBudget>,
+    /// Commands produced while gameplay input was disabled in a window
+    /// where they stay meaningful (a synchronized start), held in order
+    /// until admission opens them again.
+    deferred_inputs: Mutex<std::collections::VecDeque<PlayerCommand>>,
+    defer_inputs: AtomicBool,
 }
 
 impl NetChannels {
@@ -1141,6 +1146,8 @@ impl NetChannels {
                 command_worker_closed: AtomicBool::new(false),
                 gameplay_input_enabled: AtomicBool::new(true),
                 event_bytes,
+                deferred_inputs: Mutex::new(std::collections::VecDeque::new()),
+                defer_inputs: AtomicBool::new(false),
             },
             in_tx,
             out_rx,
@@ -1398,15 +1405,56 @@ impl NetChannels {
     }
 
     /// Admission controls gameplay input independently of chat and readiness.
+    ///
+    /// Re-enabling flushes commands held by [`Self::set_defer_inputs`], in
+    /// the order they were produced.
     pub fn set_gameplay_input_enabled(&self, enabled: bool) {
         self.gameplay_input_enabled
             .store(enabled, Ordering::Relaxed);
+        if !enabled {
+            return;
+        }
+        let deferred = {
+            let mut queue = self
+                .deferred_inputs
+                .lock()
+                .expect("multiplayer deferred input queue poisoned");
+            std::mem::take(&mut *queue)
+        };
+        let origin_frame = self.frame_cursor.load(Ordering::Relaxed);
+        for command in deferred {
+            if let Err(error) = self.send_required(NetOutbound::Input {
+                origin_frame,
+                command,
+            }) {
+                tracing::warn!(%error, "deferred multiplayer input could not be sent");
+                break;
+            }
+        }
+    }
+
+    /// Hold commands produced while gameplay input is disabled instead of
+    /// dropping them. Only a synchronized start sets this: the window whose
+    /// commands are still meaningful once admission opens. Recovery from a
+    /// diverged timeline must leave it off, so stale commands are never
+    /// replayed into a replacement session.
+    pub fn set_defer_inputs(&self, defer: bool) {
+        self.defer_inputs.store(defer, Ordering::Relaxed);
     }
 
     /// Push a locally-produced [`PlayerCommand`] onto the wire.
     pub fn send_input(&self, cmd: PlayerCommand) -> Result<(), String> {
         if !self.gameplay_input_enabled.load(Ordering::Relaxed) {
-            tracing::debug!("ignoring local gameplay input while multiplayer admission is pending");
+            if self.defer_inputs.load(Ordering::Relaxed) {
+                self.deferred_inputs
+                    .lock()
+                    .expect("multiplayer deferred input queue poisoned")
+                    .push_back(cmd);
+            } else {
+                tracing::debug!(
+                    "ignoring local gameplay input while multiplayer admission is pending"
+                );
+            }
             return Ok(());
         }
         let origin_frame = self.frame_cursor.load(Ordering::Relaxed);
@@ -1944,6 +1992,52 @@ mod tests {
             channels.try_recv_event(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn inputs_posted_before_the_start_gate_are_sent_once_admission_opens() {
+        use super::*;
+        let (channels, _incoming, outgoing, _, _) = NetChannels::new();
+        channels.set_defer_inputs(true);
+        channels.set_gameplay_input_enabled(false);
+        channels
+            .send_input(PlayerCommand::QuitMissionRequested)
+            .unwrap();
+        assert!(
+            outgoing.try_recv().is_err(),
+            "a command posted while the synchronized start is pending is held, not sent"
+        );
+        channels.set_defer_inputs(false);
+        channels.set_gameplay_input_enabled(true);
+        match outgoing
+            .try_recv()
+            .expect("the held command is sent when admission opens")
+        {
+            NetOutbound::Input {
+                origin_frame,
+                command,
+            } => {
+                assert_eq!(origin_frame, 0);
+                assert!(matches!(command, PlayerCommand::QuitMissionRequested));
+            }
+            _ => panic!("wrong outbound"),
+        }
+    }
+
+    #[test]
+    fn inputs_posted_during_recovery_are_not_replayed_after_it() {
+        use super::*;
+        let (channels, _incoming, outgoing, _, _) = NetChannels::new();
+        channels.set_defer_inputs(false);
+        channels.set_gameplay_input_enabled(false);
+        channels
+            .send_input(PlayerCommand::QuitMissionRequested)
+            .unwrap();
+        channels.set_gameplay_input_enabled(true);
+        assert!(
+            outgoing.try_recv().is_err(),
+            "a command from a diverged timeline is never replayed into the replacement"
+        );
     }
 
     #[test]

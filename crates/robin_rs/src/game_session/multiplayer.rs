@@ -1745,6 +1745,14 @@ pub(super) fn drain_mission_network(
                 .hold_story_clock(frame, crate::window::process_uptime_ms());
         }
         drain.pause_simulation |= story_pending;
+        // A synchronized start holds the simulation, not the player's
+        // intent: the Sherwood HUD is interactive while the start gate
+        // opens, so commands posted in that window are held and sent the
+        // moment admission opens. Reconnects keep dropping them instead.
+        net.set_defer_inputs(matches!(
+            timeline.multiplayer().admission(),
+            super::runtime::MultiplayerAdmission::WaitingForStart { .. }
+        ));
         net.set_gameplay_input_enabled(!admission_pause && !host.transport.reconnecting());
     }
 
