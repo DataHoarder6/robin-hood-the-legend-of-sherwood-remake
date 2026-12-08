@@ -209,10 +209,14 @@ impl HeadlessMission {
             if args.config.cli.replay_upgrade_capture {
                 let view = self.runtime.world.ingress();
                 let mut input = frame.authoritative_input();
+                // The upgrade capture materializes the host decisions an old
+                // recording omitted, so it regenerates speech boundaries
+                // exactly as a live sound-capable host would.
                 super::tick::reconstruct_live_sound_boundary(
                     &view.manager.engine,
                     view.assets,
                     &mut input,
+                    true,
                 );
                 frame.adopt_authoritative_input(input);
             }

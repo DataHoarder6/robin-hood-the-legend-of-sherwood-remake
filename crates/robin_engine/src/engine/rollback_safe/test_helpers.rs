@@ -98,6 +98,18 @@ impl Engine {
         self.inner.test_set_frame_counter(frame);
     }
 
+    /// Seed one pending speech request so rollback sound-boundary regressions
+    /// can observe whether a reconstruction resolves it.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn test_push_pending_exclamation(&mut self, pending: crate::sound::PendingExclamation) {
+        self.inner
+            .feedback
+            .sound_sim
+            .pending_exclamations
+            .push(pending);
+    }
+
     #[cfg(feature = "test-helpers")]
     #[doc(hidden)]
     pub fn test_set_diplomacy(

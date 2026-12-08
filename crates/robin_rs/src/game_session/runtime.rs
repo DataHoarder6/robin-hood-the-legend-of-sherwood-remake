@@ -1067,6 +1067,7 @@ impl TimelineRuntime {
                 &mut self.lifecycle.pending_external_facts.sound_boundary,
                 &manager.engine,
                 assets,
+                host.audio.sound.is_ready(),
             );
         }
         Ok(result)
@@ -1768,11 +1769,17 @@ fn transition_phase(phase: &mut MissionPhase, expected: MissionPhase, next: Miss
     *phase = next;
 }
 impl MissionFrame {
-    pub(super) fn refresh_live_sound_boundary(&mut self, engine: &Engine, assets: &LevelAssets) {
+    pub(super) fn refresh_live_sound_boundary(
+        &mut self,
+        engine: &Engine,
+        assets: &LevelAssets,
+        resolves_live_sound: bool,
+    ) {
         super::tick::refresh_live_sound_boundary(
             &mut self.external_facts.sound_boundary,
             engine,
             assets,
+            resolves_live_sound,
         );
     }
 }

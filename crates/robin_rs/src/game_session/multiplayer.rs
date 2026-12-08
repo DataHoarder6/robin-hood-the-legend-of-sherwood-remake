@@ -1322,6 +1322,10 @@ impl NetDrain<'_> {
         let network = &mut *self.network;
         let assets = &*self.assets;
         let rewind_buffer = &mut *self.rewind_buffer;
+        // Whether the live driver resolves pending speech into sound
+        // boundaries at all. Without a mixer it never queues one, so the
+        // reconstruction below must not invent one either.
+        let resolves_live_sound = host.audio.sound.is_ready();
         let mut late_inputs = std::mem::take(&mut self.late_inputs);
         // H38/H41: a replicated command can arrive one frame late while another
         // input for the same target frame is still a pending future input (it
@@ -1422,6 +1426,7 @@ impl NetDrain<'_> {
                 earliest,
                 late_input_count,
                 &mut reconstructed_stories,
+                resolves_live_sound,
             ) {
                 telemetry.total = rollback_start.elapsed();
                 tracing::info!(
@@ -1448,7 +1453,12 @@ impl NetDrain<'_> {
                     assets,
                     effective_frame,
                     |engine, frame| {
-                        super::tick::reconstruct_live_sound_boundary(engine, assets, frame)
+                        super::tick::reconstruct_live_sound_boundary(
+                            engine,
+                            assets,
+                            frame,
+                            resolves_live_sound,
+                        )
                     },
                     |frame, output| {
                         collect_reconstructed_stories(frame, output, &mut reconstructed_stories);
@@ -1804,6 +1814,7 @@ fn rewind_from_recent_timeline_history(
     start_frame: u32,
     late_input_count: usize,
     reconstructed_stories: &mut Vec<(u32, Vec<robin_engine::player_command::ModalKind>)>,
+    resolves_live_sound: bool,
 ) -> Option<(Engine, MultiplayerRollbackTelemetry)> {
     let restore_start = web_time::Instant::now();
     let mut snapshot = rewind_buffer.restore_recent(assets, start_frame, RestorePolicy::Exact)?;
@@ -1829,7 +1840,12 @@ fn rewind_from_recent_timeline_history(
         let boundary = snapshot.frame;
         let (replayed_frame, corrected) =
             rewind_buffer.reconstruct_frame(&mut snapshot, assets, |engine, frame| {
-                super::tick::reconstruct_live_sound_boundary(engine, assets, frame)
+                super::tick::reconstruct_live_sound_boundary(
+                    engine,
+                    assets,
+                    frame,
+                    resolves_live_sound,
+                )
             })?;
         corrected_frames.push(corrected);
         replay_command_lookup +=
@@ -3432,9 +3448,17 @@ mod tests {
             }
             assert!(rewind.splice_late_input(0, quit));
             let corrected = if dense_checkpoint {
-                rewind_from_recent_timeline_history(3, &assets, &mut rewind, 0, 1, &mut Vec::new())
-                    .unwrap()
-                    .0
+                rewind_from_recent_timeline_history(
+                    3,
+                    &assets,
+                    &mut rewind,
+                    0,
+                    1,
+                    &mut Vec::new(),
+                    true,
+                )
+                .unwrap()
+                .0
             } else {
                 rewind.clear_recent_checkpoints();
                 rewind
@@ -3443,7 +3467,7 @@ mod tests {
                         3,
                         |engine, frame| {
                             super::super::tick::reconstruct_live_sound_boundary(
-                                engine, &assets, frame,
+                                engine, &assets, frame, true,
                             )
                         },
                         |_, _| {},
@@ -3620,9 +3644,17 @@ mod tests {
                 rewind.clear_recent_checkpoints();
             }
             let corrected = if dense_checkpoint {
-                rewind_from_recent_timeline_history(2, &assets, &mut rewind, 0, 1, &mut Vec::new())
-                    .unwrap()
-                    .0
+                rewind_from_recent_timeline_history(
+                    2,
+                    &assets,
+                    &mut rewind,
+                    0,
+                    1,
+                    &mut Vec::new(),
+                    true,
+                )
+                .unwrap()
+                .0
             } else {
                 rewind
                     .rewind_to_corrected_observe(
@@ -3630,7 +3662,7 @@ mod tests {
                         2,
                         |engine, frame| {
                             super::super::tick::reconstruct_live_sound_boundary(
-                                engine, &assets, frame,
+                                engine, &assets, frame, true,
                             )
                         },
                         |_, _| {},
@@ -3682,7 +3714,8 @@ mod tests {
                         &mut rewind,
                         1,
                         1,
-                        &mut Vec::new()
+                        &mut Vec::new(),
+                        true,
                     )
                     .is_none()
                 );
@@ -3694,7 +3727,7 @@ mod tests {
                             &assets,
                             3,
                             |engine, frame| super::super::tick::reconstruct_live_sound_boundary(
-                                engine, &assets, frame
+                                engine, &assets, frame, true,
                             ),
                             |_, _| {}
                         )

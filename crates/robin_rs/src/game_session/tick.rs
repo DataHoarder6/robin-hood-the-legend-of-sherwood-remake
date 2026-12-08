@@ -135,39 +135,60 @@ fn resolve_audio_boundary(
 
 /// A network correction invalidates a live mixer boundary sampled from the
 /// abandoned state. Recorded replay boundaries retain their original authority.
+///
+/// `resolves_live_sound` is the live driver's own capability
+/// ([`SoundManager::is_ready`](crate::sound::SoundManager::is_ready)): a process
+/// without a mixer never resolves pending speech, so a correction there must
+/// drop the stale resolutions instead of minting new ones from the queue.
 pub(super) fn refresh_live_sound_boundary(
     boundary: &mut Option<engine_api::SoundBoundary>,
     engine: &engine_api::Engine,
     assets: &engine_api::LevelAssets,
+    resolves_live_sound: bool,
 ) {
     if let Some(boundary) = boundary
         && matches!(boundary.policy, engine_api::SoundBoundaryPolicy::Live)
     {
-        *boundary = resolve_pending_speech(
-            &engine.sound_sim().pending_exclamations,
-            assets.audio.speech_timing_catalog(),
-        )
-        .unwrap_or_else(|| engine_api::SoundBoundary::live(Vec::new()));
+        let refreshed = resolves_live_sound.then(|| {
+            resolve_pending_speech(
+                &engine.sound_sim().pending_exclamations,
+                assets.audio.speech_timing_catalog(),
+            )
+        });
+        *boundary = refreshed
+            .flatten()
+            .unwrap_or_else(|| engine_api::SoundBoundary::live(Vec::new()));
     }
 }
 
 /// Historical live boundaries must be resampled even if the old prediction had
 /// no speech: corrected commands can introduce a new pending request.
+///
+/// `resolves_live_sound` is the live driver's own capability
+/// ([`SoundManager::is_ready`](crate::sound::SoundManager::is_ready)): a process
+/// without a mixer never mints a boundary, so reconstruction must not invent
+/// one from the pending queue either. Resolving speech that the host left
+/// pending would mutate hashed sound state on the replayed seat alone.
 pub(super) fn reconstruct_live_sound_boundary(
     engine: &engine_api::Engine,
     assets: &engine_api::LevelAssets,
     frame: &mut engine_api::SimulationFrameInput,
+    resolves_live_sound: bool,
 ) {
-    if frame
+    let regenerable = frame
         .external_facts
         .sound_boundary
         .as_ref()
-        .is_none_or(|boundary| matches!(boundary.policy, engine_api::SoundBoundaryPolicy::Live))
-    {
-        frame.external_facts.sound_boundary = resolve_pending_speech(
-            &engine.sound_sim().pending_exclamations,
-            assets.audio.speech_timing_catalog(),
-        );
+        .is_none_or(|boundary| matches!(boundary.policy, engine_api::SoundBoundaryPolicy::Live));
+    if regenerable {
+        frame.external_facts.sound_boundary = resolves_live_sound
+            .then(|| {
+                resolve_pending_speech(
+                    &engine.sound_sim().pending_exclamations,
+                    assets.audio.speech_timing_catalog(),
+                )
+            })
+            .flatten();
     }
 }
 
@@ -1551,7 +1572,7 @@ mod tests {
     use crate::rewind::RewindBuffer;
     use robin_engine::campaign::Campaign;
     use robin_engine::replay::{
-        REPLAY_SCHEMA_VERSION, ReplayFile, ReplayFrame, ReplayHeader, ReplayPlayer,
+        REPLAY_SCHEMA_VERSION, ReplayFile, ReplayFrame, ReplayHeader, ReplayPlayer, state_hash,
     };
     use std::collections::BTreeMap;
 
@@ -1633,11 +1654,26 @@ mod tests {
             duration_frames: 25,
         };
         let mut live = Some(engine_api::SoundBoundary::live(vec![stale.clone()]));
-        refresh_live_sound_boundary(&mut live, &manager.engine, &assets);
+        refresh_live_sound_boundary(&mut live, &manager.engine, &assets, true);
         assert!(live.unwrap().resolutions.is_empty());
         let mut recorded = Some(engine_api::SoundBoundary::replay(vec![stale]));
-        refresh_live_sound_boundary(&mut recorded, &manager.engine, &assets);
+        refresh_live_sound_boundary(&mut recorded, &manager.engine, &assets, true);
         assert_eq!(recorded.unwrap().resolutions.len(), 1);
+    }
+
+    /// A correction on a seat whose live driver has no mixer must drop the
+    /// stale boundary rather than resolve the pending queue: the host never
+    /// resolves it, and the replayed seat would otherwise move a request from
+    /// pending to playing alone.
+    #[test]
+    fn network_correction_without_live_sound_never_resolves_pending_speech() {
+        let (assets, engine) = pending_speech_fixture();
+        let mut boundary = Some(engine_api::SoundBoundary::live(Vec::new()));
+        refresh_live_sound_boundary(&mut boundary, &engine, &assets, false);
+        assert!(boundary.unwrap().resolutions.is_empty());
+        let mut boundary = Some(engine_api::SoundBoundary::live(Vec::new()));
+        refresh_live_sound_boundary(&mut boundary, &engine, &assets, true);
+        assert_eq!(boundary.unwrap().resolutions.len(), 1);
     }
 
     #[test]
@@ -1660,7 +1696,7 @@ mod tests {
                 duration_frames: 25,
             },
         ]));
-        reconstruct_live_sound_boundary(&manager.engine, &assets, &mut frame);
+        reconstruct_live_sound_boundary(&manager.engine, &assets, &mut frame, true);
         assert!(frame.external_facts.sound_boundary.is_none());
         assert_eq!(serde_json::to_value(&frame.commands).unwrap(), commands);
     }
@@ -1705,6 +1741,81 @@ mod tests {
             vec![141, 142]
         );
         assert!(boundary.resolutions.iter().all(|r| r.duration_frames == 25));
+    }
+
+    /// One engine holding a pending speech request plus the timing metadata
+    /// that resolves it, shared by the reconstruction policy regressions.
+    fn pending_speech_fixture() -> (engine_api::LevelAssets, engine_api::Engine) {
+        use robin_engine::sound::{ExclamationGroup, PendingExclamation};
+        let (mut assets, manager, _, _, _, _) = stepping_fixture(None);
+        assets
+            .audio
+            .publish_timing(
+                Default::default(),
+                std::sync::Arc::new(engine_api::SpeechTimingCatalog {
+                    groups: [(
+                        0x5742_001e,
+                        engine_api::SpeechTimingGroup {
+                            gaps: 0,
+                            variants: vec![engine_api::SpeechTimingVariant {
+                                sample_identity: "fixture.wav".into(),
+                                duration_frames: Some(25),
+                            }],
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                }),
+                Default::default(),
+            )
+            .expect("publish speech timing");
+        let mut engine = manager.engine;
+        engine.test_push_pending_exclamation(PendingExclamation {
+            actor_id: 141,
+            exclamation_id: 30,
+            profile_id: 0x5742_0000,
+            group: ExclamationGroup::Civilian,
+            variant: 0,
+        });
+        (assets, engine)
+    }
+
+    /// A host without a mixer never turns pending speech into a sound
+    /// boundary. Rollback reconstruction must reproduce that: resolving it
+    /// there would mutate hashed sound state on the replayed seat alone and
+    /// desync it from the host forever.
+    #[test]
+    fn rollback_reconstruction_without_live_sound_preserves_the_state_hash() {
+        let (assets, mut live) = pending_speech_fixture();
+        let mut reconstructed = live.clone();
+        let recorded = engine_api::SimulationFrameInput::default().with_hourglass(false);
+        let mut corrected = recorded.clone();
+        reconstruct_live_sound_boundary(&live, &assets, &mut corrected, false);
+        assert!(
+            corrected.external_facts.sound_boundary.is_none(),
+            "a host without a mixer must not mint a sound boundary during reconstruction"
+        );
+        live.advance_frame(&assets, recorded).expect("live frame");
+        reconstructed
+            .advance_frame(&assets, corrected)
+            .expect("reconstructed frame");
+        assert_eq!(state_hash(&live), state_hash(&reconstructed));
+    }
+
+    /// The same reconstruction with a live mixer keeps the documented behavior:
+    /// corrected commands may introduce newly pending speech, so the boundary
+    /// is regenerated from the corrected queue.
+    #[test]
+    fn rollback_reconstruction_with_live_sound_resolves_pending_speech() {
+        let (assets, live) = pending_speech_fixture();
+        let mut corrected = engine_api::SimulationFrameInput::default().with_hourglass(false);
+        reconstruct_live_sound_boundary(&live, &assets, &mut corrected, true);
+        let boundary = corrected
+            .external_facts
+            .sound_boundary
+            .expect("live reconstruction mints the boundary");
+        assert_eq!(boundary.resolutions.len(), 1);
+        assert_eq!(boundary.resolutions[0].actor_id, 141);
     }
 
     fn stepping_fixture(
