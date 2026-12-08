@@ -271,6 +271,20 @@ impl<'de> serde::Deserialize<'de> for Engine {
 }
 
 impl Engine {
+    /// Test-only read of the simulated state: the domain-hash bisect lives in
+    /// `replay::tests`, which cannot see the private field.
+    #[cfg(test)]
+    pub(crate) fn inner_for_test(&self) -> &EngineInner {
+        &self.inner
+    }
+
+    /// Test-only mutable read of the simulated state, for mutations that
+    /// prove a domain diff names the field that changed.
+    #[cfg(test)]
+    pub(crate) fn inner_for_test_mut(&mut self) -> &mut EngineInner {
+        &mut self.inner
+    }
+
     /// Borrow the explicit rendering query surface of the current fixed world.
     pub fn presentation_view(&self) -> super::PresentationView<'_> {
         super::PresentationView::new(&self.inner)
@@ -1542,6 +1556,25 @@ impl Engine {
         let spellforge_abort = self.inner.scripts.spellforge.failure.clone();
         if spellforge_abort.is_some() {
             side_effects.code = crate::game_operation::GameCode::LevelInterrupted;
+        }
+
+        // Diagnostic-only: ROBIN_DOMAIN_HASH_LOG=1 splits the state hash by
+        // top-level domain (and one level inside each) for every simulated
+        // frame, so a desync can be attributed to one domain before bisecting
+        // its fields.
+        if std::env::var_os("ROBIN_DOMAIN_HASH_LOG").is_some() {
+            use std::fmt::Write as _;
+            let mut line = String::new();
+            for (name, hash) in crate::replay::state_hash_domains(&self.inner) {
+                let _ = write!(line, " {name}={hash:016x}");
+                for (part, hash) in crate::replay::state_hash_domain_parts(&self.inner, name) {
+                    let _ = write!(line, " {name}.{part}={hash:016x}");
+                }
+            }
+            tracing::info!(
+                target: "robin_engine::domain_hash",
+                "DOMAINHASH before={frame_before} after={frame_after}{line}"
+            );
         }
 
         Ok(SimulationFrameOutput {

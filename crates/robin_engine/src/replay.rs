@@ -825,6 +825,298 @@ pub fn state_hash(engine: &crate::engine::EngineInner) -> u64 {
     out
 }
 
+/// Names and hashes of the top-level [`EngineInner`](crate::engine::EngineInner)
+/// domains, in declaration order.
+///
+/// Diagnostic-only: [`state_hash`] folds exactly these domains into one
+/// `u64`; splitting the fold attributes a divergence to one domain so its
+/// fields can be bisected next. Equivalent engines produce equal entries.
+pub fn state_hash_domains(engine: &crate::engine::EngineInner) -> [(&'static str, u64); 9] {
+    [
+        (
+            "mission_domain",
+            robin_util::state_hash::compute(&engine.mission_domain),
+        ),
+        ("control", robin_util::state_hash::compute(&engine.control)),
+        ("ai", robin_util::state_hash::compute(&engine.ai)),
+        ("world", robin_util::state_hash::compute(&engine.world)),
+        (
+            "script_domains",
+            robin_util::state_hash::compute(&engine.script_domains),
+        ),
+        ("orders", robin_util::state_hash::compute(&engine.orders)),
+        ("scripts", robin_util::state_hash::compute(&engine.scripts)),
+        ("players", robin_util::state_hash::compute(&engine.players)),
+        (
+            "feedback",
+            robin_util::state_hash::compute(&engine.feedback),
+        ),
+    ]
+}
+
+/// Names and hashes of every `FeedbackRuntime` field (and every
+/// `SoundSimState` field), for bisecting a divergence that [`state_hash_domains`]
+/// attributes to `feedback`.
+pub fn state_hash_feedback_parts(engine: &crate::engine::EngineInner) -> Vec<(&'static str, u64)> {
+    let feedback = &engine.feedback;
+    let sound = &feedback.sound_sim;
+    vec![
+        (
+            "fb_sound_sim",
+            robin_util::state_hash::compute(&feedback.sound_sim),
+        ),
+        (
+            "fb_ground_mark",
+            robin_util::state_hash::compute(&feedback.ground_mark),
+        ),
+        (
+            "fb_titbit_manager",
+            robin_util::state_hash::compute(&feedback.titbit_manager),
+        ),
+        (
+            "fb_cutscene_camera",
+            robin_util::state_hash::compute(&feedback.cutscene_camera),
+        ),
+        (
+            "fb_pending_side_effects",
+            robin_util::state_hash::compute(&feedback.pending_side_effects),
+        ),
+        (
+            "sound_sources",
+            robin_util::state_hash::compute(&sound.sources),
+        ),
+        (
+            "sound_finished_exclamations",
+            robin_util::state_hash::compute(&sound.finished_exclamations),
+        ),
+        (
+            "sound_playing_exclamations",
+            robin_util::state_hash::compute(&sound.playing_exclamations),
+        ),
+        (
+            "sound_pending_exclamations",
+            robin_util::state_hash::compute(&sound.pending_exclamations),
+        ),
+        (
+            "sound_resolved_exclamations",
+            robin_util::state_hash::compute(&sound.resolved_exclamations),
+        ),
+        (
+            "sound_replay_injected",
+            robin_util::state_hash::compute(&sound.replay_injected_resolved_exclamations),
+        ),
+        (
+            "sound_playing_sources",
+            robin_util::state_hash::compute(&sound.playing_sources),
+        ),
+        (
+            "sound_suspended_active_sources",
+            robin_util::state_hash::compute(&sound.suspended_active_sources),
+        ),
+    ]
+}
+
+/// Per-domain hash map of [`EngineInner`](crate::engine::EngineInner), keyed
+/// by domain name.
+///
+/// Same entries as [`state_hash_domains`], as a map for lookup by name.
+pub fn state_hash_domain_map(
+    engine: &crate::engine::EngineInner,
+) -> std::collections::BTreeMap<&'static str, u64> {
+    state_hash_domains(engine).into_iter().collect()
+}
+
+/// One field (or nested owner) inside a differing domain, hashed on each side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DomainPartHash {
+    pub name: &'static str,
+    pub reference: u64,
+    pub suspect: u64,
+}
+
+/// The first domain whose hash differs between two engines, with its exposed
+/// sub-parts so the divergence can be bisected one level further.
+///
+/// `reference` is the state believed correct (the host); `suspect` is the
+/// state being checked (a replayed peer). A domain can differ while every
+/// exposed part agrees: that means the difference sits in a field the part
+/// list does not name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainHashDiff {
+    pub domain: &'static str,
+    pub reference: u64,
+    pub suspect: u64,
+    /// Every exposed part whose hash differs, in declaration order.
+    pub differing_parts: Vec<DomainPartHash>,
+}
+
+impl std::fmt::Display for DomainHashDiff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "domain {}: reference={:016x} suspect={:016x}",
+            self.domain, self.reference, self.suspect
+        )?;
+        if self.differing_parts.is_empty() {
+            return write!(
+                f,
+                " (no exposed part differs; the change is in an unnamed field)"
+            );
+        }
+        for part in &self.differing_parts {
+            write!(
+                f,
+                "\n  {}: reference={:016x} suspect={:016x}",
+                part.name, part.reference, part.suspect
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// First differing domain between two engines, in declaration order, or
+/// `None` when every domain hash agrees.
+///
+/// Diagnostic-only companion to [`state_hash`]: a single `u64` mismatch says
+/// nothing about where the states parted, while this names the domain and the
+/// fields exposed by [`state_hash_domain_parts`].
+pub fn state_hash_domain_diff(
+    reference: &crate::engine::EngineInner,
+    suspect: &crate::engine::EngineInner,
+) -> Option<DomainHashDiff> {
+    for ((domain, reference_hash), (_, suspect_hash)) in state_hash_domains(reference)
+        .into_iter()
+        .zip(state_hash_domains(suspect))
+    {
+        if reference_hash == suspect_hash {
+            continue;
+        }
+        let differing_parts = state_hash_domain_parts(reference, domain)
+            .into_iter()
+            .zip(state_hash_domain_parts(suspect, domain))
+            .filter_map(|((name, reference), (suspect_name, suspect))| {
+                debug_assert_eq!(name, suspect_name);
+                (reference != suspect).then_some(DomainPartHash {
+                    name,
+                    reference,
+                    suspect,
+                })
+            })
+            .collect();
+        return Some(DomainHashDiff {
+            domain,
+            reference: reference_hash,
+            suspect: suspect_hash,
+            differing_parts,
+        });
+    }
+    None
+}
+
+/// Named hashes inside one top-level domain, one level below
+/// [`state_hash_domains`].
+///
+/// Domains without a useful split return an empty list. `players` exposes each
+/// seat and each `PlayerRuntime` owner, `scripts` its globals/mission/
+/// Spellforge tape, `orders` its queues and sequence manager,
+/// `mission_domain` its campaign/achievement/stat owners and `feedback` every
+/// sound and presentation owner.
+pub fn state_hash_domain_parts(
+    engine: &crate::engine::EngineInner,
+    domain: &'static str,
+) -> Vec<(&'static str, u64)> {
+    use robin_util::state_hash::compute;
+    match domain {
+        "mission_domain" => {
+            let state = &engine.mission_domain;
+            vec![
+                ("mission_state", compute(&state.state)),
+                ("cheat_used_flags", compute(&state.cheat_used_flags)),
+                ("short_briefings", compute(&state.short_briefings)),
+                ("mission_stat", compute(&state.mission_stat)),
+                ("achievements", compute(&state.achievements)),
+                ("dead_pc", compute(&state.dead_pc)),
+                ("diplomacy", compute(&state.diplomacy)),
+                ("campaign", compute(&state.campaign)),
+            ]
+        }
+        "control" => {
+            let control = &engine.control;
+            vec![
+                ("frame_counter", compute(&control.frame_counter)),
+                ("simulation_gates", compute(&control.simulation_gates)),
+                ("speed", compute(&control.speed)),
+                ("rng", compute(&control.rng)),
+                ("sim_config", compute(&control.sim_config)),
+                ("fast_forward", compute(&control.fast_forward)),
+            ]
+        }
+        "orders" => {
+            let orders = &engine.orders;
+            vec![
+                ("next_order_id", compute(&orders.next_order_id)),
+                (
+                    "pending_path_requests",
+                    compute(&orders.pending_path_requests),
+                ),
+                (
+                    "failed_path_requests",
+                    compute(&orders.failed_path_requests),
+                ),
+                ("timer_elements", compute(&orders.timer_elements)),
+                ("sequence_manager", compute(&orders.sequence_manager)),
+            ]
+        }
+        "scripts" => {
+            let scripts = &engine.scripts;
+            vec![
+                ("globals", compute(&scripts.globals)),
+                ("mission", compute(&scripts.mission)),
+                ("spellforge", compute(&scripts.spellforge)),
+            ]
+        }
+        "players" => {
+            let players = &engine.players;
+            let mut parts = vec![
+                ("macro_store", compute(&players.macro_store)),
+                ("auto_queues", compute(&players.auto_queues)),
+                ("user_locked", compute(&players.user_locked)),
+                ("view_locked", compute(&players.view_locked)),
+                (
+                    "selection_before_user_lock",
+                    compute(&players.selection_before_user_lock),
+                ),
+                ("qa_recording_for", compute(&players.qa_recording_for)),
+                ("qa_recording_slot", compute(&players.qa_recording_slot)),
+                (
+                    "action_before_recording_macro",
+                    compute(&players.action_before_recording_macro),
+                ),
+                ("auto_queue_active", compute(&players.auto_queue_active)),
+                ("tactical", compute(&players.tactical)),
+                ("fog_of_war", compute(&players.fog_of_war)),
+            ];
+            let named = players.seats.len().min(SEAT_PART_NAMES.len());
+            for (index, seat) in players.seats[..named].iter().enumerate() {
+                parts.push((SEAT_PART_NAMES[index], compute(seat)));
+            }
+            if players.seats.len() > named {
+                parts.push(("seat[overflow]", compute(&players.seats[named..])));
+            }
+            parts
+        }
+        "feedback" => state_hash_feedback_parts(engine),
+        _ => Vec::new(),
+    }
+}
+
+/// Seat part names for the seats the game can host, so
+/// `state_hash_domain_parts` can name each seat without allocating; seats past
+/// this list fold into one `seat[overflow]` entry.
+const SEAT_PART_NAMES: [&str; 8] = [
+    "seat[0]", "seat[1]", "seat[2]", "seat[3]", "seat[4]", "seat[5]", "seat[6]", "seat[7]",
+];
+
 #[derive(Default)]
 struct StateHashStats {
     count: u64,
@@ -2399,5 +2691,51 @@ mod tests {
         let _ = player.next_frame();
         assert!(player.is_finished());
         let _ = player.next_frame();
+    }
+
+    #[test]
+    fn domain_hash_map_covers_every_folded_domain() {
+        let (engine, _assets) = crate::test_support::fresh_engine();
+        let domains = state_hash_domain_map(engine.inner_for_test());
+        assert_eq!(domains.len(), 9);
+        for name in [
+            "mission_domain",
+            "control",
+            "ai",
+            "world",
+            "script_domains",
+            "orders",
+            "scripts",
+            "players",
+            "feedback",
+        ] {
+            assert!(domains.contains_key(name), "missing domain {name}");
+        }
+    }
+
+    #[test]
+    fn domain_diff_localizes_a_mutated_player_seat() {
+        let (reference, _assets) = crate::test_support::fresh_engine();
+        let (mut suspect, _assets) = crate::test_support::fresh_engine();
+        assert_eq!(
+            state_hash_domain_map(reference.inner_for_test()),
+            state_hash_domain_map(suspect.inner_for_test())
+        );
+        assert!(
+            state_hash_domain_diff(reference.inner_for_test(), suspect.inner_for_test()).is_none()
+        );
+
+        suspect.inner_for_test_mut().players.seats[0].nickname = "peer1".to_owned();
+
+        let diff = state_hash_domain_diff(reference.inner_for_test(), suspect.inner_for_test())
+            .expect("the players domain differs");
+        assert_eq!(diff.domain, "players");
+        assert!(
+            diff.differing_parts
+                .iter()
+                .any(|part| part.name == "seat[0]"),
+            "seat[0] must be named: {diff}"
+        );
+        assert!(diff.to_string().contains("domain players"));
     }
 }
