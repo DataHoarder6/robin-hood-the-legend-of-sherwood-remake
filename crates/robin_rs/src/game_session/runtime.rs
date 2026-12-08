@@ -1170,6 +1170,17 @@ impl TimelineRuntime {
                 self.multiplayer.timing.clear_schedule();
             }
             let admission_before = self.multiplayer.admission;
+            // A cached BeginSim resend for the barrier this generation already
+            // opened is idempotent; any other BeginSim while running is an
+            // ordering violation and stays one.
+            if matches!(
+                event,
+                MultiplayerAdmissionEvent::BeginSim { frame, .. }
+                    if admission_before == MultiplayerAdmission::Running
+                        && self.multiplayer.begin_sim_frame() == Some(*frame)
+            ) {
+                continue;
+            }
             self.multiplayer.admission.apply(*event)?;
             if let MultiplayerAdmissionEvent::BeginSim { frame, .. } = event {
                 // Only the first BeginSim of a new mission ends a generation:
@@ -3984,6 +3995,23 @@ mod tests {
             assert_eq!(timeline.network.last_compared_hash_frame(), None);
             assert_eq!(timeline.network.desync_count(), 1);
         }
+    }
+
+    #[test]
+    fn running_host_ignores_repeated_begin_for_the_current_barrier() {
+        let mut timeline = multiplayer_timeline(true);
+        timeline.multiplayer.admission = MultiplayerAdmission::Running;
+        timeline.multiplayer.record_begin_sim(25);
+        timeline
+            .apply_multiplayer_admission_events(&[MultiplayerAdmissionEvent::BeginSim {
+                frame: 25,
+                start_epoch_ms: 100,
+            }])
+            .expect("a cached resend of this generation's barrier is idempotent");
+        assert_eq!(
+            timeline.multiplayer.admission,
+            MultiplayerAdmission::Running
+        );
     }
 
     #[test]
