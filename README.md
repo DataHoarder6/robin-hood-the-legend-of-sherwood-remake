@@ -219,10 +219,12 @@ The runtime Worker stores only wasm builds under `/wasm/`, indexed by the same
 
 The dedicated datadir Worker stores only the Demo closures. Its objects are served `immutable`, so every native datadir format
 is a separate generation directory, and so is any rebuild that changes bytes.
-`DEMO_ROOT` (`wasm-www/scripts/verify-datadir-corpus.mjs`) is the current
-generation directory, `DEMO_PATH` its datadir object, and
+`DEMO_ROOT` and `DEMO_PATH` (`wasm-www/scripts/verify-datadir-corpus.mjs`) name
+the published Demo generation and its datadir object;
 `SHIPPING_DATADIR_VERSION` (`crates/robin_assets/src/shipping_datadir/codec.rs`)
-the format it holds. Beside those sit `robinhood-web-content.json` and the
+is the current shipping format version. The release script compares the live
+object's header with that constant and rebuilds the Demo datadir when they
+differ. Beside the datadir object sit `robinhood-web-content.json` and the
 `missions/`, `rhs/`, `terrain/` and `audio/` closures (`audio/assets/*.opus`,
 `audio/bundles/*.bin`).
 
