@@ -55,15 +55,16 @@ Luau's C++ sources.
 The Rust quality workflow runs the fixture-free Rust rows as separate Linux
 jobs; `native-lifecycle` is local/provisioned only. All Cargo
 commands use `--locked`. `scripts/test_quality_suites.py` checks that every
-workspace member has an explicit gate, so adding a crate requires assigning it.
+workspace member has an explicit gate, so adding a crate requires assigning it,
+and that this table names exactly the packages each suite selects.
 
 | Suite argument | Scope | What it checks |
 | --- | --- | --- |
-| `core` | `robin_build_info`, `robin_build_identity`, `robin_util`, `robin_display_text`, `robin_state_hash_derive`, `robin_spellforge`, `robin_lua` | Unit, integration and doc tests, including build-identity provenance |
+| `core` | `robin_build_info`, `robin_build_identity`, `robin_util`, `robin_display_text`, `robin_state_hash_derive`, `robin_script_types`, `robin_spellforge`, `robin_lua`, `robin_test_support` | Unit, integration and doc tests, including build-identity provenance |
 | `contracts` | `robin_spellforge` ABI test | `executable_abi_digest_is_stable`: every `NATIVE_REGISTRY` change needs a reviewed golden update |
 | `scripting-llvm` | `robin_spellforge`, `robin_lua` | Explicit poison recovery and native-session unwind tests with LLVM package overrides |
-| `engine` | `robin_engine_geometry`, `robin_engine_script`, `robin_engine` | Geometry/pathing layer, script VM and sprite scripts, and deterministic simulation tests |
-| `assets` | `robin_assets`, `robin_data_io` | Assets with/without engine adapters, neither graph containing `robin_engine`; fixture resolver tests; engine and `robin_run_types` graphs exclude `robin_run_protocol`/Ed25519 |
+| `engine` | `robin_engine_types`, `robin_legacy_save`, `robin_level_data`, `robin_engine_geometry`, `robin_engine_script`, `robin_engine` | Geometry/pathing layer, script VM and sprite scripts, and deterministic simulation tests |
+| `assets` | `robin_asset_codecs`, `robin_assets`, `robin_data_io` | Assets with/without engine adapters, neither graph containing `robin_engine`; fixture resolver tests; engine and `robin_run_types` graphs exclude `robin_run_protocol`/Ed25519 |
 | `protocols` | `robin_run_types`, `robin_run_protocol`, `robin_replay_format`, `robin_identity_signer` | Wire, bounded replay admission and isolated signer tests |
 | `services` | `robin_highscores`, `robin_replay_verifier` | Server and verifier tests |
 | `parity` | `robin_parity` | Runner unit/contract tests; does not replay licensed corpora |
@@ -72,7 +73,7 @@ workspace member has an explicit gate, so adding a crate requires assigning it.
 | `client-release` | `robin_rs`, `release` features | Client library tests with desktop/audio/multiplayer/updates; the binary links in CI's `client` |
 | `tools` | `robin_modding_tools`; `robin_app` with `tools` | Modding CLI and encoder tests; explicit converter/dump tests; check tool binaries and examples |
 | `wasm` | `robin_app`, `robin_identity_signer` | Target checks for `wasm32-unknown-unknown` using `wasm-dev`, then the published client (threaded `audio,multiplayer`), checked; its link is `wasm-release`'s |
-| `wasm-release` | `robin_replay_admission_wasm`; `robin_app` `wasm-release` artifact | Replay-admission module check; the published fat-LTO module built by `wasm-www/scripts/build-runtime.mjs` and its shared-memory, export and schema contract; never gated (fat LTO cannot fit the gate's 60-second budget): CI on every push to `main` and the release workflow |
+| `wasm-release` | `robin_replay_admission_wasm` | Replay-admission module check; the published fat-LTO module built from `robin_app` by `wasm-www/scripts/build-runtime.mjs` and its shared-memory, export and schema contract; never gated (fat LTO cannot fit the gate's 60-second budget): CI on every push to `main`, on a pull request only when the release plan changes, and the release workflow |
 | `wasm-tests` | `robin_rs` and `robin_app` `cfg(test)` code | The two `--tests` checks against wasm32 (`audio` and `audio,multiplayer`); native-only test code must not compile for the browser |
 | `browser-audio` | `robin_rs`, WASM `audio,multiplayer` | Audio and multiplayer target checks, linked module, real Chrome audio ownership/residency, shared protocol and identity tests |
 | `native-lifecycle` | Provisioned prebuilt native `robin` and Leicester demo | Ordinary live/export plus save/load-back, each replayed headlessly and graphically to EOF |
@@ -152,18 +153,22 @@ To decide whether a heavy suite is still owed by a path, `cargo tree -i
 tree is not exactly what a build compiles.
 
 The push that updates the integration branch is gated. The suites a landing owes
-are selected in one place, `scripts/push-gate.sh`: `format`, `lint` and
-`client-release` when anything under `crates/` or a gate script changed,
-`engine` when engine crates did, `tooling` when anything under `scripts/`,
-`tools/` or `.githooks/` did, plus the scenario corpus when
+are selected in one place, `scripts/push-gate.sh`: `format`, `lint`, `test` and
+`wasm-changed` when anything under `crates/` or a build input changed (`test`
+and `wasm-changed` prove the changed packages; a manifest, lockfile, toolchain,
+Cargo config or devShell change proves all of them), `wasm-tests` when
+`robin_rs`, `robin_app` or every package did, `editor` for `level-editor/`,
+`contracts` for native signatures and the Spellforge ABI, `tooling` when
+anything under `scripts/`, `tools/` or `.githooks/` did, `docs` for Markdown,
+`web` for `wasm-www/` sources, plus the scenario corpus when
 `docs/multiplayer/HARNESS.md` or the scenarios changed. They run on the build
 host through one `scripts/remote-check.sh --suites` call over a single synced
-copy, and the first failure stops the landing. `wasm` joins them when anything
-under `crates/` changed: the browser client is a shipped artifact and no other
-suite compiles it. `wasm-release`, the published fat-LTO module, joins only when
-its release plan changes (the build plan, profiles, toolchain or devShell); CI
-builds it on every push to `main`, so a release-only break turns that run red
-without holding every landing for seven minutes.
+copy, and the first failure stops the landing. `wasm-release`, the published
+fat-LTO module, is never part of the gate: fat LTO cannot fit the 60-second
+budget. CI builds it on every push to `main` and, on a pull request, only when
+its release plan changes (the build plan, profiles, toolchain or devShell), so a
+release-only break turns that run red without holding every landing for seven
+minutes.
 
 The gate's budget is 60 seconds end to end on a warm copy. `scripts/remote-check.sh`
 syncs the gate copy by git (push, then check out only what changed), and

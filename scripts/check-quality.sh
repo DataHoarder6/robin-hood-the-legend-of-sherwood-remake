@@ -191,8 +191,9 @@ case "$1" in
         # The shipped wasm-release artifact, built with the repo's plan; the
         # optimized bytes' shared memory, compatibility export and schema are
         # checked. A release-only break cannot hide behind a green wasm-dev
-        # compile. push-gate selects it for release-plan changes only; CI runs it
-        # on every push to main.
+        # compile. It is never part of the gate: fat LTO cannot fit the
+        # 60-second budget. CI builds it on every push to main and, on a pull
+        # request, only when the release plan changes.
         cargo check --locked --profile wasm-dev --target wasm32-unknown-unknown -p robin_replay_admission_wasm
         bash scripts/check-wasm-release-artifact.sh
         ;;

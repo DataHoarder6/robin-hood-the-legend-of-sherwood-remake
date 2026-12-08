@@ -99,8 +99,9 @@ else
 fi
 
 # A change to the browser build plan, the devShell that supplies wasm-opt and
-# wasm-objdump, or the release-artifact check itself must select `wasm-release`
-# even with no crate change. Otherwise a release-only break ships ungated.
+# wasm-objdump, or the release-artifact check runs the web suite; the
+# fat-LTO wasm-release artifact is never gated (it cannot fit the 60-second
+# gate budget) and is built by CI on main pushes and release-plan changes.
 mkdir -p wasm-www/scripts
 printf 'export const RUNTIME_FEATURES = [];\n' >wasm-www/scripts/build-runtime.mjs
 git add wasm-www/scripts/build-runtime.mjs
@@ -108,12 +109,12 @@ git commit --quiet -m wasm-plan
 plan_head=$(git rev-parse HEAD)
 status=0
 output=$(GATE_SUITES="$work/suites" bash scripts/push-gate.sh "$crates_head" "$plan_head" 2>&1) || status=$?
-expect_status 0 'a wasm build-plan change gates the wasm-release suite'
+expect_status 0 'a wasm build-plan change runs the web suite'
 selected=$(cat "$work/suites" 2>/dev/null || true)
 if [ "$selected" = '--suites web' ]; then
     pass 'the build-plan change selects web; the release artifact is never gated'
 else
-    fail "the build-plan change selects wasm-release and web (selected '$selected')"
+    fail "the build-plan change selects web (selected '$selected')"
 fi
 
 printf '{}' >flake.nix
@@ -123,10 +124,10 @@ git commit --quiet -m wasm-tools
 tools_head=$(git rev-parse HEAD)
 status=0
 output=$(GATE_SUITES="$work/suites" bash scripts/push-gate.sh "$plan_head" "$tools_head" 2>&1) || status=$?
-expect_status 0 'a devShell and release-check change gates wasm, wasm-release and tooling'
+expect_status 0 'a devShell and release-check change gates every package and the scripts'
 selected=$(cat "$work/suites" 2>/dev/null || true)
-if [ "$selected" = '--suites format lint test wasm-changed tooling' ]; then
-    pass 'a devShell change gates every package and the scripts'
+if [ "$selected" = '--suites format lint test wasm-changed wasm-tests tooling' ]; then
+    pass 'a devShell change gates every package, its wasm tests and the scripts'
 else
     fail "the devShell change gates every package (selected '$selected')"
 fi
@@ -197,10 +198,10 @@ status=0
 output=$(GATE_SUITES="$work/suites" bash scripts/push-gate.sh "$abi_head" "$wasmtest_head" 2>&1) || status=$?
 expect_status 0 'a wasm test-module change gates wasm-tests'
 selected=$(cat "$work/suites" 2>/dev/null || true)
-if [ "$selected" = '--suites format lint test wasm-changed' ]; then
-    pass 'a client test module gates the client package like any source'
+if [ "$selected" = '--suites format lint test wasm-changed wasm-tests' ]; then
+    pass 'the wasm test module selects wasm-tests'
 else
-    fail "the client test module selects the package suites (selected '$selected')"
+    fail "the wasm test module selects wasm-tests (selected '$selected')"
 fi
 
 # A change with no gated path must still select nothing.

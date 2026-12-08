@@ -27,6 +27,34 @@ env:
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: cc
 
 jobs:
+  release-plan:
+    name: Release plan
+    runs-on: ubuntu-latest
+    outputs:
+      wasm-release: ${{ steps.changed.outputs.wasm-release }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Detect a release-plan change
+        id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        # The wasm-release artifact's plan: the build plan, profiles, toolchain
+        # and devShell it builds with, and the check that verifies it. A push
+        # (or dispatch) always builds it; a pull request only for these paths.
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo 'wasm-release=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          if git diff --name-only FETCH_HEAD HEAD | grep -qE '^(wasm-www/scripts/|wasm-www/runtime-contract\.json$|Cargo\.toml$|\.cargo/config\.toml$|flake\.(nix|lock)$|rust-toolchain\.toml$|scripts/(check-wasm-release-artifact\.sh|wasm-threads\.cargo-config\.toml|install_pinned_wasm_bindgen\.sh)$)'; then
+            echo 'wasm-release=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'wasm-release=false' >> "$GITHUB_OUTPUT"
+          fi
+
   format:
     name: Format
     runs-on: ubuntu-latest
@@ -44,12 +72,17 @@ jobs:
 
   test:
     name: Rust / ${{ matrix.suite }}
+    needs: release-plan
     runs-on: ubuntu-26.04
     timeout-minutes: 120
+    env:
+      # The fat-LTO release artifact cannot fit a per-PR budget; a push always
+      # builds it, a pull request only when its release plan changed.
+      RUN_WASM_RELEASE: ${{ github.event_name != 'pull_request' || needs.release-plan.outputs.wasm-release == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        suite: [core, scripting-llvm, engine, assets, protocols, services, parity, client, client-release, tools, wasm, wasm-release, browser-audio, gpu, gpu-gl, host]
+        suite: [core, scripting-llvm, engine, assets, protocols, services, parity, client, client-release, tools, wasm, wasm-release, wasm-tests, browser-audio, gpu, gpu-gl, host]
 
     steps:
       - uses: actions/checkout@v5
@@ -96,17 +129,20 @@ jobs:
           key: tests-${{ matrix.suite }}
 
       - name: Install wasm target
-        if: matrix.suite == 'wasm' || matrix.suite == 'wasm-release' || matrix.suite == 'browser-audio'
+        if: matrix.suite == 'wasm' || matrix.suite == 'wasm-tests' || matrix.suite == 'browser-audio' || (matrix.suite == 'wasm-release' && env.RUN_WASM_RELEASE == 'true')
         run: rustup target add wasm32-unknown-unknown
 
       - name: Install pinned cargo-nextest
-        if: matrix.suite == 'client' || matrix.suite == 'client-release'
-        # Version from the nixpkgs pin in flake.lock, read with
+        # The suites that invoke nextest are the preflight tool table's answer,
+        # not a list here. Version from the nixpkgs pin in flake.lock, read with
         # `nix eval --raw nixpkgs#cargo-nextest.version`.
-        run: cargo install cargo-nextest --version 0.9.149 --locked
+        run: |
+          if bash scripts/quality-preflight.sh "${{ matrix.suite }}" --print-tools | grep -qx cargo-nextest; then
+            cargo install cargo-nextest --version 0.9.149 --locked
+          fi
 
       - name: Install pinned wasm tools
-        if: matrix.suite == 'wasm-release'
+        if: matrix.suite == 'wasm-release' && env.RUN_WASM_RELEASE == 'true'
         run: |
           destination="${RUNNER_TEMP}/wasm-tools"
           paths=$(bash scripts/install_pinned_wasm_tools.sh "$destination")
@@ -138,6 +174,7 @@ jobs:
           echo "XDG_RUNTIME_DIR=${RUNNER_TEMP}/xdg-runtime" >> "$GITHUB_ENV"
 
       - name: Run named suite
+        if: matrix.suite != 'wasm-release' || env.RUN_WASM_RELEASE == 'true'
         run: bash scripts/check-quality.sh "${{ matrix.suite }}"
 
       - name: Retain browser acceptance evidence

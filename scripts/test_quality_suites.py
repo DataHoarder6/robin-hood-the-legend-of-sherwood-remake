@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import tempfile
@@ -14,7 +15,8 @@ from check_asset_boundary import assert_boundary
 ROOT = Path(__file__).resolve().parents[1]
 RUST_SUITES = (
     "core", "scripting-llvm", "engine", "assets", "protocols", "services", "parity",
-    "client", "client-release", "tools", "wasm", "wasm-release", "gpu", "gpu-gl", "host", "lint",
+    "client", "client-release", "tools", "wasm", "wasm-release", "wasm-tests", "gpu",
+    "gpu-gl", "host", "lint",
 )
 
 
@@ -38,6 +40,11 @@ class QualitySuitesTests(unittest.TestCase):
             encoding="utf-8",
         )
         cargo.chmod(0o755)
+        # Suite dispatch, not tool availability: the build host's devShell
+        # supplies nextest, so declare it here like the declared build host.
+        nextest = self.directory / "cargo-nextest"
+        nextest.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        nextest.chmod(0o755)
         self.environment = dict(os.environ)
         self.environment["PATH"] = str(self.directory) + os.pathsep + os.environ["PATH"]
         self.environment["QUALITY_TEST_CALLS"] = str(self.log)
@@ -129,6 +136,40 @@ class QualitySuitesTests(unittest.TestCase):
             self.assertNotIn("--all-features", call)
             self.assertNotIn("--target-dir", call)
 
+    def test_testing_table_names_every_package_its_suite_gates(self):
+        # docs/TESTING.md's crate-to-gate table is a claim about
+        # check-quality.sh; read both sides and fail when either moves alone.
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+        members = {
+            tomllib.loads((ROOT / member / "Cargo.toml").read_text())["package"]["name"]
+            for member in workspace["members"]
+        }
+        table = {}
+        for line in (ROOT / "docs/TESTING.md").read_text(encoding="utf-8").splitlines():
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) < 3 or not (cells[0].startswith("`") and cells[0].endswith("`")):
+                continue
+            table[cells[0].strip("`")] = set(re.findall(r"`([^`]+)`", cells[1])) & members
+        documented = 0
+        for suite in RUST_SUITES:
+            if self.log.exists():
+                self.log.unlink()
+            self.run_suite(suite)
+            selected = {
+                call[index + 1]
+                for call in self.calls()
+                for index, argument in enumerate(call)
+                # `cargo tree` inspects a dependency graph (boundary checks);
+                # it is not a package the suite gates.
+                if argument == "-p" and call[0] != "tree"
+            }
+            if suite not in table:
+                self.assertEqual(selected, set(), f"{suite} gates {sorted(selected)} without a table row")
+                continue
+            documented += 1
+            self.assertEqual(table[suite], selected, suite)
+        self.assertGreater(documented, 10)
+
     def test_gate_suites_never_change_rustflags_per_invocation(self):
         # Cargo keeps rustflags out of artifact file names. A suite that adds
         # its own (`--config ...rustflags=...`) overwrites the shared
@@ -140,6 +181,23 @@ class QualitySuitesTests(unittest.TestCase):
             for index, argument in enumerate(call):
                 if argument == "--config":
                     self.assertNotIn("rustflags", call[index + 1], call)
+
+    def test_preflight_tool_table_matches_the_suites_nextest_use(self):
+        # The workflow installs nextest by asking the preflight table, so the
+        # table has to name it for every suite that actually invokes it.
+        self.environment["ROBIN_GATE_PACKAGES"] = "robin_util"
+        for suite in (*RUST_SUITES, "test"):
+            with self.subTest(suite=suite):
+                if self.log.exists():
+                    self.log.unlink()
+                self.run_suite(suite)
+                invokes = any(call[0] == "nextest" for call in self.calls())
+                tools = subprocess.run(
+                    ["bash", str(ROOT / "scripts/quality-preflight.sh"), suite, "--print-tools"],
+                    cwd=self.directory, env=self.environment, capture_output=True, text=True,
+                    check=True,
+                ).stdout.split()
+                self.assertEqual(invokes, "cargo-nextest" in tools, suite)
 
     def test_gate_tests_only_the_changed_packages_with_their_features(self):
         self.environment["ROBIN_GATE_PACKAGES"] = "robin_engine robin_rs robin_highscores"
@@ -483,6 +541,40 @@ class QualitySuitesTests(unittest.TestCase):
         ):
             with self.subTest(fixture=fixture):
                 self.assertIn(fixture, body)
+
+    @staticmethod
+    def workflow_step(workflow, name):
+        start = workflow.index(f"- name: {name}")
+        rest = workflow[start:]
+        end = rest.find("\n      - ", 1)
+        return rest if end < 0 else rest[:end]
+
+    def test_ci_workflow_runs_the_matrix_it_declares(self):
+        workflow = (ROOT / ".github/workflows/rust-quality.yml").read_text(encoding="utf-8")
+        matrix = {
+            suite.strip()
+            for suite in re.search(r"^        suite: \[(.*)\]$", workflow, re.M).group(1).split(",")
+        }
+        dispatch = (ROOT / "scripts/check-quality.sh").read_text(encoding="utf-8")
+        usage = next(line for line in dispatch.splitlines() if line.startswith("    printf 'suites: "))
+        suites = set(usage.split("suites: ", 1)[1].rsplit("\\n", 1)[0].split())
+        self.assertEqual(matrix - suites, set(), "the CI matrix names a suite check-quality.sh does not")
+        self.assertIn("wasm-tests", matrix)
+        # The wasm32 target is a prerequisite of every wasm32 suite.
+        self.assertIn("wasm-tests", self.workflow_step(workflow, "Install wasm target"))
+        # nextest comes from the preflight tool table, never a suite list here.
+        nextest = self.workflow_step(workflow, "Install pinned cargo-nextest")
+        self.assertIn("quality-preflight.sh", nextest)
+        self.assertIn("--print-tools", nextest)
+        self.assertNotIn("matrix.suite ==", nextest)
+        # The fat-LTO artifact is not a per-PR cost: main pushes and
+        # release-plan changes only.
+        self.assertIn(
+            "RUN_WASM_RELEASE: ${{ github.event_name != 'pull_request' || "
+            "needs.release-plan.outputs.wasm-release == 'true' }}",
+            workflow,
+        )
+        self.assertIn("env.RUN_WASM_RELEASE == 'true'", self.workflow_step(workflow, "Run named suite"))
 
 
 if __name__ == "__main__":

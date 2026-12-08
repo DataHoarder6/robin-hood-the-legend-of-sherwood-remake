@@ -77,8 +77,8 @@ tools_changed=0
 printf '%s\n' "$paths" | grep -qE '^(scripts|tools|\.githooks)/' && tools_changed=1
 # `wasm-release` builds the published fat-LTO artifact (7-9 minutes warm). It is
 # never part of the gate, whose end-to-end budget is 60 seconds: CI builds it on
-# every push to `main` (.github/workflows/rust-quality.yml) and the release
-# workflow before publishing.
+# every push to `main` and, on a pull request, only when the release plan changes
+# (.github/workflows/rust-quality.yml), and the release workflow before publishing.
 
 # The gate proves the changed packages (docs/superpowers/plans/2026-11-27-sixty-second-gate.md):
 # `lint` type-checks the whole workspace, `test` runs the changed packages'
@@ -92,6 +92,11 @@ fi
 suites=()
 if [ -n "$packages" ]; then
     suites+=(format lint test wasm-changed)
+    # wasm-tests compiles exactly robin_rs' and robin_app's cfg(test) code for
+    # wasm32; only those packages can move it.
+    case " $packages " in
+        *" robin_rs "* | *" robin_app "* | *" ALL "*) suites+=(wasm-tests) ;;
+    esac
     ROBIN_GATE_PACKAGES=$packages
     export ROBIN_GATE_PACKAGES
 fi
