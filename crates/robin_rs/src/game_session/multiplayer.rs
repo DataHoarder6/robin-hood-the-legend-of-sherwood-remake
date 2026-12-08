@@ -26,6 +26,10 @@ pub(crate) enum MultiplayerAdmissionEvent {
     HostResynchronizing {
         frame: u32,
     },
+    /// The host committed a snapshot transition: the replacement mission's
+    /// readiness starts from scratch, so the host is again waiting for its
+    /// BeginSim instead of running the previous generation's barrier.
+    SnapshotTransitionCommitted,
     BeginSim {
         frame: u32,
         start_epoch_ms: u64,
@@ -899,6 +903,15 @@ impl NetDrain<'_> {
                     .transport
                     .commit_snapshot_transition(id)
                     .map_err(SessionProtocolFailure::TransitionCommit)?;
+                // The server resets its ready barrier for the replacement
+                // mission on this commit. The host's admission must expect the
+                // next BeginSim instead of running the old generation's
+                // barrier, or the announcement is an ordering violation.
+                if self.host.transport.local_seat() == robin_engine::player_command::PlayerId::HOST
+                {
+                    self.admission_events
+                        .push(MultiplayerAdmissionEvent::SnapshotTransitionCommitted);
+                }
             }
             NetEvent::TeammateCursor { seat, state } => {
                 // Presentation-only: never touch simulation, input, or rollback.

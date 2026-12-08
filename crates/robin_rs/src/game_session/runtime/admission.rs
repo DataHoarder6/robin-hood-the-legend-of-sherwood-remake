@@ -83,6 +83,15 @@ impl MultiplayerAdmission {
                 frame,
                 start_epoch_ms,
             },
+            // The committed transition replaces the mission and resets the
+            // server-side barrier, so the host's next BeginSim belongs to a
+            // new generation: expect it instead of rejecting it as unsolicited.
+            (
+                MultiplayerAdmission::Running
+                | MultiplayerAdmission::WaitingForStart { .. }
+                | MultiplayerAdmission::HostWaitingForResyncBegin { .. },
+                MultiplayerAdmissionEvent::SnapshotTransitionCommitted,
+            ) => MultiplayerAdmission::HostWaitingForBegin,
             (_, MultiplayerAdmissionEvent::Disconnected) => {
                 MultiplayerAdmission::PeerWaitingForSnapshot
             }

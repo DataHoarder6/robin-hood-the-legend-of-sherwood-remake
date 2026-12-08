@@ -4015,6 +4015,29 @@ mod tests {
     }
 
     #[test]
+    fn committed_snapshot_transition_expects_the_replacement_begin() {
+        let mut timeline = multiplayer_timeline(true);
+        timeline.multiplayer.admission = MultiplayerAdmission::Running;
+        timeline.multiplayer.record_begin_sim(0);
+        timeline
+            .apply_multiplayer_admission_events(&[
+                MultiplayerAdmissionEvent::SnapshotTransitionCommitted,
+                MultiplayerAdmissionEvent::BeginSim {
+                    frame: 9,
+                    start_epoch_ms: 100,
+                },
+            ])
+            .expect("the replacement generation's BeginSim is expected after the commit");
+        assert_eq!(
+            timeline.multiplayer.admission,
+            MultiplayerAdmission::WaitingForStart {
+                frame: 9,
+                start_epoch_ms: 100
+            }
+        );
+    }
+
+    #[test]
     fn running_host_rejects_unsolicited_begin() {
         let mut timeline = multiplayer_timeline(true);
         timeline.multiplayer.admission = MultiplayerAdmission::Running;
