@@ -47,6 +47,23 @@ impl MultiplayerAdmission {
         }
     }
 
+    /// Whether this phase is a synchronized start that has not opened yet:
+    /// gameplay is held, but commands the player authored (mission select,
+    /// conversion mode, startup message) are still meant for the mission that
+    /// is about to begin, so they are held rather than dropped.
+    ///
+    /// A reconnect is not such a window, even in a host phase: the replacement
+    /// session may not be the one the command was authored against. The caller
+    /// pairs this with the transport's reconnect state.
+    pub(crate) fn holds_start_commands(self) -> bool {
+        matches!(
+            self,
+            Self::WaitingForStart { .. }
+                | Self::HostWaitingForBegin
+                | Self::HostWaitingForResyncBegin { .. }
+        )
+    }
+
     pub(super) fn apply(
         &mut self,
         event: MultiplayerAdmissionEvent,
@@ -158,6 +175,36 @@ impl MultiplayerAdmission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every pre-start host phase holds player commands; running, single
+    /// player, and peer phases do not (a peer's commands are not the
+    /// authority for a mission it has not adopted yet).
+    #[test]
+    fn only_pre_start_host_phases_hold_start_commands() {
+        for (state, holds) in [
+            (MultiplayerAdmission::NotRequired, false),
+            (MultiplayerAdmission::HostWaitingForBegin, true),
+            (
+                MultiplayerAdmission::HostWaitingForResyncBegin { snapshot_frame: 7 },
+                true,
+            ),
+            (MultiplayerAdmission::PeerWaitingForSnapshot, false),
+            (
+                MultiplayerAdmission::PeerWaitingForBegin { snapshot_frame: 7 },
+                false,
+            ),
+            (
+                MultiplayerAdmission::WaitingForStart {
+                    frame: 7,
+                    start_epoch_ms: 1,
+                },
+                true,
+            ),
+            (MultiplayerAdmission::Running, false),
+        ] {
+            assert_eq!(state.holds_start_commands(), holds, "{state:?}");
+        }
+    }
 
     #[test]
     fn repeated_begin_is_idempotent_only_for_the_same_barrier() {

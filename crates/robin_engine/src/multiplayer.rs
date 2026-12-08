@@ -1412,6 +1412,16 @@ impl NetChannels {
         self.gameplay_input_enabled
             .store(enabled, Ordering::Relaxed);
         if !enabled {
+            // A held start window that is abandoned before it opens (a
+            // reconnect replaces the session) must not replay its commands
+            // into whatever runs next. When deferral is still on the window is
+            // merely not open yet, so the queue is kept.
+            if !self.defer_inputs.load(Ordering::Relaxed) {
+                self.deferred_inputs
+                    .lock()
+                    .expect("multiplayer deferred input queue poisoned")
+                    .clear();
+            }
             return;
         }
         let deferred = {
@@ -2022,6 +2032,27 @@ mod tests {
             }
             _ => panic!("wrong outbound"),
         }
+    }
+
+    #[test]
+    fn commands_held_for_a_start_are_discarded_when_a_reconnect_replaces_it() {
+        use super::*;
+        let (channels, _incoming, outgoing, _, _) = NetChannels::new();
+        channels.set_defer_inputs(true);
+        channels.set_gameplay_input_enabled(false);
+        channels
+            .send_input(PlayerCommand::QuitMissionRequested)
+            .unwrap();
+        // The reconnect begins: deferral ends and input stays disabled, so the
+        // held command belongs to a session that is being replaced.
+        channels.set_defer_inputs(false);
+        channels.set_gameplay_input_enabled(false);
+        // The replacement session opens its gate.
+        channels.set_gameplay_input_enabled(true);
+        assert!(
+            outgoing.try_recv().is_err(),
+            "a command held for the replaced start must not replay into the replacement"
+        );
     }
 
     #[test]

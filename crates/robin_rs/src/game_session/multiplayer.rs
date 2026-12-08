@@ -1761,12 +1761,14 @@ pub(super) fn drain_mission_network(
         // A synchronized start holds the simulation, not the player's
         // intent: the Sherwood HUD is interactive while the start gate
         // opens, so commands posted in that window are held and sent the
-        // moment admission opens. Reconnects keep dropping them instead.
-        net.set_defer_inputs(matches!(
-            timeline.multiplayer().admission(),
-            super::runtime::MultiplayerAdmission::WaitingForStart { .. }
-        ));
-        net.set_gameplay_input_enabled(!admission_pause && !host.transport.reconnecting());
+        // moment admission opens. Every pre-start host phase is such a
+        // window (deploy commands arrive while the host waits for BeginSim),
+        // while a reconnect is not: its commands stay dropped.
+        let reconnecting = host.transport.reconnecting();
+        net.set_defer_inputs(
+            timeline.multiplayer().admission().holds_start_commands() && !reconnecting,
+        );
+        net.set_gameplay_input_enabled(!admission_pause && !reconnecting);
     }
 
     if host.transport.net().is_some() && (checkpoint_always || drain.rewrote_sim_state) {
@@ -2134,6 +2136,42 @@ mod tests {
             incoming,
             outgoing,
         )
+    }
+
+    #[test]
+    fn host_waiting_for_begin_holds_commands_until_the_start_gate_opens() {
+        use crate::game_session::runtime::MultiplayerAdmission;
+        let (channels, _incoming, outgoing, _, _) = NetChannels::new();
+        // The host waits for BeginSim after loading the mission; the deploy
+        // commands are authored in exactly this phase.
+        let admission = MultiplayerAdmission::HostWaitingForBegin;
+        assert!(admission.holds_start_commands());
+        channels.set_defer_inputs(admission.holds_start_commands());
+        channels.set_gameplay_input_enabled(false);
+        channels
+            .send_input(PlayerCommand::DispatchStartupMessage {
+                msg: 1000,
+                arg1: 0,
+                arg2: 0,
+            })
+            .unwrap();
+        assert!(
+            outgoing.try_recv().is_err(),
+            "a deploy command posted before BeginSim is held, not dropped"
+        );
+        // BeginSim arrived and the wall-clock start gate opened.
+        channels.set_defer_inputs(false);
+        channels.set_gameplay_input_enabled(true);
+        match outgoing
+            .try_recv()
+            .expect("the held deploy command is sent once the gate opens")
+        {
+            NetOutbound::Input { command, .. } => assert!(matches!(
+                command,
+                PlayerCommand::DispatchStartupMessage { msg: 1000, .. }
+            )),
+            _ => panic!("wrong outbound"),
+        }
     }
 
     #[test]
