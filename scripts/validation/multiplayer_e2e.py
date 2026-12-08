@@ -1944,12 +1944,16 @@ class ScenarioRun:
                                   quiet_s=QUIET_S)
                 return
             time.sleep(0.1)
-        unmet = [item for item in positives if not self.holds(item)]
+        unmet = []
+        for item in positives:
+            ok, detail, _ = evaluate_expectation(item, self.record())
+            if not ok:
+                unmet.append(f"{item}: {detail}")
         raise ScenarioDeadline(
             f"timed out after {max(SESSION_DEADLINE_S, self.expanded.get('settle_deadline_s', 0))}s "
             f"settling the session; {len(unmet)} "
             "positive expectation(s) never became observable: "
-            + ", ".join(str(item) for item in unmet)
+            + "; ".join(unmet)
         )
 
     def holds(self, expectation):
