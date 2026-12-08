@@ -97,6 +97,9 @@ pub(super) async fn execute(
             }
         }
         SaveLoadRequest::Restart => {
+            if !crate::game_session::save_authority::campaign_slot_writable(host) {
+                return outcome;
+            }
             let campaign = engine.campaign();
             let mid = current_mission_id(campaign, profiles);
             if let Err(err) =

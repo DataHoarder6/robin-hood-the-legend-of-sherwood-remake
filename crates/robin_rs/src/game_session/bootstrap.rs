@@ -259,7 +259,14 @@ impl MissionBootstrap {
         // Playback pins its frame-0 save markers in TimelineRuntime and replays
         // load-back records from those immutable snapshots. It must not create
         // a live disk Restart save or replace the user's previous recovery point.
-        if !playing_back && !self.game.is_sherwood && args.config.capture.map_output.is_none() {
+        // A campaign slot belongs to the authoritative host. A guest keeps no
+        // durable Restart checkpoint: its `Profile_NNN/` surface must stay free
+        // of campaign slots that a later launch could resume as a forked run.
+        if !playing_back
+            && !self.game.is_sherwood
+            && args.config.capture.map_output.is_none()
+            && super::save_authority::campaign_slot_writable(&self.host)
+        {
             let campaign = self.loaded.engine.campaign();
             let mission_id = current_mission_id(campaign, &self.loaded.assets.profile_manager);
             self.restart_save = match callbacks.save_manager.write_restart_save_background(
@@ -2255,6 +2262,115 @@ mod tests {
                 .perk_purchase_rows(&[])
                 .is_empty()
         );
+    }
+
+    /// Every file under `Profile_NNN/`, the campaign slot surface the H41
+    /// harness counts. Install-wide metadata outside that directory is not a
+    /// campaign slot.
+    fn campaign_slot_files(root: &std::path::Path) -> Vec<String> {
+        fn walk(base: &std::path::Path, directory: &std::path::Path, files: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(directory) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(base, &path, files);
+                } else if path
+                    .strip_prefix(base)
+                    .ok()
+                    .and_then(|relative| relative.components().next())
+                    .is_some_and(|first| {
+                        first.as_os_str().to_string_lossy().starts_with("Profile_")
+                    })
+                {
+                    files.push(
+                        path.strip_prefix(base)
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(root, root, &mut files);
+        files.sort();
+        files
+    }
+
+    /// H41: the authoritative host owns the campaign slot; a guest seat must
+    /// never publish `Restart.json`/`saves.json` under `Profile_NNN/`, or a
+    /// later launch could resume a forked campaign from the guest install.
+    #[test]
+    fn host_seat_writes_the_campaign_slot_and_guest_seat_writes_none() {
+        use robin_engine::player_command::PlayerId;
+
+        for (seat, owns_slot) in [(PlayerId::HOST, true), (PlayerId(1), false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let save_root = directory.path().to_string_lossy().into_owned();
+            let mut players =
+                robin_engine::player_profile::PlayerProfileManager::new(save_root.clone());
+            let player = players.create_profile(
+                "Campaign Slot Test".into(),
+                robin_engine::player_profile::DifficultyLevel::Medium,
+            );
+            players.set_active(player);
+            let context = crate::host::ApplicationContext::complete(
+                crate::player_profile_store::PlayerProfileStore::for_directory(&save_root),
+                robin_engine::engine::GlobalOptions::default(),
+                players,
+                crate::key_config_store::KeyConfigStore::new(save_root.clone()),
+                None,
+            )
+            .unwrap();
+            let mut bootstrap = scratch_bootstrap_fixture();
+            bootstrap.host =
+                crate::host::Host::new(context.clone().try_into().unwrap(), 1024.0, 768.0).unwrap();
+            bootstrap.host.transport.test_local_seat(seat);
+            let mut callbacks = crate::main_entry::RustCallbacks::new(context).unwrap();
+            let args = crate::main_entry::MissionRequest::from(crate::main_entry::LaunchConfig {
+                global_options: callbacks.application_context().clone(),
+                cli: crate::main_entry::CliArgs {
+                    record: Some(
+                        directory
+                            .path()
+                            .join("mission-recording")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+
+            bootstrap
+                .prepare_interactive_entry(&mut callbacks, &args)
+                .unwrap();
+            // Drain any queued publication before reading the slot surface:
+            // a background write must not hide behind a later assertion.
+            futures::executor::block_on(bootstrap.complete_restart_save(&mut callbacks));
+            let files = campaign_slot_files(directory.path());
+            if owns_slot {
+                assert!(
+                    files.iter().any(|file| file.ends_with("Restart.json")),
+                    "host campaign slot is missing Restart.json: {files:?}"
+                );
+                assert!(
+                    files.iter().any(|file| file.ends_with("saves.json")),
+                    "host campaign slot is missing saves.json: {files:?}"
+                );
+            } else {
+                assert!(
+                    files.is_empty(),
+                    "guest seat {seat:?} wrote campaign slot files: {files:?}"
+                );
+                assert!(
+                    matches!(bootstrap.restart_save, RestartSaveState::Absent),
+                    "guest seat {seat:?} captured a restart checkpoint"
+                );
+            }
+        }
     }
 
     #[test]
