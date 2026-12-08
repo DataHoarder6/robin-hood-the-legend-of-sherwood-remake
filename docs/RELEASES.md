@@ -1,15 +1,15 @@
 # Releases
 
 A release is a tag in this repo. Seats do not select a channel: they install
-whatever commit the machine repo's `robin-hood` flake input pins. There is no
+whatever the machine repo's `robin` package pin names. There is no
 `services.robin-hood.channel` option — the machine repo's `services.robin-hood`
 options are only `enable` and `browserUrl`. Do not add a channel option to the
 machine repo; the pin is the whole delivery mechanism.
 
 | Release | Source | Published as | How a seat receives it |
 | --- | --- | --- | --- |
-| stable | a `vX.Y.Z` tag on `fork/main` | GitHub release, Velopack packages on the `win` and `linux` package channels, update feed = that tag | set the tag's commit as `?rev=` on `inputs.robin-hood` in the machine repo's `flake.nix`, land that change through `land`, then run `just apps-sync` on each seat |
-| dev | the nightly schedule in `.github/workflows/native-release.yml` | rolling prerelease tagged `nightly-<date>`, version `<base>-nightly.<timestamp>+<sha>`, same package shape | a `fork/main` commit in that same `?rev=` pin; the nightly workflow publishes a package, it does not install anything on a seat |
+| stable | a `vX.Y.Z` tag on `fork/main` | GitHub release, Velopack packages on the `win` and `linux` package channels, update feed = that tag | in the machine repo's `packages/robin-binary/default.nix`, set `version`, the `src` AppImage URL and `hash` to the tag's published asset; land that through `land`, then run `just apps-sync` |
+| dev | the nightly schedule in `.github/workflows/native-release.yml` | rolling prerelease tagged `nightly-<date>`, version `<base>-nightly.<timestamp>+<sha>`, same package shape | the same pin, pointed at the nightly asset; the nightly workflow publishes a package, it does not install anything on a seat |
 
 The daily run first compares the current commit with the last published
 nightly and stops when they match, so an unchanged tree never replaces the
@@ -30,15 +30,18 @@ the tag's sources to the manifest before tagging, regenerate the notes and
 commit both. Nightly prereleases have no manifest entry: they keep the
 boilerplate body and the commit is the only identity the nightly claims.
 
-The pin is always a commit, never a branch: `apps.txt` lists `robin`, and
-`just apps-sync` installs it by flake reference from that input, reading the
-installed store path back after the install (ADR 0026). A rebuild therefore
-reproduces exactly the build the launcher names. `robin --version` prints
-`<version>+<12-hex commit>`; the commit is what distinguishes two installs —
-there is no channel word in the output. Nightly packages live in their own
-release, so a stable install is never offered a nightly update and the reverse
-holds too. To read the current pin, open `flake.nix` in the machine repo rather
-than copying a commit into a doc.
+The pin is a version and a hash, never a branch: `apps.txt` lists `robin`,
+`packages/robin-binary/default.nix` names the upstream Linux AppImage for that
+version with its `hash`, and `just apps-sync` installs it, reading the installed
+store path back after the install (ADR 0026 in nixos-config).
+`modules/system/robin-hood.nix` owns the launcher and the machine-local game
+data path. A rebuild therefore reproduces exactly the build the launcher names.
+`robin --version` prints `<version>+<12-hex commit>`; the commit is what
+distinguishes two installs — there is no channel word in the output. Nightly
+packages live in their own release, so a stable install is never offered a
+nightly update and the reverse holds too. To read the current pin, open
+`packages/robin-binary/default.nix` in the machine repo rather than copying a
+version or hash into a doc.
 
 ## Before a stable tag
 
@@ -101,10 +104,11 @@ with the owner.
    them ([UNATTENDED.md](UNATTENDED.md#autonomous-run-driver)); note generation
    stays with `release-notes.sh`. The human steps below — pin, seat sync and
    browser publish — are unchanged.
-8. Pin the tag's commit in the machine repo: change `?rev=` on the `robin-hood`
-   flake input in `flake.nix` to the tag's commit, land that change through
-   `land`, then run `just apps-sync` on every seat. That pin — not a channel
-   option — is how the seats receive the release.
+8. Pin the release in the machine repo: in
+   `packages/robin-binary/default.nix`, set `version`, the `src` AppImage URL
+   and `hash` to the tag's published asset, land that change through `land`,
+   then run `just apps-sync`. That pin — not a channel option — is how the
+   seats receive the release.
 9. Publish the browser artifact from the same tag with
    `scripts/deploy_web_jautis.sh vX.Y.Z` on `oci-vm`, then run the blocking
    `scripts/release-parity-check.sh vX.Y.Z` there. It fails unless the native
