@@ -40,8 +40,8 @@ Last verified: 2026-11-21
 ## HANDOVER docs
 
 - Target release: later patch
-- Why deferred: `docs/HANDOVER.md` is referenced by `docs/DEFECTS.md` but is
-  absent from the integration ref; reconstructing it is deferred.
+- Why deferred: the old session-handover document is absent from the
+  integration ref; reconstructing it is deferred.
 - No live worktree.
 
 <!-- backlog: key=handover-docs live=no -->

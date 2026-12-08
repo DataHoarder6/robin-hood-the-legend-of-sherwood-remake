@@ -22,7 +22,6 @@
 - [Working in parallel: symptoms, rules, commands](PARALLEL_AGENTS.md) — shared-checkout rules, stale-main recovery, build copies, disk levers, and `just doctor`
 - [Finishing and freezing sessions](SESSION_FINISH.md) — definition of done, FIFO landing, and freeze-not-delete for deferred work
 - [Deferred work backlog](BACKLOG.md) — frozen features: target release and why deferred; live state comes from `scripts/backlog-check.sh`
-- [0.3.0 release evidence](releases/0.3.0.md) — candidate, gate counts, the H23 evidence path, and the still-human two-seat check
 - [Authored map compiler design](slop/AUTHORED_MAP_COMPILER.md) — offline bake pattern, the no-runtime-solver ruling, and the first slice
 - [Android build and packaging](../android/README.md)
 
@@ -37,6 +36,7 @@ does not by itself authorize publishing a release or modifying a live service.
 
 ## Historical assessments and design evidence
 
+- [0.3.0 release evidence](releases/0.3.0.md) — historical, dated record of that release: candidate, gate counts, the H23 evidence path, and the still-human two-seat check. Current release notes are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 - [Interviews](interviews/) contain supporting source material.
 - [Fighting mechanics backlog](slop/fighting-mechanics-backlog.md) — combat is already implemented; the frozen entry is an unscoped placeholder.
 

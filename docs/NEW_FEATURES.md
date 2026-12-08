@@ -2201,7 +2201,7 @@ A list of which additional features we have added, which ones we might still wan
   suite; browser launchers can hand archive bytes directly to the in-memory
   package loader, with no JavaScript evaluation or Emscripten side runtime.
   The author contract, limits, checker workflow, corpus gate, and unresolved
-  product-policy seams are documented in `docs/SPELLFORGE.md`.
+  product-policy seams are documented in `docs/slop/SPELLFORGE.md`.
 
 - **Cold custom-mission save/replay identity.** Every current native save and
   replay carries a mandatory bounded descriptor for its mission basename,
@@ -2262,7 +2262,7 @@ A list of which additional features we have added, which ones we might still wan
   retains immutable full-fidelity records for every attempt (including
   losses and practice replays) and derives totals/bests from those records.
   Only original-game saves are imported; their limited status/recent-mission
-  data remains explicitly incomplete. See `docs/CAMPAIGN_HISTORY.md`.
+  data remains explicitly incomplete. See `docs/slop/CAMPAIGN_HISTORY.md`.
 
 - Item reliability rebalances are implemented as independent Gameplay
   settings. Direct apples can interrupt active swordfights; wasps acquire
@@ -2321,11 +2321,11 @@ A list of which additional features we have added, which ones we might still wan
 
 ### Legendary enemy-placement candidate generator
 
-- A deterministic generator (formerly `docs/legendary-enemy-proposals/generate.py`,
-  which is not part of this repository; TODO: check it in or record where it
-  lives) builds a browser-based mission review from a hackable datadir. It renders authored
-  start facings, walkable surfaces, active and inactive walking paths, and
-  before/after crops for each candidate.
+- A deterministic generator (not part of this repository; TODO: check it in
+  or record where it lives) builds a browser-based mission review from a
+  hackable datadir. It renders authored start facings, walkable surfaces,
+  active and inactive walking paths, and before/after crops for each
+  candidate.
 - The generator accepts mission, surface, background, location, and output
   arguments. It resolves every used soldier profile through the hackable CPF
   profile table, classifies its gameplay role, and renders the profile's actual

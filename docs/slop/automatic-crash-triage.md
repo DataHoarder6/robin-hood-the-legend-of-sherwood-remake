@@ -205,7 +205,7 @@ Exactly what the owner still does:
    (`browser-android-private-campaign.md:60-68`).
 5. Handle LANDED-adjacent judgement: issues the loop marks `ready-for-human`,
    FILED rows (`DEFECTS.md` `deferred`) and BLOCKED capabilities; break-glass
-   gate bypass is human-only (`/home/matt/home/docs/adr/0003-landings-go-through-land.md:41-45`).
+   gate bypass is human-only (estate ADR 0003, landings go through `land`).
 
 Nothing else: capturing, filing, dispatch, gate, landing and comment/close are
 agent work once 1–2 are done.
