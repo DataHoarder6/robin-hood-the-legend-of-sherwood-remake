@@ -1601,8 +1601,8 @@ mod tests {
 
     /// The `CoopRules` field set serialized at v96, from
     /// `git show c64fe2e5a:crates/robin_engine/src/coop.rs`:
-    /// `team` is the v97 addition and `campaign` the v99 one. A new field must
-    /// update this list, the migration and the strip below.
+    /// `team` is the v97 addition and `campaign` the v99 one. The v96 document
+    /// is projected onto the v96 schema, so this pins what survives.
     const V96_COOP_FIELDS: &[&str] = &[
         "assignments",
         "control",
