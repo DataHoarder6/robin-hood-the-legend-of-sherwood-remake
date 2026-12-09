@@ -17,6 +17,13 @@ until a version bump gives it a migration arm; a new version without a
 migration arm is a compile error. A payload document carrying fields the
 current graph does not own is rejected.
 
+The v96 document a test decodes is a current capture projected onto the v96
+field set, and that field set is derived from `c64fe2e5a` and committed as
+`crates/robin_rs/tests/fixtures/save-v96-schema.json`. A genuine v96 save
+fixture must be produced on a build host that can check out and build
+`c64fe2e5a`; until then the gate cannot prove that a real v96 save decodes.
+Fields added after v96 carry serde defaults so a v96 document still loads.
+
 Loading keeps the file's source version on the decoded header, because the
 save catalog and the autosave manifest identity are compared against it. New
 captures carry the current version, and only the current version is written to
