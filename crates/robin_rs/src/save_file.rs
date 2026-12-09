@@ -799,20 +799,91 @@ impl SaveHeader {
             .map_err(anyhow::Error::msg)
     }
 
-    pub fn validate(&self) -> Result<()> {
+    /// Validate the header's own structure: magic, mission identity, immutable
+    /// assets and provenance. Payload version compatibility is deliberately
+    /// not checked here so an index rebuild can still list a save written by
+    /// another build; selecting that slot reports the version error.
+    pub fn validate_structure(&self) -> Result<()> {
         if self.magic != SAVE_MAGIC {
             bail!(
                 "invalid save file magic: expected {SAVE_MAGIC:?}, got {:?}",
                 self.magic
             );
         }
-        SaveFormatVersion::from_u32(self.version)?;
+        // Payload version compatibility is deliberately not checked here:
+        // an index rebuild must still list saves written by another build.
         if self.mission_id == 0 {
             bail!("invalid save mission ID: zero is not a valid mission");
         }
         self.mission_assets.validate().map_err(anyhow::Error::msg)?;
         self.provenance.validate()?;
         Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.validate_structure()?;
+        if !is_supported_save_version(self.version) {
+            bail!(
+                "unsupported save file version: expected {SAVE_FORMAT_VERSION}, got {}",
+                self.version
+            );
+        }
+        Ok(())
+    }
+
+    /// Read only the leading header object of a save payload.
+    ///
+    /// The save index is a cache: a rebuild needs the header's identity
+    /// fields, not the simulation body. The document is streamed and the
+    /// header returned as soon as it is consumed, so a truncated tail after
+    /// the header does not matter.
+    pub fn read_from_payload(path: &Path) -> Result<Self> {
+        let file = fs::File::open(path)
+            .with_context(|| format!("reading save payload {}", path.display()))?;
+        let mut deserializer = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+        let HeaderOnly(header) = HeaderOnly::deserialize(&mut deserializer)
+            .with_context(|| format!("parsing save payload {}", path.display()))?;
+        header.validate_structure()?;
+        Ok(header)
+    }
+}
+
+/// Streams a save payload only until its complete header has been decoded.
+///
+/// Returning from the map visitor before the remaining entries are consumed is
+/// the streaming-deserializer contract: no end-of-document check runs unless
+/// the caller asks for one.
+struct HeaderOnly(SaveHeader);
+
+impl<'de> Deserialize<'de> for HeaderOnly {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct HeaderVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for HeaderVisitor {
+            type Value = HeaderOnly;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a save payload object with a header")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "header" {
+                        return map.next_value::<SaveHeader>().map(HeaderOnly);
+                    }
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Err(serde::de::Error::missing_field("header"))
+            }
+        }
+
+        deserializer.deserialize_map(HeaderVisitor)
     }
 }
 
@@ -1758,6 +1829,55 @@ mod tests {
         assert!(!header.multiplayer_diagnostic);
         assert_eq!(header.provenance, test_provenance());
         header.validate().unwrap();
+    }
+
+    #[test]
+    fn payload_header_reader_stops_at_the_header() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("payload.json");
+        let header = SaveHeader::new(
+            42,
+            test_mission_assets(),
+            "Header only".into(),
+            test_provenance(),
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({ "header": header.clone() })).unwrap(),
+        )
+        .unwrap();
+        let read = SaveHeader::read_from_payload(&path).unwrap();
+        assert_eq!(read.mission_id, 42);
+        assert_eq!(read.provenance, test_provenance());
+
+        // A tail the full decoder would reject is never parsed.
+        let mut truncated = std::fs::read(&path).unwrap();
+        truncated.extend_from_slice(b", not valid payload");
+        std::fs::write(&path, &truncated).unwrap();
+        assert!(SaveHeader::read_from_payload(&path).is_ok());
+
+        // A document without a header is a named error, not an empty header.
+        std::fs::write(&path, br#"{"engine": {}}"#).unwrap();
+        let error = SaveHeader::read_from_payload(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("missing field `header`"),
+            "{error:#}"
+        );
+
+        // An incompatible payload version remains readable as a header: the
+        // version is reported when the slot is selected for loading.
+        let mut newer = header;
+        newer.version = SAVE_FORMAT_VERSION + 3;
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({ "header": newer })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            SaveHeader::read_from_payload(&path).unwrap().version,
+            SAVE_FORMAT_VERSION + 3
+        );
     }
 
     #[test]
