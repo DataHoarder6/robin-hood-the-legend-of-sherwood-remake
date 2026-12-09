@@ -33,7 +33,7 @@ jobs:
     outputs:
       wasm-release: ${{ steps.changed.outputs.wasm-release }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Detect a release-plan change
         id: changed
@@ -61,7 +61,7 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Install pinned Rust toolchain
         # rustfmt is pinned in rust-toolchain.toml.
@@ -76,7 +76,7 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
@@ -104,7 +104,7 @@ jobs:
         suite: [core, scripting-llvm, engine, assets, protocols, services, parity, client, client-release, tools, wasm, wasm-release, wasm-tests, browser-audio, gpu, gpu-gl, host]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Install Linux build dependencies
         run: |
@@ -143,7 +143,7 @@ jobs:
         run: sudo apt-get install -y libegl1:amd64 libegl-mesa0:amd64 libgles2:amd64 xvfb xauth
 
       - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: tests-${{ matrix.suite }}
 
@@ -170,7 +170,7 @@ jobs:
       - name: Provision matched Chrome and ChromeDriver
         if: matrix.suite == 'browser-audio'
         id: audio-chrome
-        uses: browser-actions/setup-chrome@48483d551c22a1fe6154c6a195ccc6d5773dc8c4 # v2
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2
         with:
           chrome-version: stable
           install-chromedriver: true
@@ -198,7 +198,7 @@ jobs:
 
       - name: Retain browser acceptance evidence
         if: always() && matrix.suite == 'browser-audio'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: browser-audio-evidence
           path: ${{ runner.temp }}/browser-audio-evidence
@@ -215,7 +215,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Install pinned pnpm and Node.js
         uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
         with:
@@ -236,7 +236,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Install pinned pnpm and Node.js
         uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
         with:
