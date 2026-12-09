@@ -22,6 +22,62 @@ use crate::binary_reader::{Reader, checked_range};
 use robin_data_io::sbfile::{SbFile, SbFileSystem};
 
 // ---------------------------------------------------------------------------
+// SpriteBankError
+// ---------------------------------------------------------------------------
+
+/// A `.dic` sprite index that cannot be trusted to describe its `.bks` bank.
+///
+/// The index and the bank are a pair: the bank is raw packed words with no
+/// header or signature of its own, so the index is the only description of
+/// it. These errors are the cases where that description is internally
+/// inconsistent (or belongs to another bank) instead of merely incomplete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpriteBankError {
+    /// A bank signature is the identity every `.rhs` profile validates
+    /// against; zero is not an identity.
+    ZeroSignature,
+    /// This holder already carries a bank identity and the index is for a
+    /// different bank.
+    SignatureMismatch { loaded: u32, index: u32 },
+    /// Bytes remain after the last sprite record.
+    TrailingIndexBytes { remaining: usize },
+    /// The sprite spans do not cover exactly the bank storage: either a
+    /// prefix/suffix is unreferenced, or spans overlap.
+    BankNotCovered {
+        bank_bytes: u64,
+        first: u64,
+        end: u64,
+        described_bytes: u64,
+    },
+}
+
+impl std::fmt::Display for SpriteBankError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ZeroSignature => write!(f, "sprite index signature is zero"),
+            Self::SignatureMismatch { loaded, index } => write!(
+                f,
+                "sprite index is for bank signature {index:#x}, but this frame holder holds {loaded:#x}"
+            ),
+            Self::TrailingIndexBytes { remaining } => {
+                write!(f, "sprite index has {remaining} trailing byte(s)")
+            }
+            Self::BankNotCovered {
+                bank_bytes,
+                first,
+                end,
+                described_bytes,
+            } => write!(
+                f,
+                "sprite bank is {bank_bytes} bytes but the sprite index describes {described_bytes} bytes spanning {first}..{end}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SpriteBankError {}
+
+// ---------------------------------------------------------------------------
 // SpriteVariant
 // ---------------------------------------------------------------------------
 
@@ -556,7 +612,9 @@ pub struct FrameHolder {
     /// Global "blip" shadow intensity (for highlighted characters).
     blip_shadow: u16,
 
-    /// Bank file signature for validation.
+    /// Bank identity, shared with every `.rhs` profile that belongs to it.
+    /// Zero means no bank has been loaded yet; a bank load never replaces a
+    /// nonzero identity with a different value.
     signature: u32,
 
     /// Shared backing storage for bank-backed sprites' packed data.
@@ -710,12 +768,37 @@ impl FrameHolder {
         self.sprites.len()
     }
 
+    /// Width of bank sprite `index`, in pixels.
+    ///
+    /// # Panics
+    /// Panics when `index` is outside the bank. Bank ids come from loaded
+    /// sprite-profile data, so an id outside the bank is corrupt mission
+    /// data and the draw path treats it as fatal. A caller holding an
+    /// unvalidated id uses
+    /// [`PixelOpacityLookup::sprite_dimensions`](robin_engine_types::PixelOpacityLookup::sprite_dimensions),
+    /// which returns `Option`.
     pub fn sprite_width(&self, index: u32) -> u16 {
-        self.sprites[index as usize].width
+        let Some(sprite) = self.sprites.get(index as usize) else {
+            panic!(
+                "sprite {index} is not in the bank ({} sprites)",
+                self.sprites.len()
+            );
+        };
+        sprite.width
     }
 
+    /// Height of bank sprite `index`, in pixels.
+    ///
+    /// # Panics
+    /// Panics when `index` is outside the bank; see [`Self::sprite_width`].
     pub fn sprite_height(&self, index: u32) -> u16 {
-        self.sprites[index as usize].height
+        let Some(sprite) = self.sprites.get(index as usize) else {
+            panic!(
+                "sprite {index} is not in the bank ({} sprites)",
+                self.sprites.len()
+            );
+        };
+        sprite.height
     }
 
     /// Packed pixel data for a sprite, or `None` for sentinel (zero-size)
@@ -1001,11 +1084,14 @@ impl FrameHolder {
     /// (packed pixel data) in the given data directory.
     ///
     /// The `.dic` file contains:
-    /// - `u32` signature
+    /// - `u32` signature (the bank identity every `.rhs` profile validates)
     /// - `u16` num_dictionaries, then for each: `u16` num_entries + `num_entries * 8` bytes
     /// - `u32` num_sprites, then for each: 14-byte [`BankSpriteIndex`]
     ///
     /// The `.bks` file is the raw packed sprite data referenced by byte-position offsets.
+    /// It carries no header or signature, so the sprite spans must describe
+    /// exactly the whole file; a mismatched pair is rejected rather than
+    /// parsed.
     pub fn initialize_sprite_bank(&mut self, data_dir: &str) -> Result<()> {
         self.initialize_legacy_sprite_bank_with_progress_and_files(
             data_dir,
@@ -1255,7 +1341,8 @@ impl FrameHolder {
         let dic_bytes = files
             .read_shared(&dic_path)
             .map_err(|e| anyhow!("read sprite index '{dic_path}': error {e}"))?;
-        self.load_sprite_index_bytes(&dic_bytes, bank_len_words, progress)?;
+        self.load_sprite_index_bytes(&dic_bytes, bank_len_words, progress)
+            .with_context(|| format!("parse sprite index '{dic_path}'"))?;
         self.sprite_streaming = None;
         self.bank = Some(Arc::new(storage));
 
@@ -1287,7 +1374,19 @@ impl FrameHolder {
 
         // The original game reads the signature,
         // dictionary table, then packed `BankSpriteIndex` records in this order.
-        self.signature = reader.u32("sprite index signature")?;
+        // The signature is the bank's identity: every `.rhs` profile carries it,
+        // and a holder already bound to a bank must not silently adopt another.
+        let signature = reader.u32("sprite index signature")?;
+        if signature == 0 {
+            return Err(SpriteBankError::ZeroSignature.into());
+        }
+        if self.signature != 0 && self.signature != signature {
+            return Err(SpriteBankError::SignatureMismatch {
+                loaded: self.signature,
+                index: signature,
+            }
+            .into());
+        }
 
         let num_dicts = reader.u16("sprite index dictionary count")? as usize;
         reader.validate_count(num_dicts, 2, "sprite index dictionary count", 4)?;
@@ -1326,6 +1425,13 @@ impl FrameHolder {
         self.sprites.clear();
         self.sprites.reserve(num_sprites);
 
+        // The `.bks` has no header or signature, so the index must describe it
+        // exactly: spans start at 0, end at the bank's end, and neither skip
+        // nor overlap bytes. This is what rejects a `.bks`/`.dic` pair from
+        // different installations.
+        let bank_bytes = bank_len_words as u64 * 2;
+        let mut described: Option<(u64, u64, u64)> = None;
+
         for sprite_index in 0..num_sprites {
             let bytes = reader.take(
                 BankSpriteIndex::PACKED_SIZE,
@@ -1345,6 +1451,14 @@ impl FrameHolder {
                 })?;
 
             let bank_span = bank_span_for_index(bank_len_words, &idx, sprite_index)?;
+            if let Some(span) = bank_span {
+                let start = u64::from(span.offset_words) * 2;
+                let end = start + u64::from(span.len_words) * 2;
+                let entry = described.get_or_insert((start, end, 0));
+                entry.0 = entry.0.min(start);
+                entry.1 = entry.1.max(end);
+                entry.2 += end - start;
+            }
 
             self.sprites.push(PackedSprite {
                 validation: Default::default(),
@@ -1359,6 +1473,27 @@ impl FrameHolder {
                 dictionary_index: dict_index,
             });
         }
+
+        let (first, end, described_bytes) = described.unwrap_or((0, 0, 0));
+        if first != 0 || end != bank_bytes || described_bytes != end - first {
+            return Err(SpriteBankError::BankNotCovered {
+                bank_bytes,
+                first,
+                end,
+                described_bytes,
+            }
+            .into());
+        }
+
+        if reader.remaining() != 0 {
+            return Err(SpriteBankError::TrailingIndexBytes {
+                remaining: reader.remaining(),
+            }
+            .into());
+        }
+
+        // Commit the identity only after the whole index described its bank.
+        self.signature = signature;
 
         Ok(())
     }
@@ -1919,7 +2054,8 @@ mod tests {
                 .unwrap();
             let mut index = signature.to_le_bytes().to_vec();
             index.extend_from_slice(&0u16.to_le_bytes());
-            index.extend_from_slice(&0u32.to_le_bytes());
+            index.extend_from_slice(&1u32.to_le_bytes());
+            index.extend_from_slice(&sprite_index_bytes(0, 2, UNMAPPED_DICT));
             assets
                 .install_preloaded_asset("Data/robinhood.dic", index)
                 .unwrap();
@@ -1988,6 +2124,134 @@ mod tests {
         let error = bank_span_for_index(1, &index, 7).unwrap_err();
         assert!(error.to_string().contains("sprite index record 7"));
         assert!(error.to_string().contains("not 16-bit aligned"));
+    }
+
+    const BANK_SIGNATURE: u32 = 0x1234_5678;
+
+    /// A complete `.dic` index: signature, no dictionaries, `sprites` records.
+    fn bank_index(signature: u32, sprites: &[(u32, u32)]) -> Vec<u8> {
+        let mut bytes = signature.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&(sprites.len() as u32).to_le_bytes());
+        for &(position, size) in sprites {
+            bytes.extend_from_slice(&sprite_index_bytes(position, size, UNMAPPED_DICT));
+        }
+        bytes
+    }
+
+    #[test]
+    fn bank_index_must_describe_the_whole_bank() {
+        for (bank_len_words, spans) in [(0usize, vec![]), (4, vec![(0u32, 4u32), (4, 4)])] {
+            let mut holder = FrameHolder::new();
+            holder
+                .load_sprite_index_bytes(
+                    &bank_index(BANK_SIGNATURE, &spans),
+                    bank_len_words,
+                    &mut |_| {},
+                )
+                .unwrap();
+        }
+        for (bank_len_words, spans, reason) in [
+            (4usize, vec![(0u32, 4u32)], "unreferenced tail"),
+            (4, vec![(4, 4)], "unreferenced head"),
+            (4, vec![(0, 2), (4, 2)], "gap"),
+            (4, vec![(0, 4), (0, 4)], "overlap"),
+            (4, vec![], "no sprites"),
+        ] {
+            let mut holder = FrameHolder::new();
+            let error = holder
+                .load_sprite_index_bytes(
+                    &bank_index(BANK_SIGNATURE, &spans),
+                    bank_len_words,
+                    &mut |_| {},
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<SpriteBankError>(),
+                    Some(SpriteBankError::BankNotCovered { .. })
+                ),
+                "{reason}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn mismatched_bank_pair_is_rejected() {
+        let assets = Arc::new(robin_util::asset_fs::AssetVfs::new());
+        assets
+            .install_preloaded_asset("Data/robinhood.bks", vec![0u8; 8])
+            .unwrap();
+        assets
+            .install_preloaded_asset("Data/robinhood.dic", bank_index(BANK_SIGNATURE, &[(0, 4)]))
+            .unwrap();
+        let error = FrameHolder::from_data_dir_with_files(".", &SbFileSystem::new(assets.clone()))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("sprite bank is 8 bytes"),
+            "{error:#}"
+        );
+
+        assets
+            .install_preloaded_asset("Data/robinhood.dic", bank_index(BANK_SIGNATURE, &[(0, 8)]))
+            .unwrap();
+        let holder =
+            FrameHolder::from_data_dir_with_files(".", &SbFileSystem::new(assets)).unwrap();
+        assert_eq!(holder.num_sprites(), 1);
+    }
+
+    #[test]
+    fn bank_signature_is_a_stable_nonzero_identity() {
+        let mut holder = FrameHolder::new();
+        let error = holder
+            .load_sprite_index_bytes(&bank_index(0, &[]), 0, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SpriteBankError>(),
+            Some(&SpriteBankError::ZeroSignature)
+        );
+
+        holder
+            .load_sprite_index_bytes(&bank_index(7, &[]), 0, &mut |_| {})
+            .unwrap();
+        let error = holder
+            .load_sprite_index_bytes(&bank_index(8, &[]), 0, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SpriteBankError>(),
+            Some(&SpriteBankError::SignatureMismatch {
+                loaded: 7,
+                index: 8
+            })
+        );
+    }
+
+    #[test]
+    fn sprite_index_trailing_bytes_are_rejected() {
+        let mut bytes = bank_index(BANK_SIGNATURE, &[(0, 2)]);
+        bytes.extend_from_slice(&[0, 0]);
+        let mut holder = FrameHolder::new();
+        let error = holder
+            .load_sprite_index_bytes(&bytes, 1, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SpriteBankError>(),
+            Some(&SpriteBankError::TrailingIndexBytes { remaining: 2 })
+        );
+    }
+
+    #[test]
+    fn out_of_range_sprite_access_is_an_error() {
+        use robin_engine_types::PixelOpacityLookup;
+        let holder = FrameHolder::new();
+        assert_eq!(holder.sprite_dimensions(0), None);
+        assert!(holder.try_packed_data(0).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "sprite 3 is not in the bank (0 sprites)")]
+    fn sprite_width_panics_only_outside_the_bank() {
+        let _ = FrameHolder::new().sprite_width(3);
     }
 
     #[test]
