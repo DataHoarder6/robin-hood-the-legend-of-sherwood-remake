@@ -17,7 +17,7 @@ Line numbers in file lists are from refactored base `e2a07835`; prefer the named
 - Worktree: `~/git/robin-hood-remake/.worktrees/teammate-cursors`, branch `feat/teammate-cursors`, base `8eece78e1`. `fork/main` is integration; `land` refuses this repo (ADR 0004) — push the branch and use the repo's own loop.
 - Never set `CARGO_TARGET_DIR` or `--target-dir`; no `git stash`; commit by pathspec (`git commit -- <files>`).
 - Only test entry point is `bash scripts/check-quality.sh SUITE`; this host cannot compile, so verify with `bash scripts/remote-check.sh SUITE` (suites `engine`, `client`, `format`). Run cargo unfiltered.
-- Append every new `NetMsg` variant **after** the last variant; bump the single `NET_PROTOCOL_VERSION` in `crates/robin_run_types/src/lib.rs` 72 → 73 and add its history line. `CURRENT_RANKED_NETWORK_PROTOCOL_VERSION_V1` is now derived from it — do not edit `robin_run_protocol`.
+- Append every new `NetMsg` variant **after** the last variant; bump the single `NET_PROTOCOL_VERSION` in `crates/robin_run_types/src/lib.rs` 72 → 73 and add its history line. `robin_run_protocol` derives its ranked version constants from `robin_run_types` — do not edit them there.
 - No new transport channel, no unreliable delivery, no extrapolation, no dead reckoning.
 - Presentation-only: cursor data never enters `SimConfig`, `PlayerCommand`, `BroadcastInput`, replay, rollback, or state hashes.
 - New player-visible feature must be recorded in `docs/NEW_FEATURES.md` (repo AGENTS.md §Repo structure).

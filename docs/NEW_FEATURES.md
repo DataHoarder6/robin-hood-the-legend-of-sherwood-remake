@@ -1208,8 +1208,8 @@ A list of which additional features we have added, which ones we might still wan
   any existing output are never overwritten.
 
 - **Replay compatibility across commits.** The verifier accepts any replay
-  whose replay schema and network protocol versions match its own, without
-  matching client source commits or save-format versions. Upload,
+  whose replay schema matches its own, without matching client source commits,
+  network protocol versions, or save-format versions. Upload,
   verification, download, and playback preserve the recording's source
   metadata. Compact replay links use the current browser runtime. Signatures,
   resource bounds, and deterministic replay checks remain enforced.
@@ -2151,7 +2151,7 @@ A list of which additional features we have added, which ones we might still wan
   publish the decision that closes a shared modal. Replacement missions
   consume a one-shot continuation containing the same session id,
   authenticated owner/seat roster, expected player count, and pinned relay
-  route. Durable browser identities and process-held native client identities
+  route. Durable browser identities and durable native client identities
   therefore reclaim the same seats without nickname authority or a stale-relay
   reconnect race. The native server rejects peer-authored deterministic
   settings, campaign mutations, modal decisions, and seat-lifecycle commands
