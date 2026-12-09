@@ -1014,9 +1014,9 @@ impl LevelGrid {
                         sector.sector_type.is_motion() && sector.sector_type.is_area()
                     })
                     .collect::<Vec<_>>();
-                match candidates.as_slice() {
-                    [index] => Ok(*index),
-                    [] => Err(SectorResolutionError::NoPositionSector { number }),
+                match candidates.len() {
+                    1 => Ok(candidates[0]),
+                    0 => Err(SectorResolutionError::NoPositionSector { number }),
                     _ => Err(SectorResolutionError::AmbiguousPositionSector { number, candidates }),
                 }
             }
