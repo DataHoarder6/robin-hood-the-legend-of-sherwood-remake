@@ -464,15 +464,15 @@ mod tests {
     fn verifier_job_rejects_limits_above_the_compiled_ceilings() {
         let base = job();
         assert!(base.validate().is_ok());
-        let ceiling = DEFAULT_REPLAY_ADMISSION_LIMITS;
         let mut over = base.clone();
-        over.limits.max_input_bytes = ceiling.max_input_bytes + 1;
+        over.limits.max_input_bytes = DEFAULT_REPLAY_ADMISSION_LIMITS.max_input_bytes + 1;
         assert!(over.validate().is_err());
         let mut window = base.clone();
-        window.limits.max_zstd_window_log = ceiling.max_zstd_window_log + 1;
+        window.limits.max_zstd_window_log = DEFAULT_REPLAY_ADMISSION_LIMITS.max_zstd_window_log + 1;
         assert!(window.validate().is_err());
         let mut typed = base.clone();
-        typed.limits.max_total_typed_work = ceiling.max_total_typed_work + 1;
+        typed.limits.max_total_typed_work =
+            DEFAULT_REPLAY_ADMISSION_LIMITS.max_total_typed_work + 1;
         assert!(typed.validate().is_err());
         let mut zero = base.clone();
         zero.limits.max_zstd_window_log = 0;

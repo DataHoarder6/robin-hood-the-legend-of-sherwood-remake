@@ -265,7 +265,7 @@ impl ReplayAdmissionLimits {
                 ceiling.max_campaign_snapshot_depth,
             ),
         ] {
-            if value < minimum || value > maximum {
+            if !(minimum..=maximum).contains(&value) {
                 return Err(ValidationError::OutOfRange {
                     field,
                     minimum,
