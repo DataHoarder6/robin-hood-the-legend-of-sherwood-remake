@@ -305,6 +305,7 @@ pub mod key_config;
 pub mod key_config_store;
 pub(crate) mod leaderboard;
 pub mod leaderboard_registration;
+pub(crate) mod persistence_input;
 pub(crate) use leaderboard::http as leaderboard_http;
 pub(crate) use leaderboard::mission_end as leaderboard_mission_end;
 pub(crate) use leaderboard::preferences as leaderboard_preferences;
