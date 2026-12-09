@@ -80,11 +80,12 @@ pub(super) fn begin_deferred_campaign_exit(
         "campaign exit cannot overwrite another pending save/load request"
     );
     let engine_bytes = engine.encode_native_snapshot();
+    let state_hash = robin_engine::replay::state_hash(engine);
     let wire_bytes = engine_bytes.len() as u64;
     let id = transport
         .net()
         .expect("deferred multiplayer campaign exit lost its transport")
-        .begin_campaign_exit_transition(GameCode::LevelInterrupted, engine_bytes)
+        .begin_campaign_exit_transition(GameCode::LevelInterrupted, engine_bytes, state_hash)
         .unwrap_or_else(|error| panic!("failed to begin multiplayer campaign transition: {error}"));
     transport.prepare_snapshot_transition(PendingSnapshotTransition::new(
         id,

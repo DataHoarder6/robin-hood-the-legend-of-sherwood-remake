@@ -287,7 +287,10 @@ impl ServerHandle {
 }
 
 pub(super) fn publish_context_continuation(context: &ServerContext) {
-    let peers = context.peers.lock();
+    let mut peers = context.peers.lock();
+    // A continuation publishes live ownership only: an expired reservation is
+    // not renewed just because the transport is being replaced.
+    peers.expire_seat_reservations(web_time::Instant::now());
     let owner_seats = peers.sessions.owner_seats();
     publish_host_session_continuation(
         &context.campaign,
@@ -434,6 +437,27 @@ impl ServerPeers {
             }
         }
         seats.publish(mask);
+    }
+
+    /// Drop reservations whose reconnect window closed, except the seats a
+    /// pending transition is still awaiting (it has its own deadline).
+    pub(super) fn expire_seat_reservations(
+        &mut self,
+        now: web_time::Instant,
+    ) -> Vec<(PeerOwner, u8)> {
+        let protected = self
+            .transitions
+            .pending()
+            .map(|transition| transition.awaiting.clone())
+            .unwrap_or_default();
+        let expired = self.sessions.expire_reservations(now, &protected);
+        if !expired.is_empty() {
+            tracing::info!(
+                seats = ?expired,
+                "multiplayer: expired seat reservations"
+            );
+        }
+        expired
     }
 }
 
@@ -1165,7 +1189,7 @@ pub(super) fn finish_seat_connections(context: &ServerContext, seats: &[u8]) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .map(|(frame, _)| *frame);
+        .map(|snapshot| snapshot.frame);
     let begin_frame = snapshot_frame.map_or(frame, |snapshot_frame| snapshot_frame.max(frame));
     let begin_start_epoch_ms = if begin_frame != frame {
         match try_current_epoch_ms()
@@ -1239,6 +1263,7 @@ async fn run_barrier_watchdog(context: Arc<ServerContext>) {
                     "multiplayer: evicted unresponsive peers from snapshot transition"
                 );
             }
+            peers.expire_seat_reservations(web_time::Instant::now());
             let committed = take_committed_snapshot_transition(&mut peers);
             // The replacement mission resets readiness; evaluating it in the
             // same tick would start the old state for the new transport.
@@ -1423,6 +1448,8 @@ pub(super) fn prepare_peer_session(
     // Claim/reclaim a seat by authenticated owner, never by editable nickname.
     let (seat_claim, write_rx) = {
         let mut p = context.peers.lock();
+        // The transition gate and the seat claim must see one reservation set.
+        p.expire_seat_reservations(web_time::Instant::now());
         let returning_seat = p.sessions.owner_seat(owner);
         if let Some(transition) = p.transitions.pending()
             && !returning_seat.is_some_and(|seat| transition.awaiting.contains(&seat))
@@ -1479,22 +1506,25 @@ pub(super) fn prepare_peer_session(
             // game loop; the snapshot value is only ever replaced
             // wholesale, so recover it if a prior holder panicked
             // instead of silently skipping the snapshot send.
-            let snapshot_frame = if let Some((frame, bytes)) = context
+            let snapshot_frame = if let Some(snapshot) = context
                 .initial_snapshot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
             {
+                let frame = snapshot.frame;
+                let state_hash = snapshot.state_hash;
                 tracing::info!(
                     seat = assigned_seat_u8,
                     frame,
-                    bytes = bytes.len(),
+                    bytes = snapshot.engine_bytes.len(),
                     "sending initial snapshot to peer"
                 );
                 writer
                     .try_send(NetMsg::InitialSnapshot {
                         frame,
-                        engine_bytes: bytes,
+                        engine_bytes: snapshot.engine_bytes,
+                        state_hash,
                     })
                     .map_err(|_| writer_closed("writer queue closed before InitialSnapshot"))?;
                 p.sessions.record_snapshot_sent(assigned_seat_u8, frame);

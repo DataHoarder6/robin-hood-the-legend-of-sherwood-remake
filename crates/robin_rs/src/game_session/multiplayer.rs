@@ -140,6 +140,27 @@ pub(crate) enum SessionProtocolFailure {
     /// The host transport reports a rejected commit as text.
     #[error("{0}")]
     TransitionCommit(String),
+    /// The sender's declared state hash does not match the snapshot the
+    /// receiver decoded or adopted.
+    #[error(
+        "multiplayer: {transfer} at frame {frame} state hash mismatch: sender declared {declared:016x}, receiver computed {observed:016x}"
+    )]
+    SnapshotHashMismatch {
+        transfer: &'static str,
+        frame: u32,
+        declared: u64,
+        observed: u64,
+    },
+    /// The sender's declared state hash does not match the transition state
+    /// the receiver decoded or adopted.
+    #[error(
+        "multiplayer: {transfer} state hash mismatch: sender declared {declared:016x}, receiver computed {observed:016x}"
+    )]
+    TransitionHashMismatch {
+        transfer: &'static str,
+        declared: u64,
+        observed: u64,
+    },
     #[error("invalid multiplayer admission ordering: state {state:?}, event {event:?}")]
     AdmissionOrdering {
         state: super::runtime::MultiplayerAdmission,
@@ -231,6 +252,44 @@ fn require_protocol(condition: bool, message: &'static str) -> Result<(), Multip
 /// An engine channel call failed with text `detail`.
 fn channel_failure(context: &'static str, detail: String) -> MultiplayerSessionError {
     SessionProtocolFailure::Channel { context, detail }.into()
+}
+
+/// The host snapshot at `frame` is exactly the state its sender declared.
+fn require_snapshot_hash(
+    transfer: &'static str,
+    frame: u32,
+    declared: u64,
+    observed: u64,
+) -> Result<(), MultiplayerSessionError> {
+    if declared == observed {
+        Ok(())
+    } else {
+        Err(SessionProtocolFailure::SnapshotHashMismatch {
+            transfer,
+            frame,
+            declared,
+            observed,
+        }
+        .into())
+    }
+}
+
+/// The transition state is exactly the state its sender declared.
+fn require_transition_hash(
+    transfer: &'static str,
+    declared: u64,
+    observed: u64,
+) -> Result<(), MultiplayerSessionError> {
+    if declared == observed {
+        Ok(())
+    } else {
+        Err(SessionProtocolFailure::TransitionHashMismatch {
+            transfer,
+            declared,
+            observed,
+        }
+        .into())
+    }
 }
 
 /// Announce this peer as ready for `frame` and record it.
@@ -754,7 +813,8 @@ impl NetDrain<'_> {
             NetEvent::InitialSnapshot {
                 frame,
                 engine_bytes,
-            } => self.on_initial_snapshot(frame, engine_bytes)?,
+                state_hash,
+            } => self.on_initial_snapshot(frame, engine_bytes, state_hash)?,
             NetEvent::PeerStateHash(robin_engine::multiplayer::StateHashReport {
                 frame,
                 hash,
@@ -939,6 +999,7 @@ impl NetDrain<'_> {
         &mut self,
         frame: u32,
         engine_bytes: Vec<u8>,
+        state_hash: u64,
     ) -> Result<(), MultiplayerSessionError> {
         let effective_frame = self.effective_frame;
         let replacing_prediction_future = self.host.transport.reconnecting();
@@ -957,7 +1018,12 @@ impl NetDrain<'_> {
         // cleanly, so this is the same path as mid-mission
         // rejoin without advancing the frame cursor.
         if frame == 0 && effective_frame == 0 {
-            return self.on_frame_zero_snapshot(frame, &engine_bytes, replacing_prediction_future);
+            return self.on_frame_zero_snapshot(
+                frame,
+                &engine_bytes,
+                state_hash,
+                replacing_prediction_future,
+            );
         }
 
         // Mid-mission rejoin (frame > 0): atomically adopt the host's
@@ -965,6 +1031,12 @@ impl NetDrain<'_> {
         // once from the locally loaded LevelAssets.
         match Engine::decode_native_snapshot(&engine_bytes) {
             Ok(snapshot) => {
+                require_snapshot_hash(
+                    "initial snapshot",
+                    frame,
+                    state_hash,
+                    robin_engine::replay::state_hash(&snapshot),
+                )?;
                 let host = &*self.host;
                 if let Err(error) =
                     attach_snapshot_spellforge_runtime(&snapshot, self.assets, || {
@@ -981,6 +1053,12 @@ impl NetDrain<'_> {
                 }
                 match Engine::adopt_authoritative_snapshot(snapshot, self.assets.as_ref()) {
                     Ok(adopted_engine) => {
+                        require_snapshot_hash(
+                            "initial snapshot adoption",
+                            frame,
+                            state_hash,
+                            robin_engine::replay::state_hash(&adopted_engine),
+                        )?;
                         self.manager.engine = adopted_engine;
                         self.admission_events
                             .push(MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame });
@@ -1026,12 +1104,14 @@ impl NetDrain<'_> {
         &mut self,
         frame: u32,
         engine_bytes: &[u8],
+        declared_hash: u64,
         replacing_prediction_future: bool,
     ) -> Result<(), MultiplayerSessionError> {
         let local_hash = robin_engine::replay::state_hash(&self.manager.engine);
         match Engine::decode_native_snapshot(engine_bytes) {
             Ok(snapshot) => {
                 let snap_hash = robin_engine::replay::state_hash(&snapshot);
+                require_snapshot_hash("frame-0 snapshot", frame, declared_hash, snap_hash)?;
                 if local_hash == snap_hash {
                     self.admission_events
                         .push(MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame });
@@ -1063,11 +1143,16 @@ impl NetDrain<'_> {
                     }
                     match Engine::adopt_authoritative_snapshot(snapshot, self.assets.as_ref()) {
                         Ok(adopted) => {
+                            let adopted_hash = robin_engine::replay::state_hash(&adopted);
+                            require_snapshot_hash(
+                                "frame-0 snapshot adoption",
+                                frame,
+                                declared_hash,
+                                adopted_hash,
+                            )?;
                             self.manager.engine = adopted;
                             self.admission_events
                                 .push(MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame });
-                            let adopted_hash =
-                                robin_engine::replay::state_hash(&self.manager.engine);
                             tracing::info!(
                                 local = format!("{local_hash:016x}"),
                                 snap = format!("{snap_hash:016x}"),
@@ -1136,11 +1221,17 @@ impl NetDrain<'_> {
             robin_engine::multiplayer::SnapshotTransitionPayload::Save {
                 mission_id,
                 save_bytes,
+                state_hash,
             } => {
                 let save: crate::save_file::GameSaveFile = serde_json::from_slice(&save_bytes)
                     .map_err(SessionProtocolFailure::TransitionPayload)?;
                 save.validate_current_schema()
                     .map_err(SessionProtocolFailure::TransitionSchema)?;
+                require_transition_hash(
+                    "save transition",
+                    state_hash,
+                    robin_engine::replay::state_hash(&save.engine),
+                )?;
                 require_protocol(
                     save.header.mission_id == mission_id,
                     "snapshot transition wire mission differs from its exact payload",
@@ -1160,6 +1251,7 @@ impl NetDrain<'_> {
             robin_engine::multiplayer::SnapshotTransitionPayload::CampaignExit {
                 exit_code,
                 engine_bytes,
+                state_hash,
             } => {
                 require_protocol(
                     matches!(
@@ -1172,12 +1264,17 @@ impl NetDrain<'_> {
                 )?;
                 let decoded = Engine::decode_native_snapshot(&engine_bytes)
                     .map_err(SessionProtocolFailure::CampaignSnapshotDecode)?;
-                let received_hash = robin_engine::replay::state_hash(&decoded);
+                require_transition_hash(
+                    "campaign exit transition",
+                    state_hash,
+                    robin_engine::replay::state_hash(&decoded),
+                )?;
                 let adopted = Engine::adopt_authoritative_snapshot(decoded, assets)
                     .map_err(SessionProtocolFailure::CampaignSnapshotAdopt)?;
-                require_protocol(
-                    robin_engine::replay::state_hash(&adopted) == received_hash,
-                    "campaign transition state changed during level attachment",
+                require_transition_hash(
+                    "campaign exit adoption",
+                    state_hash,
+                    robin_engine::replay::state_hash(&adopted),
                 )?;
                 crate::host::PendingSnapshotTransitionPayload::CampaignExit {
                     exit_code,
@@ -1906,9 +2003,10 @@ mod story_regression;
 #[cfg(test)]
 mod tests {
     use super::{
-        MultiplayerAdmissionEvent, MultiplayerSessionError, attach_snapshot_spellforge_runtime,
-        drain_net_inputs, resolve_publication_preference, rewind_from_recent_timeline_history,
-        validate_multiplayer_launch_args, validate_preflighted_content,
+        MultiplayerAdmissionEvent, MultiplayerSessionError, SessionProtocolFailure,
+        attach_snapshot_spellforge_runtime, drain_net_inputs, resolve_publication_preference,
+        rewind_from_recent_timeline_history, validate_multiplayer_launch_args,
+        validate_preflighted_content,
     };
     use crate::host::Host;
     use crate::multiplayer::{NetChannels, NetEvent, NetOutbound};
@@ -2221,6 +2319,7 @@ mod tests {
                 SnapshotTransitionPayload::CampaignExit {
                     exit_code: GameCode::LevelSucceeded,
                     engine_bytes: engine.encode_native_snapshot(),
+                    state_hash: hash,
                 }
             } else {
                 let save =
@@ -2228,6 +2327,7 @@ mod tests {
                 SnapshotTransitionPayload::Save {
                     mission_id: 1,
                     save_bytes: serde_json::to_vec(&save).unwrap(),
+                    state_hash: hash,
                 }
             };
             incoming
@@ -2350,10 +2450,12 @@ mod tests {
             )
             .expect("snapshot command admission");
         let engine_bytes = snapshot.encode_native_snapshot();
+        let declared = robin_engine::replay::state_hash(&snapshot);
         incoming
             .send(NetEvent::InitialSnapshot {
                 frame: 0,
                 engine_bytes,
+                state_hash: declared,
             })
             .expect("queue snapshot");
         let mut rewind = RewindBuffer::new();
@@ -2372,6 +2474,11 @@ mod tests {
         assert_eq!(manager.engine.sim_config().amount_of_speaking, 9);
         assert!(!manager.engine.sim_config().enable_unbinding);
         assert_eq!(
+            robin_engine::replay::state_hash(&manager.engine),
+            declared,
+            "the adopted engine is exactly the state the host declared"
+        );
+        assert_eq!(
             drain.admission_events,
             [MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame: 0 }]
         );
@@ -2382,6 +2489,161 @@ mod tests {
     }
 
     #[test]
+    fn initial_snapshot_rejects_a_hash_that_the_bytes_do_not_reproduce() {
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        let before = robin_engine::replay::state_hash(&manager.engine);
+        let engine_bytes = manager.engine.encode_native_snapshot();
+        incoming
+            .send(NetEvent::InitialSnapshot {
+                frame: 32,
+                engine_bytes,
+                state_hash: before ^ 1,
+            })
+            .expect("queue mislabelled snapshot");
+        let error = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            0,
+            &mut super::super::runtime::reconciliation::NetworkReconciliation::default(),
+            &mut assets,
+            &mut RewindBuffer::new(),
+        )
+        .err()
+        .expect("a snapshot that does not match its declared hash is fatal");
+        assert!(matches!(
+            error,
+            MultiplayerSessionError::Protocol(SessionProtocolFailure::SnapshotHashMismatch {
+                transfer: "initial snapshot",
+                frame: 32,
+                ..
+            })
+        ));
+        assert_eq!(
+            robin_engine::replay::state_hash(&manager.engine),
+            before,
+            "the rejected snapshot never replaces the live engine"
+        );
+        assert!(outgoing.try_recv().is_err());
+    }
+
+    #[test]
+    fn lossy_save_transition_payload_is_rejected_by_the_state_hash() {
+        use robin_engine::multiplayer::{
+            MultiplayerSessionId, SnapshotTransitionId, SnapshotTransitionPayload,
+        };
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        let session_id = MultiplayerSessionId([41; 32]);
+        host.transport
+            .net()
+            .unwrap()
+            .install_session_id(session_id)
+            .unwrap();
+        let id = SnapshotTransitionId {
+            session_id,
+            sequence: 1,
+        };
+        let save =
+            crate::save_file::GameSaveFile::capture(&manager.engine, &host, 1, "Checkpoint".into());
+        let declared = robin_engine::replay::state_hash(&save.engine);
+        let mut lossy = save;
+        lossy.engine.test_set_frame_counter(999);
+        let save_bytes = serde_json::to_vec(&lossy).unwrap();
+        incoming
+            .send(NetEvent::PrepareSnapshotTransition {
+                id,
+                payload: SnapshotTransitionPayload::Save {
+                    mission_id: 1,
+                    save_bytes,
+                    state_hash: declared,
+                },
+            })
+            .unwrap();
+        let error = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            0,
+            &mut super::super::runtime::reconciliation::NetworkReconciliation::default(),
+            &mut assets,
+            &mut RewindBuffer::new(),
+        )
+        .err()
+        .expect("a payload that does not reproduce its declared hash is fatal");
+        assert!(matches!(
+            error,
+            MultiplayerSessionError::Protocol(SessionProtocolFailure::TransitionHashMismatch {
+                transfer: "save transition",
+                ..
+            })
+        ));
+        assert!(outgoing.try_recv().is_err());
+        assert!(host.transport.pending_snapshot_transition().is_none());
+        assert!(!host.transport.reconnecting());
+    }
+
+    #[test]
+    fn campaign_exit_transition_rejects_a_hash_that_the_bytes_do_not_reproduce() {
+        use robin_engine::game_operation::GameCode;
+        use robin_engine::multiplayer::{
+            MultiplayerSessionId, SnapshotTransitionId, SnapshotTransitionPayload,
+        };
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        let session_id = MultiplayerSessionId([42; 32]);
+        host.transport
+            .net()
+            .unwrap()
+            .install_session_id(session_id)
+            .unwrap();
+        let id = SnapshotTransitionId {
+            session_id,
+            sequence: 1,
+        };
+        let engine_bytes = manager.engine.encode_native_snapshot();
+        let declared = robin_engine::replay::state_hash(&manager.engine) ^ 1;
+        incoming
+            .send(NetEvent::PrepareSnapshotTransition {
+                id,
+                payload: SnapshotTransitionPayload::CampaignExit {
+                    exit_code: GameCode::LevelSucceeded,
+                    engine_bytes,
+                    state_hash: declared,
+                },
+            })
+            .unwrap();
+        let error = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            0,
+            &mut super::super::runtime::reconciliation::NetworkReconciliation::default(),
+            &mut assets,
+            &mut RewindBuffer::new(),
+        )
+        .err()
+        .expect("a payload that does not reproduce its declared hash is fatal");
+        assert!(matches!(
+            error,
+            MultiplayerSessionError::Protocol(SessionProtocolFailure::TransitionHashMismatch {
+                transfer: "campaign exit transition",
+                ..
+            })
+        ));
+        assert!(outgoing.try_recv().is_err());
+        assert!(host.transport.pending_snapshot_transition().is_none());
+    }
+
+    #[test]
+    fn save_json_round_trip_preserves_the_state_hash() {
+        let (host, manager, ..) = network_drain_fixture();
+        let save =
+            crate::save_file::GameSaveFile::capture(&manager.engine, &host, 1, "Checkpoint".into());
+        let decoded: crate::save_file::GameSaveFile =
+            serde_json::from_slice(&serde_json::to_vec(&save).unwrap()).unwrap();
+        assert_eq!(
+            robin_engine::replay::state_hash(&decoded.engine),
+            robin_engine::replay::state_hash(&save.engine)
+        );
+    }
+
+    #[test]
     fn mid_mission_snapshot_seeds_history_between_sparse_boundaries() {
         let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
         let engine_bytes = manager.engine.encode_native_snapshot();
@@ -2389,6 +2651,7 @@ mod tests {
             .send(NetEvent::InitialSnapshot {
                 frame: 32,
                 engine_bytes,
+                state_hash: robin_engine::replay::state_hash(&manager.engine),
             })
             .expect("queue mid-mission snapshot");
         let mut rewind = RewindBuffer::new();
@@ -2424,6 +2687,7 @@ mod tests {
             .send(NetEvent::InitialSnapshot {
                 frame: 30,
                 engine_bytes,
+                state_hash: robin_engine::replay::state_hash(&manager.engine),
             })
             .expect("queue reconnect snapshot");
         let mut rewind = RewindBuffer::new();
@@ -2773,6 +3037,7 @@ mod tests {
                 .send(NetEvent::InitialSnapshot {
                     frame,
                     engine_bytes: vec![0, 1, 2],
+                    state_hash: 0,
                 })
                 .unwrap();
             let result = drain_net_inputs(

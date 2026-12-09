@@ -860,13 +860,14 @@ fn begin_multiplayer_snapshot_transition(
         ))
     })?;
     let mission_id = save.header.mission_id;
+    let state_hash = robin_engine::replay::state_hash(&save.engine);
     let save_bytes = serde_json::to_vec(&save).map_err(|error| {
         MissionError::save(format!("encode multiplayer snapshot transition: {error}"))
     })?;
     let wire_bytes = save_bytes.len() as u64;
     // TODO(10/F11): leaf returns String (engine snapshot-transition channel).
     let id = net
-        .begin_snapshot_transition(mission_id, save_bytes)
+        .begin_snapshot_transition(mission_id, save_bytes, state_hash)
         .map_err(MissionError::save)?;
     host.transport
         .prepare_snapshot_transition(crate::host::PendingSnapshotTransition::new(
@@ -1421,7 +1422,7 @@ mod operation_outcome_tests {
         // Timeline identity is independent of the engine's tick counter.
         net.publish_startup_snapshot(133, &engine).unwrap();
         assert_eq!(net.current_frame(), 133);
-        assert_eq!(cached.lock().unwrap().as_ref().unwrap().0, 133);
+        assert_eq!(cached.lock().unwrap().as_ref().unwrap().frame, 133);
         assert!(matches!(
             outgoing.try_recv().unwrap(),
             robin_engine::multiplayer::NetOutbound::InitialSnapshot { frame: 133, .. }

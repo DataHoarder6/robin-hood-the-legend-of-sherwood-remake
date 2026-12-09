@@ -601,6 +601,7 @@ mod tests {
             .send(NetOutbound::InitialSnapshot {
                 frame: 0,
                 engine_bytes: vec![1, 2, 3, 4],
+                state_hash: 0xABCD,
             })
             .expect("publish snapshot");
         let snapshot_deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -613,8 +614,10 @@ mod tests {
                 Ok(NetEvent::InitialSnapshot {
                     frame: 0,
                     engine_bytes,
+                    state_hash,
                 }) => {
                     assert_eq!(engine_bytes, [1, 2, 3, 4]);
+                    assert_eq!(state_hash, 0xABCD);
                     break;
                 }
                 Ok(NetEvent::BeginSim { .. }) => {

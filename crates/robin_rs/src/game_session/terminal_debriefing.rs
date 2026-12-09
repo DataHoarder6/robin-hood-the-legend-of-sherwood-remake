@@ -826,13 +826,18 @@ impl TerminalDebriefingState {
                     LeaderboardCompletionStep::Pending => TerminalDebriefingProgress::Pending,
                     LeaderboardCompletionStep::BeginExit => {
                         let engine_bytes = context.manager.engine.encode_native_snapshot();
+                        let state_hash = robin_engine::replay::state_hash(&context.manager.engine);
                         let wire_bytes = engine_bytes.len() as u64;
                         let id = context
                             .host
                             .transport
                             .net()
                             .expect("host net checked by the leaderboard phase step")
-                            .begin_campaign_exit_transition(self.exit_code, engine_bytes)
+                            .begin_campaign_exit_transition(
+                                self.exit_code,
+                                engine_bytes,
+                                state_hash,
+                            )
                             .expect("failed to begin multiplayer mission completion");
                         context.host.transport.prepare_snapshot_transition(
                             crate::host::PendingSnapshotTransition::new(
@@ -2345,11 +2350,12 @@ mod tests {
         // returns the party to Sherwood with `GameCode::LevelInterrupted`.
         let host_engine = robin_engine::test_support::fresh_engine_sized(640.0, 480.0).0;
         let host_bytes = host_engine.encode_native_snapshot();
+        let host_hash = robin_engine::replay::state_hash(&host_engine);
         let host_wire_bytes = host_bytes.len() as u64;
         let id = transport
             .net()
             .unwrap()
-            .begin_campaign_exit_transition(GameCode::LevelInterrupted, host_bytes)
+            .begin_campaign_exit_transition(GameCode::LevelInterrupted, host_bytes, host_hash)
             .unwrap();
         transport.prepare_snapshot_transition(crate::host::PendingSnapshotTransition::new(
             id,

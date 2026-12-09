@@ -59,9 +59,11 @@ pub(super) fn decode(message: NetMsg) -> Result<NetEvent, NetMsg> {
         NetMsg::InitialSnapshot {
             frame,
             engine_bytes,
+            state_hash,
         } => NetEvent::InitialSnapshot {
             frame,
             engine_bytes,
+            state_hash,
         },
         NetMsg::BeginSim {
             frame,
@@ -167,8 +169,8 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn authoritative_snapshot_and_clock_fields_are_preserved() {
         assert!(
-            matches!(decode(NetMsg::InitialSnapshot { frame: 41, engine_bytes: vec![3, 7] }),
-            Ok(NetEvent::InitialSnapshot { frame: 41, engine_bytes }) if engine_bytes == [3, 7])
+            matches!(decode(NetMsg::InitialSnapshot { frame: 41, engine_bytes: vec![3, 7], state_hash: 9 }),
+            Ok(NetEvent::InitialSnapshot { frame: 41, engine_bytes, state_hash: 9 }) if engine_bytes == [3, 7])
         );
         assert!(matches!(
             decode(NetMsg::StateHash(
@@ -244,7 +246,8 @@ mod tests {
                 forward(
                     NetMsg::InitialSnapshot {
                         frame,
-                        engine_bytes: vec![]
+                        engine_bytes: vec![],
+                        state_hash: 0,
                     },
                     &tx
                 )
@@ -262,7 +265,8 @@ mod tests {
             forward(
                 NetMsg::InitialSnapshot {
                     frame: 9,
-                    engine_bytes: vec![]
+                    engine_bytes: vec![],
+                    state_hash: 0,
                 },
                 &tx
             )

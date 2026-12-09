@@ -287,6 +287,7 @@ impl Link {
             .send(NetEvent::InitialSnapshot {
                 frame: RESTORED_FRAME,
                 engine_bytes: host.manager.engine.encode_native_snapshot(),
+                state_hash: robin_engine::replay::state_hash(&host.manager.engine),
             })
             .unwrap();
         for message in self.recovery.messages() {
@@ -309,6 +310,7 @@ fn pair() -> (Peer, Peer, Link) {
         .send(NetEvent::InitialSnapshot {
             frame: RESTORED_FRAME,
             engine_bytes: host.manager.engine.encode_native_snapshot(),
+            state_hash: robin_engine::replay::state_hash(&host.manager.engine),
         })
         .unwrap();
     // Model slow mission construction: the host cannot leave its start barrier.
@@ -606,9 +608,10 @@ fn completed_mission_snapshot_commits_the_hosts_campaign_before_rebuilding() {
         let mut host = Peer::new(PlayerId::HOST);
         let mut client = Peer::new(PlayerId(1));
         let bytes = host.manager.engine.encode_native_snapshot();
+        let state_hash = robin_engine::replay::state_hash(&host.manager.engine);
         let id = host
             .net()
-            .begin_campaign_exit_transition(exit_code, bytes.clone())
+            .begin_campaign_exit_transition(exit_code, bytes.clone(), state_hash)
             .unwrap();
         host.host
             .transport
@@ -627,6 +630,7 @@ fn completed_mission_snapshot_commits_the_hosts_campaign_before_rebuilding() {
                 payload: SnapshotTransitionPayload::CampaignExit {
                     exit_code,
                     engine_bytes: bytes.clone(),
+                    state_hash,
                 },
             })
             .unwrap();
@@ -682,9 +686,10 @@ fn a_lost_commit_cannot_suppress_the_replacement_missions_begin_sim() {
     let mut host = Peer::new(PlayerId::HOST);
     let mut client = Peer::new(PlayerId(1));
     let failed_engine = host.manager.engine.encode_native_snapshot();
+    let failed_hash = robin_engine::replay::state_hash(&host.manager.engine);
     let id = host
         .net()
-        .begin_campaign_exit_transition(GameCode::LevelFailed, failed_engine.clone())
+        .begin_campaign_exit_transition(GameCode::LevelFailed, failed_engine.clone(), failed_hash)
         .unwrap();
     host.host
         .transport
@@ -703,6 +708,7 @@ fn a_lost_commit_cannot_suppress_the_replacement_missions_begin_sim() {
             payload: SnapshotTransitionPayload::CampaignExit {
                 exit_code: GameCode::LevelFailed,
                 engine_bytes: failed_engine.clone(),
+                state_hash: failed_hash,
             },
         })
         .unwrap();
@@ -729,6 +735,7 @@ fn a_lost_commit_cannot_suppress_the_replacement_missions_begin_sim() {
         .send(NetEvent::InitialSnapshot {
             frame: 0,
             engine_bytes: replacement.manager.engine.encode_native_snapshot(),
+            state_hash: robin_engine::replay::state_hash(&replacement.manager.engine),
         })
         .unwrap();
     client.drain();
@@ -773,6 +780,7 @@ fn a_page_never_awaits_a_seat_that_is_still_waiting_for_begin_sim() {
         .send(NetEvent::InitialSnapshot {
             frame: 0,
             engine_bytes: host.manager.engine.encode_native_snapshot(),
+            state_hash: robin_engine::replay::state_hash(&host.manager.engine),
         })
         .unwrap();
     client.drain();
@@ -965,6 +973,7 @@ fn one_robin_startup_scroll_reaches_both_players_in_authored_missions() {
             .send(NetEvent::InitialSnapshot {
                 frame: 0,
                 engine_bytes: host.manager.engine.encode_native_snapshot(),
+                state_hash: robin_engine::replay::state_hash(&host.manager.engine),
             })
             .unwrap();
         let mut link = Link::default();

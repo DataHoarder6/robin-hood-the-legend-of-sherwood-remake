@@ -192,9 +192,11 @@ pub const REPLAY_SCHEMA_VERSION: u32 = 82;
 /// the seat acknowledgements that bound its barrier.
 /// Protocol 77 signs matchmaking announcements and start signals with the
 /// host's game identity key; unsigned or wrong-key listings are ignored.
-/// Protocol 78 carries the unhorse command and the non-lethal options in
+/// Protocol 78 carries the sender's deterministic state hash in every
+/// authoritative state transfer.
+/// Protocol 79 carries the unhorse command and the non-lethal options in
 /// authoritative snapshots and the deterministic command stream.
-pub const NET_PROTOCOL_VERSION: u32 = 78;
+pub const NET_PROTOCOL_VERSION: u32 = 79;
 
 pub use artifact::ArtifactRefV1;
 pub use canonical::{

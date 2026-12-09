@@ -2515,10 +2515,10 @@ mod tests {
         assert_eq!(frame_cursor.load(std::sync::atomic::Ordering::Relaxed), 1);
         {
             let snapshot = initial_snapshot.lock().expect("initial snapshot lock");
-            let (frame, engine_bytes) = snapshot.as_ref().expect("forward-step snapshot");
-            assert_eq!(*frame, 1);
+            let snapshot = snapshot.as_ref().expect("forward-step snapshot");
+            assert_eq!(snapshot.frame, 1);
             assert_eq!(
-                engine_bytes.as_slice(),
+                snapshot.engine_bytes.as_slice(),
                 manager.engine.encode_native_snapshot().as_slice()
             );
         }
@@ -2528,10 +2528,10 @@ mod tests {
 
         assert_eq!(frame_cursor.load(std::sync::atomic::Ordering::Relaxed), 0);
         let snapshot = initial_snapshot.lock().expect("initial snapshot lock");
-        let (frame, engine_bytes) = snapshot.as_ref().expect("rewind snapshot");
-        assert_eq!(*frame, 0);
+        let snapshot = snapshot.as_ref().expect("rewind snapshot");
+        assert_eq!(snapshot.frame, 0);
         assert_eq!(
-            engine_bytes.as_slice(),
+            snapshot.engine_bytes.as_slice(),
             manager.engine.encode_native_snapshot().as_slice()
         );
     }

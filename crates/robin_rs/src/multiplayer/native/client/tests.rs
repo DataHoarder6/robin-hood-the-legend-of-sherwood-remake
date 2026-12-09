@@ -403,6 +403,7 @@ fn client_transition_events_preserve_exact_prepare_bytes_and_commit_id() {
         sequence: 9,
     };
     let save_bytes = vec![0, 17, 34, 255];
+    let state_hash = 0xABCD;
     handle(
         &incoming_tx,
         NetMsg::PrepareSnapshotTransition {
@@ -410,6 +411,7 @@ fn client_transition_events_preserve_exact_prepare_bytes_and_commit_id() {
             payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
                 mission_id: 71,
                 save_bytes: save_bytes.clone(),
+                state_hash,
             },
         },
     )
@@ -421,8 +423,9 @@ fn client_transition_events_preserve_exact_prepare_bytes_and_commit_id() {
             payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
                 mission_id: 71,
                 save_bytes: decoded_bytes,
+                state_hash: decoded_hash,
             },
-        } if decoded_id == id && decoded_bytes == save_bytes
+        } if decoded_id == id && decoded_bytes == save_bytes && decoded_hash == state_hash
     ));
 
     handle(&incoming_tx, NetMsg::CommitSnapshotTransition { id }).unwrap();

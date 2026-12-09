@@ -38,11 +38,21 @@ use std::sync::{Arc, Mutex};
 /// per inbound input frame.
 pub type FrameCursor = Arc<AtomicU32>;
 
-/// Shared encoded initial-state snapshot offered by the host to joining peers.
+/// One authoritative initial-state snapshot offered by the host to joining
+/// peers: the exact encoded bytes plus the sender's deterministic state hash
+/// of the state they encode.
+#[derive(Clone, Debug)]
+pub struct InitialSnapshotData {
+    pub frame: u32,
+    pub state_hash: u64,
+    pub engine_bytes: Vec<u8>,
+}
+
+/// Shared initial-state snapshot offered by the host to joining peers.
 ///
 /// Encoding once at publication time guarantees that every peer admitted at
 /// this boundary receives byte-identical authoritative state.
-pub type InitialSnapshot = Arc<Mutex<Option<(u32, Vec<u8>)>>>;
+pub type InitialSnapshot = Arc<Mutex<Option<InitialSnapshotData>>>;
 
 /// Make a new [`FrameCursor`] starting at frame 0.
 pub fn new_frame_cursor() -> FrameCursor {
@@ -253,10 +263,16 @@ pub enum SnapshotTransitionPayload {
     Save {
         mission_id: u32,
         save_bytes: Vec<u8>,
+        /// The sender's `robin_engine::replay::state_hash` of the engine these
+        /// bytes represent (the engine inside the save).
+        state_hash: u64,
     },
     CampaignExit {
         exit_code: crate::game_operation::GameCode,
         engine_bytes: Vec<u8>,
+        /// The sender's `robin_engine::replay::state_hash` of the engine these
+        /// bytes represent.
+        state_hash: u64,
     },
 }
 
@@ -748,7 +764,12 @@ pub enum NetMsg {
     StateHash(StateHashReport),
     /// Server → newly-handshaking peer: an authoritative engine
     /// snapshot for mid-mission joins. `engine_bytes` uses native bitcode.
-    InitialSnapshot { frame: u32, engine_bytes: Vec<u8> },
+    InitialSnapshot {
+        frame: u32,
+        engine_bytes: Vec<u8>,
+        /// The sender's `robin_engine::replay::state_hash` of `engine_bytes`.
+        state_hash: u64,
+    },
     /// Client → server: this peer has loaded the mission, installed
     /// the host snapshot, and is ready to enter the synchronized sim.
     ReadyToSim { frame: u32 },
@@ -879,6 +900,8 @@ pub enum NetEvent {
     InitialSnapshot {
         frame: u32,
         engine_bytes: Vec<u8>,
+        /// The sender's `robin_engine::replay::state_hash` of `engine_bytes`.
+        state_hash: u64,
     },
     /// The server released the multiplayer start barrier.
     BeginSim {
@@ -936,6 +959,8 @@ pub enum NetOutbound {
     InitialSnapshot {
         frame: u32,
         engine_bytes: Vec<u8>,
+        /// The sender's `robin_engine::replay::state_hash` of `engine_bytes`.
+        state_hash: u64,
     },
     ReadyToSim {
         frame: u32,
@@ -1171,11 +1196,17 @@ impl NetChannels {
     /// Cache an initial-state snapshot the host will offer to every
     /// new peer that handshakes.
     pub fn set_initial_snapshot(&self, frame: u32, engine: &Engine) {
+        // Bytes and hash from one engine state: a peer verifies exactly the
+        // state it decodes against this declared hash.
+        let snapshot = InitialSnapshotData {
+            frame,
+            state_hash: crate::replay::state_hash(engine),
+            engine_bytes: engine.encode_native_snapshot(),
+        };
         *self
             .initial_snapshot
             .lock()
-            .expect("multiplayer initial snapshot lock poisoned") =
-            Some((frame, engine.encode_native_snapshot()));
+            .expect("multiplayer initial snapshot lock poisoned") = Some(snapshot);
     }
 
     /// Required commands must reach the worker. A closed or full worker is not
@@ -1198,10 +1229,21 @@ impl NetChannels {
     /// that already handshook before the cache was populated.
     pub fn publish_initial_snapshot(&self, frame: u32, engine: &Engine) -> Result<(), String> {
         self.set_initial_snapshot(frame, engine);
-        let engine_bytes = engine.encode_native_snapshot();
+        let snapshot = self
+            .initial_snapshot
+            .lock()
+            .expect("multiplayer initial snapshot lock poisoned")
+            .clone()
+            .expect("initial snapshot was just published");
+        let InitialSnapshotData {
+            frame,
+            state_hash,
+            engine_bytes,
+        } = snapshot;
         self.send_required(NetOutbound::InitialSnapshot {
             frame,
             engine_bytes,
+            state_hash,
         })
     }
 
@@ -1408,10 +1450,12 @@ impl NetChannels {
 
     /// Begin a host-authoritative save/load transition. The payload is encoded
     /// by the caller exactly once and cloned unchanged to every peer.
+    /// `state_hash` is the sender's hash of the engine inside `save_bytes`.
     pub fn begin_snapshot_transition(
         &self,
         mission_id: u32,
         save_bytes: Vec<u8>,
+        state_hash: u64,
     ) -> Result<SnapshotTransitionId, String> {
         let session_id = self.session_id()?;
         let sequence = self
@@ -1429,16 +1473,19 @@ impl NetChannels {
                 payload: SnapshotTransitionPayload::Save {
                     mission_id,
                     save_bytes,
+                    state_hash,
                 },
             })
             .map_err(|_| "multiplayer snapshot transition channel is closed".to_string())?;
         Ok(id)
     }
 
+    /// `state_hash` is the sender's hash of the engine inside `engine_bytes`.
     pub fn begin_campaign_exit_transition(
         &self,
         exit_code: crate::game_operation::GameCode,
         engine_bytes: Vec<u8>,
+        state_hash: u64,
     ) -> Result<SnapshotTransitionId, String> {
         let session_id = self.session_id()?;
         let sequence = self
@@ -1456,6 +1503,7 @@ impl NetChannels {
                 payload: SnapshotTransitionPayload::CampaignExit {
                     exit_code,
                     engine_bytes,
+                    state_hash,
                 },
             })
             .map_err(|_| "multiplayer campaign transition channel is closed".to_string())?;
@@ -1690,6 +1738,18 @@ mod tests {
     }
 
     #[test]
+    fn native_snapshot_round_trip_preserves_the_state_hash() {
+        use super::*;
+        let (engine, _assets) = crate::test_support::fresh_engine();
+        let bytes = engine.encode_native_snapshot();
+        let decoded = Engine::decode_native_snapshot(&bytes).expect("native snapshot round-trips");
+        assert_eq!(
+            crate::replay::state_hash(&decoded),
+            crate::replay::state_hash(&engine)
+        );
+    }
+
+    #[test]
     fn non_finite_cursor_coordinates_are_rejected() {
         let msg = NetMsg::Cursor {
             seat: PlayerId(1),
@@ -1789,12 +1849,14 @@ mod tests {
             .try_send(NetEvent::InitialSnapshot {
                 frame: 0,
                 engine_bytes: vec![0; 8],
+                state_hash: 0,
             })
             .unwrap();
         assert!(matches!(
             incoming.try_send(NetEvent::InitialSnapshot {
                 frame: 0,
                 engine_bytes: vec![0; 1],
+                state_hash: 0,
             }),
             Err(std::sync::mpsc::TrySendError::Full(_))
         ));
@@ -1807,6 +1869,7 @@ mod tests {
             .try_send(NetEvent::InitialSnapshot {
                 frame: 0,
                 engine_bytes: vec![0; 8],
+                state_hash: 0,
             })
             .unwrap();
     }
@@ -2275,11 +2338,13 @@ mod tests {
             sequence: 3,
         };
         let bytes = vec![0, 1, 2, 3, 254, 255];
+        let state_hash = 0xDEAD_BEEF_CAFE;
         let decoded = decode_msg(&encode_msg(&NetMsg::PrepareSnapshotTransition {
             id,
             payload: SnapshotTransitionPayload::Save {
                 mission_id: 42,
                 save_bytes: bytes.clone(),
+                state_hash,
             },
         }))
         .expect("decode snapshot transition");
@@ -2290,8 +2355,9 @@ mod tests {
                 payload: SnapshotTransitionPayload::Save {
                     mission_id: 42,
                     save_bytes,
+                    state_hash: decoded_hash,
                 },
-            } if decoded_id == id && save_bytes == bytes
+            } if decoded_id == id && save_bytes == bytes && decoded_hash == state_hash
         ));
         assert!(matches!(
             decode_msg(&encode_msg(&NetMsg::SnapshotTransitionReady { id })).unwrap(),
@@ -2310,8 +2376,9 @@ mod tests {
         channels.install_session_id(session_id).unwrap();
 
         let save_bytes = vec![9, 8, 7, 6];
+        let save_hash = 0x1234_5678_9ABC_DEF0;
         let save_id = channels
-            .begin_snapshot_transition(41, save_bytes.clone())
+            .begin_snapshot_transition(41, save_bytes.clone(), save_hash)
             .unwrap();
         assert_eq!(save_id.sequence, 1);
         assert!(matches!(
@@ -2321,15 +2388,18 @@ mod tests {
                 payload: SnapshotTransitionPayload::Save {
                     mission_id: 41,
                     save_bytes: actual,
+                    state_hash: actual_hash,
                 },
-            } if id == save_id && actual == save_bytes
+            } if id == save_id && actual == save_bytes && actual_hash == save_hash
         ));
 
         let engine_bytes = vec![1, 3, 3, 7];
+        let exit_hash = 0x0FED_CBA9_8765_4321;
         let exit_id = channels
             .begin_campaign_exit_transition(
                 crate::game_operation::GameCode::LevelInterrupted,
                 engine_bytes.clone(),
+                exit_hash,
             )
             .unwrap();
         assert_eq!(exit_id.sequence, 2);
@@ -2340,8 +2410,9 @@ mod tests {
                 payload: SnapshotTransitionPayload::CampaignExit {
                     exit_code: crate::game_operation::GameCode::LevelInterrupted,
                     engine_bytes: actual,
+                    state_hash: actual_hash,
                 },
-            } if id == exit_id && actual == engine_bytes
+            } if id == exit_id && actual == engine_bytes && actual_hash == exit_hash
         ));
     }
 

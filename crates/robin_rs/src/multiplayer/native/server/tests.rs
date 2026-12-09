@@ -7,7 +7,7 @@ use super::{
     validate_server_gameplay_outbound, validate_server_gameplay_wire_msg,
 };
 use crate::multiplayer::{ServerChannels, ServerConfig};
-use robin_engine::multiplayer::{NetEvent, NetMsg, NetOutbound};
+use robin_engine::multiplayer::{InitialSnapshotData, NetEvent, NetMsg, NetOutbound};
 use robin_engine::player_command::PlayerId;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU32;
@@ -249,6 +249,7 @@ fn stale_peer_dispatch_rejects_every_effect_before_touching_successor_state() {
                 payload: SnapshotTransitionPayload::Save {
                     mission_id: 7,
                     save_bytes: vec![1],
+                    state_hash: 0,
                 },
                 awaiting: HashSet::from([first.seat]),
                 answered: HashSet::new(),
@@ -389,7 +390,11 @@ fn hostile_peer_ready_frame_is_refused_and_the_session_still_begins_at_the_host_
     *context
         .initial_snapshot
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((10, vec![1, 2, 3]));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InitialSnapshotData {
+        frame: 10,
+        state_hash: 0,
+        engine_bytes: vec![1, 2, 3],
+    });
     context.peers.lock().readiness.host_frame = Some(10);
     let (claim, mut wire) = super::prepare_peer_session(&context, owner, "hostile").unwrap();
     assert_eq!(claim.seat, 1);
@@ -500,6 +505,7 @@ fn prepared_transition_suppresses_new_and_cached_simulation_barriers() {
             payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
                 mission_id: 7,
                 save_bytes: vec![1],
+                state_hash: 0,
             },
             awaiting: HashSet::from([claim.seat]),
             answered: HashSet::new(),
@@ -560,7 +566,11 @@ fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
     *context
         .initial_snapshot
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InitialSnapshotData {
+        frame: 54,
+        state_hash: 0,
+        engine_bytes: vec![1, 2, 3],
+    });
 
     let before = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
     let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer").unwrap();
@@ -626,7 +636,11 @@ fn active_replacement_queues_cached_begin_from_the_opening_path() {
     *context
         .initial_snapshot
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InitialSnapshotData {
+        frame: 54,
+        state_hash: 0,
+        engine_bytes: vec![1, 2, 3],
+    });
 
     let before = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
     let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer").unwrap();
@@ -701,7 +715,11 @@ fn evicted_owner_reclaim_sends_exactly_one_cached_begin() {
     *context
         .initial_snapshot
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InitialSnapshotData {
+        frame: 54,
+        state_hash: 0,
+        engine_bytes: vec![1, 2, 3],
+    });
 
     let before = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
     let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer").unwrap();
@@ -760,6 +778,7 @@ fn current_snapshot_ack_commits_once_and_detaches_authority() {
             payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
                 mission_id: 7,
                 save_bytes: vec![1],
+                state_hash: 0,
             },
             awaiting: HashSet::from([claim.seat]),
             answered: HashSet::new(),
@@ -991,6 +1010,7 @@ async fn inactive_reader_drains_terminal_frames_after_buffered_input_without_res
                     payload: SnapshotTransitionPayload::Save {
                         mission_id: 7,
                         save_bytes: vec![1],
+                        state_hash: 0,
                     },
                     awaiting: HashSet::from([claim.seat]),
                     answered: HashSet::new(),
@@ -1278,6 +1298,7 @@ fn snapshot_tracker_rejects_wrong_acks_and_treats_duplicates_as_no_ops() {
         payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
             mission_id: 7,
             save_bytes: vec![1],
+            state_hash: 0,
         },
         awaiting: HashSet::from([1, 2]),
         answered: HashSet::new(),
@@ -1316,6 +1337,7 @@ fn expired_transition_evicts_absent_seats_and_completes_the_barrier() {
         payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
             mission_id: 4,
             save_bytes: vec![1, 2, 3],
+            state_hash: 0,
         },
         awaiting: HashSet::from([1, 2]),
         answered: HashSet::new(),
@@ -1347,10 +1369,12 @@ fn transition_budget_scales_with_payload_size() {
     let empty = SnapshotTransitionPayload::Save {
         mission_id: 1,
         save_bytes: Vec::new(),
+        state_hash: 0,
     };
     let large = SnapshotTransitionPayload::Save {
         mission_id: 1,
         save_bytes: vec![0; 300_000],
+        state_hash: 0,
     };
     assert_eq!(
         super::super::server_protocol::transition_budget_ms(&empty),
@@ -1569,6 +1593,7 @@ fn snapshot_transition_waits_for_every_current_peer() {
         payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
             mission_id: 7,
             save_bytes: vec![1, 2, 3],
+            state_hash: 0,
         },
         awaiting: HashSet::from([1, 2]),
         answered: HashSet::new(),
@@ -1600,6 +1625,7 @@ fn disconnected_transition_peer_must_ack_again_after_reconnect() {
         payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
             mission_id: 3,
             save_bytes: vec![4, 5],
+            state_hash: 0,
         },
         awaiting: HashSet::new(),
         answered: HashSet::new(),
@@ -1690,7 +1716,11 @@ fn real_iroh_seat_connects_and_ready_begins_gameplay() {
             outgoing_rx: server_out_rx,
             frame_cursor: Arc::new(AtomicU32::new(0)),
             // A peer readies only for a frame the host sent it.
-            initial_snapshot: Arc::new(StdMutex::new(Some((0, vec![1, 2, 3])))),
+            initial_snapshot: Arc::new(StdMutex::new(Some(InitialSnapshotData {
+                frame: 0,
+                state_hash: 0,
+                engine_bytes: vec![1, 2, 3],
+            }))),
             session_seats: Default::default(),
         },
         None,
@@ -1896,6 +1926,7 @@ async fn snapshot_broadcast_records_the_frame_a_peer_may_ready_at() {
         .send(NetOutbound::InitialSnapshot {
             frame: 10,
             engine_bytes: vec![1, 2, 3],
+            state_hash: 0,
         })
         .unwrap();
     drop(outgoing);
