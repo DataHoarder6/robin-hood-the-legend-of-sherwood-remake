@@ -1173,9 +1173,74 @@ pub fn soldier_profile_identifier(profile: &SoldierProfile) -> String {
 // ─── Legacy authored profile.cpf loading ─────────────────────────
 //
 // Format: u32 count + per-profile fields.
+//
+// Every count is admitted twice: against its field's maximum and against the
+// bytes left in the file, so a corrupt 32-bit count is rejected before it can
+// reserve gigabytes. The shipped full-game catalog holds 27 HtH weapons, 4
+// bows, 10 characters, 68 soldiers, 63 missions and 24 civilians; the maxima
+// leave headroom for authored variants without accepting an impossible table.
 
-fn read_count(reader: &mut LegacyReader<'_>, field: &str) -> LegacyResult<usize> {
-    Ok(reader.read_u32(field)? as usize)
+/// Admission bound for one CPF container.
+#[derive(Clone, Copy)]
+struct CountBound {
+    /// Most elements this field may hold.
+    maximum: usize,
+    /// Least bytes one element occupies on disk. A deliberately conservative
+    /// lower bound: under-estimating only weakens the pre-allocation check,
+    /// while over-estimating would reject valid authored data.
+    minimum_item_bytes: u64,
+}
+
+const HTH_WEAPON_BOUND: CountBound = CountBound {
+    maximum: 256,
+    minimum_item_bytes: 1,
+};
+const BOW_BOUND: CountBound = CountBound {
+    maximum: 64,
+    minimum_item_bytes: 1,
+};
+/// `CharacterProfile::read_legacy_cpf` derives `priority = 10 - index`, so an
+/// eleventh entry is already a format error.
+const CHARACTER_BOUND: CountBound = CountBound {
+    maximum: 11,
+    minimum_item_bytes: 1,
+};
+const SOLDIER_BOUND: CountBound = CountBound {
+    maximum: 1024,
+    minimum_item_bytes: 1,
+};
+const MISSION_BOUND: CountBound = CountBound {
+    maximum: 1024,
+    minimum_item_bytes: 1,
+};
+const CIVILIAN_BOUND: CountBound = CountBound {
+    maximum: 1024,
+    minimum_item_bytes: 1,
+};
+/// One `u32` reference vector (mission prerequisites, required characters).
+const REFERENCE_BOUND: CountBound = CountBound {
+    maximum: 1024,
+    minimum_item_bytes: 4,
+};
+
+fn read_count(
+    reader: &mut LegacyReader<'_>,
+    field: &str,
+    bound: CountBound,
+    file_size: u64,
+) -> LegacyResult<usize> {
+    let offset = reader.offset();
+    let count = reader.read_count_u32(field, bound.maximum)?;
+    let remaining = file_size.saturating_sub(reader.offset());
+    if (count as u64).saturating_mul(bound.minimum_item_bytes) > remaining {
+        return Err(reader.invalid_value(
+            offset,
+            field,
+            count,
+            "a count whose minimum payload fits the remaining file bytes",
+        ));
+    }
+    Ok(count)
 }
 
 fn reserve_legacy<T>(
@@ -1192,9 +1257,13 @@ fn reserve_legacy<T>(
 }
 
 /// Read a Vec<u32> as a u32 count prefix + N u32 values.
-fn read_u32_vec(reader: &mut LegacyReader<'_>, field: &str) -> LegacyResult<Vec<u32>> {
+fn read_u32_vec(
+    reader: &mut LegacyReader<'_>,
+    field: &str,
+    file_size: u64,
+) -> LegacyResult<Vec<u32>> {
     reader.scope(field.to_owned(), |reader| {
-        let count = read_count(reader, "count")?;
+        let count = read_count(reader, "count", REFERENCE_BOUND, file_size)?;
         let mut values = reserve_legacy(reader, "items", count)?;
         for index in 0..count {
             values.push(reader.read_u32(format_args!("items[{index}]"))?);
@@ -1206,10 +1275,12 @@ fn read_u32_vec(reader: &mut LegacyReader<'_>, field: &str) -> LegacyResult<Vec<
 fn read_profiles<T>(
     reader: &mut LegacyReader<'_>,
     field: &str,
+    bound: CountBound,
+    file_size: u64,
     mut read_one: impl FnMut(&mut LegacyReader<'_>, usize) -> LegacyResult<T>,
 ) -> LegacyResult<Vec<T>> {
     reader.scope(field.to_owned(), |reader| {
-        let count = read_count(reader, "count")?;
+        let count = read_count(reader, "count", bound, file_size)?;
         let mut values = reserve_legacy(reader, "items", count)?;
         for index in 0..count {
             values.push(reader.scope(format!("items[{index}]"), |reader| read_one(reader, index))?);
@@ -1258,6 +1329,7 @@ impl MissionProfile {
     fn read_legacy_cpf(
         reader: &mut LegacyReader<'_>,
         character_count: usize,
+        file_size: u64,
     ) -> LegacyResult<Self> {
         let id = reader.read_u32("id")?;
         let proto_level_filename = reader.read_string("proto_level_filename")?;
@@ -1279,15 +1351,21 @@ impl MissionProfile {
         let length = reader.read_u16("length")?;
         let min_ransom = reader.read_u32("min_ransom")?;
         let max_ransom = reader.read_u32("max_ransom")?;
-        let missions_required_to_be_done = read_u32_vec(reader, "missions_required_to_be_done")?;
+        let missions_required_to_be_done =
+            read_u32_vec(reader, "missions_required_to_be_done", file_size)?;
         let missions_required_not_to_be_done =
-            read_u32_vec(reader, "missions_required_not_to_be_done")?;
+            read_u32_vec(reader, "missions_required_not_to_be_done", file_size)?;
         let min_gang_size = reader.read_u16("min_gang_size")?;
         let max_gang_size = reader.read_u16("max_gang_size")?;
         let access_probability = reader.read_u16("access_probability")?;
         let priority = reader.read_u16("priority")?;
 
-        let required_count = read_count(reader, "required_character_indices.count")?;
+        let required_count = read_count(
+            reader,
+            "required_character_indices.count",
+            REFERENCE_BOUND,
+            file_size,
+        )?;
         let mut required_character_indices =
             reserve_legacy(reader, "required_character_indices", required_count)?;
         for index in 0..required_count {
@@ -1647,14 +1725,96 @@ impl SoldierProfile {
     }
 }
 
+/// A mission's beam-me data could not be imported from its level file.
+///
+/// The import clears the mission's derived fields before reading, so this
+/// error also states that the mission now has no beam-me data rather than
+/// stale or invented values.
+#[derive(Debug, thiserror::Error)]
+#[error("mission '{mission}' level '{path}': {source}")]
+pub struct BeamMeImportError {
+    /// Mission whose level file failed, by profile filename.
+    pub mission: String,
+    /// Level file path that was read.
+    pub path: String,
+    #[source]
+    pub source: crate::level_data::LevelError,
+}
+
+impl MissionProfile {
+    /// Import `number_of_beam_mes` and `required_actions` from this mission's
+    /// `.rhm` file.
+    ///
+    /// Both fields are derived from the file, so they are cleared first: a
+    /// failed import leaves the mission with no beam-me requirements
+    /// (unavailable) instead of the previous import's leftovers.
+    pub fn import_beam_mes_with_files(
+        &mut self,
+        level_directory: &str,
+        files: &crate::sbfile::SbFileSystem,
+    ) -> Result<(), BeamMeImportError> {
+        self.number_of_beam_mes = 0;
+        self.required_actions.clear();
+        let mission = self.mission_filename.clone();
+        let path = format!("{level_directory}/{mission}.rhm");
+        let scan = crate::level_data::scan_mission_for_beam_mes_with_files(&path, files).map_err(
+            |source| BeamMeImportError {
+                mission,
+                path,
+                source,
+            },
+        )?;
+        self.number_of_beam_mes = scan.number_of_beam_mes;
+        for flags in scan.action_flags {
+            // One Action push per `true` flag per beam-me.
+            if flags.climb {
+                self.required_actions.push(Action::Climb);
+            }
+            if flags.jump {
+                self.required_actions.push(Action::Jump);
+            }
+            if flags.lockpick {
+                self.required_actions.push(Action::Lockpick);
+            }
+            if flags.archery {
+                self.required_actions.push(Action::Bow);
+            }
+            if flags.carry {
+                self.required_actions.push(Action::LittleJohnCarry);
+            }
+            if flags.tie {
+                self.required_actions.push(Action::Tie);
+            }
+            if flags.stun {
+                self.required_actions.push(Action::Hit);
+            }
+            if flags.lever {
+                self.required_actions.push(Action::Lever);
+            }
+            if flags.eat {
+                self.required_actions.push(Action::Eat);
+            }
+            if flags.search {
+                self.required_actions.push(Action::Search);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl ProfileManager {
     fn read_legacy_cpf_hth_weapons(
         reader: &mut LegacyReader<'_>,
+        file_size: u64,
     ) -> LegacyResult<Vec<HtHWeaponProfile>> {
         let mut clamps = (0u32, 0u32);
-        let profiles = read_profiles(reader, "hth_weapons", |reader, _| {
-            HtHWeaponProfile::read_legacy_cpf(reader, &mut clamps)
-        })?;
+        let profiles = read_profiles(
+            reader,
+            "hth_weapons",
+            HTH_WEAPON_BOUND,
+            file_size,
+            |reader, _| HtHWeaponProfile::read_legacy_cpf(reader, &mut clamps),
+        )?;
         if clamps.0 > 0 || clamps.1 > 0 {
             // Known quirk: shipped CPF data has garbage `kind`/`direction`
             // bytes that the original loader silently accepted. The clamp
@@ -1670,26 +1830,34 @@ impl ProfileManager {
         Ok(profiles)
     }
 
-    fn read_all_legacy_cpf(reader: &mut LegacyReader<'_>) -> LegacyResult<Self> {
+    fn read_all_legacy_cpf(reader: &mut LegacyReader<'_>, file_size: u64) -> LegacyResult<Self> {
         // The original game stores this exact order. This is the
         // authored profile.cpf cache format, not save/snapshot serialization.
-        let hth_weapons = Self::read_legacy_cpf_hth_weapons(reader)?;
-        let bows = read_profiles(reader, "bows", |reader, _| {
+        let hth_weapons = Self::read_legacy_cpf_hth_weapons(reader, file_size)?;
+        let bows = read_profiles(reader, "bows", BOW_BOUND, file_size, |reader, _| {
             BowProfile::read_legacy_cpf(reader)
         })?;
-        let characters = read_profiles(reader, "characters", |reader, index| {
-            CharacterProfile::read_legacy_cpf(reader, index as u32)
-        })?;
-        let soldiers = read_profiles(reader, "soldiers", |reader, _| {
+        let characters = read_profiles(
+            reader,
+            "characters",
+            CHARACTER_BOUND,
+            file_size,
+            |reader, index| CharacterProfile::read_legacy_cpf(reader, index as u32),
+        )?;
+        let soldiers = read_profiles(reader, "soldiers", SOLDIER_BOUND, file_size, |reader, _| {
             SoldierProfile::read_legacy_cpf(reader)
         })?;
         let character_count = characters.len();
-        let missions = read_profiles(reader, "missions", |reader, _| {
-            MissionProfile::read_legacy_cpf(reader, character_count)
+        let missions = read_profiles(reader, "missions", MISSION_BOUND, file_size, |reader, _| {
+            MissionProfile::read_legacy_cpf(reader, character_count, file_size)
         })?;
-        let civilians = read_profiles(reader, "civilians", |reader, _| {
-            CivilianProfile::read_legacy_cpf(reader)
-        })?;
+        let civilians = read_profiles(
+            reader,
+            "civilians",
+            CIVILIAN_BOUND,
+            file_size,
+            |reader, _| CivilianProfile::read_legacy_cpf(reader),
+        )?;
 
         Ok(Self {
             characters,
@@ -1707,16 +1875,18 @@ impl ProfileManager {
     ///
     /// Skips `Pseudo` missions and the placeholder `"Impossible_mission"`
     /// entry, then for every beam-me in every other mission, pushes the
-    /// matching `Action::*` per `true` flag (duplicates allowed). On a
-    /// missing/corrupt mission file, falls back to the "bad version"
-    /// default of `number_of_beam_mes = 5` and an empty action list for
-    /// that mission.
+    /// matching `Action::*` per `true` flag (duplicates allowed).
     ///
-    /// Downstream consumers (`widget_state::requirements`,
-    /// campaign gang creation, native `GetNumberOfBeamMes`) silently
-    /// hide required-action requirements if these fields are zero, so
-    /// this must run before the briefing UI or auto-gang-selection
-    /// reaches a freshly loaded profile.
+    /// A mission whose level file is missing or corrupt keeps neither the
+    /// previous import nor an invented default: its derived fields are
+    /// cleared before the file is read, so the failure leaves the mission's
+    /// beam-me data unavailable and logs the typed error. Downstream
+    /// consumers (`widget_state::requirements`, campaign gang creation,
+    /// native `GetNumberOfBeamMes`) read zero as "no requirement", so an
+    /// unavailable mission cannot demand actions it never had.
+    ///
+    /// This must run before the briefing UI or auto-gang-selection reaches
+    /// a freshly loaded profile.
     pub fn import_beam_mes(&mut self, level_directory: &str) {
         self.import_beam_mes_with_files(
             level_directory,
@@ -1735,52 +1905,8 @@ impl ProfileManager {
             {
                 continue;
             }
-            let path = format!("{}/{}.rhm", level_directory, profile.mission_filename);
-            match crate::level_data::scan_mission_for_beam_mes_with_files(&path, files) {
-                Ok(scan) => {
-                    profile.number_of_beam_mes = scan.number_of_beam_mes;
-                    for flags in scan.action_flags {
-                        // One Action push per `true` flag per beam-me, using
-                        // the flag→Action mapping below.
-                        if flags.climb {
-                            profile.required_actions.push(Action::Climb);
-                        }
-                        if flags.jump {
-                            profile.required_actions.push(Action::Jump);
-                        }
-                        if flags.lockpick {
-                            profile.required_actions.push(Action::Lockpick);
-                        }
-                        if flags.archery {
-                            profile.required_actions.push(Action::Bow);
-                        }
-                        if flags.carry {
-                            profile.required_actions.push(Action::LittleJohnCarry);
-                        }
-                        if flags.tie {
-                            profile.required_actions.push(Action::Tie);
-                        }
-                        if flags.stun {
-                            profile.required_actions.push(Action::Hit);
-                        }
-                        if flags.lever {
-                            profile.required_actions.push(Action::Lever);
-                        }
-                        if flags.eat {
-                            profile.required_actions.push(Action::Eat);
-                        }
-                        if flags.search {
-                            profile.required_actions.push(Action::Search);
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "ImportBeamMes: {} — falling back to number_of_beam_mes=5 (bad-version default)",
-                        err
-                    );
-                    profile.number_of_beam_mes = 5;
-                }
+            if let Err(error) = profile.import_beam_mes_with_files(level_directory, files) {
+                tracing::error!("ImportBeamMes: {error}");
             }
         }
     }
@@ -1788,8 +1914,11 @@ impl ProfileManager {
     /// Load all profiles. Order is fixed by the authored CPF format:
     /// weapons, bows, characters, soldiers, missions, civilians.
     pub fn load_all_legacy_cpf(&mut self, file: &mut SbFile) -> Result<(), LegacyIoError> {
+        let file_size = file.get_size();
         let mut reader = LegacyReader::new(file);
-        let loaded = reader.scope("profiles", Self::read_all_legacy_cpf)?;
+        let loaded = reader.scope("profiles", |reader| {
+            Self::read_all_legacy_cpf(reader, file_size)
+        })?;
         if let Err(message) = loaded.validate() {
             let offset = reader.offset();
             return Err(reader.invalid_value(
@@ -2357,6 +2486,152 @@ mod tests {
         assert_eq!(p.id, 0);
         assert_eq!(p.mission_type, MissionType::End);
         assert!(p.required_actions.is_empty());
+    }
+
+    // ── Bounded CPF counts and beam-me import ───────────────────────
+
+    #[test]
+    fn hostile_cpf_count_is_a_limit_error_before_allocation() {
+        // Four bytes claiming u32::MAX HtH weapons: the count must be
+        // rejected, never handed to a reservation.
+        let mut file = SbFile::from_owned_bytes(u32::MAX.to_le_bytes().to_vec(), "hostile.cpf");
+        let error = ProfileManager::new()
+            .load_all_legacy_cpf(&mut file)
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error.kind,
+                crate::legacy_io::LegacyIoErrorKind::CountLimit {
+                    count: u32::MAX,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(error.field.contains("hth_weapons.count"), "{error}");
+    }
+
+    #[test]
+    fn cpf_count_that_cannot_fit_the_remaining_bytes_is_rejected() {
+        // Four empty tables, then a missions count of 1024 with nothing left
+        // to hold even one mission.
+        let mut bytes = vec![0u8; 16];
+        bytes.extend_from_slice(&1024u32.to_le_bytes());
+        let mut file = SbFile::from_owned_bytes(bytes, "truncated.cpf");
+        let error = ProfileManager::new()
+            .load_all_legacy_cpf(&mut file)
+            .unwrap_err();
+        assert!(error.field.contains("missions.count"), "{error}");
+        assert!(
+            error.to_string().contains("remaining file bytes"),
+            "{error}"
+        );
+    }
+
+    fn level_chunk(tag: &[u8; 4], version: u32, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = tag.to_vec();
+        bytes.extend_from_slice(&(payload.len() as u32 + 4).to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// One Demo mission file holding a single beam-me that needs climbing and
+    /// lockpicking.
+    fn demo_mission_with_one_beam_me() -> Vec<u8> {
+        let format = crate::level_data::LevelFormat::Demo;
+        let mut spawn = 1u16.to_le_bytes().to_vec();
+        spawn.extend_from_slice(&500i16.to_le_bytes());
+        spawn.extend_from_slice(&600i16.to_le_bytes());
+        spawn.extend_from_slice(&8u32.to_le_bytes()); // direction
+        spawn.extend_from_slice(&7u32.to_le_bytes()); // action
+        spawn.extend_from_slice(&2u16.to_le_bytes()); // projection area
+        spawn.extend_from_slice(&3u16.to_le_bytes()); // sector
+        spawn.extend_from_slice(&1u16.to_le_bytes()); // layer
+        spawn.extend_from_slice(&4u32.to_le_bytes()); // material
+        spawn.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0, 0, 0, 0]); // climb, lockpick
+        spawn.push(0); // scripted
+        spawn.push(1); // required PC
+        let beamme = level_chunk(format.beamme_tag(), format.beamme_ver(), &spawn);
+        let mut element = 1u16.to_le_bytes().to_vec();
+        element.extend_from_slice(&beamme);
+        let elements = level_chunk(format.element_tag(), format.element_ver(), &element);
+        level_chunk(format.mission_tag(), format.file_version(), &elements)
+    }
+
+    fn files_with(path: &str, bytes: Vec<u8>) -> crate::sbfile::SbFileSystem {
+        let vfs = std::sync::Arc::new(robin_util::asset_fs::AssetVfs::new());
+        vfs.install_preloaded_asset(path, bytes).unwrap();
+        crate::sbfile::SbFileSystem::new(vfs)
+    }
+
+    fn mission_with_filename(filename: &str) -> MissionProfile {
+        MissionProfile {
+            mission_filename: filename.into(),
+            mission_type: MissionType::Historical,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn corrupt_rhm_import_errors_and_clears_beam_me_data() {
+        // Garbage, and a valid mission truncated inside its beam-me record.
+        let mut truncated = demo_mission_with_one_beam_me();
+        truncated.pop();
+        for bytes in [b"not a mission".to_vec(), truncated] {
+            let files = files_with("Data/Levels/Broken.rhm", bytes);
+            let mut profile = MissionProfile {
+                number_of_beam_mes: 9,
+                required_actions: vec![Action::Climb],
+                ..mission_with_filename("Broken")
+            };
+            let error = profile
+                .import_beam_mes_with_files("Data/Levels", &files)
+                .unwrap_err();
+            assert_eq!(error.mission, "Broken");
+            assert!(
+                error.to_string().contains("Data/Levels/Broken.rhm"),
+                "{error}"
+            );
+            assert_eq!(profile.number_of_beam_mes, 0);
+            assert!(profile.required_actions.is_empty());
+
+            // The manager loop reports the same failure and keeps the mission
+            // cleared instead of aborting every other mission.
+            let mut manager = ProfileManager {
+                missions: vec![profile],
+                ..Default::default()
+            };
+            manager.import_beam_mes_with_files("Data/Levels", &files);
+            assert_eq!(manager.missions[0].number_of_beam_mes, 0);
+            assert!(manager.missions[0].required_actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn reimporting_beam_mes_matches_one_import() {
+        let files = files_with("Data/Levels/Test.rhm", demo_mission_with_one_beam_me());
+        let mut once = ProfileManager {
+            missions: vec![mission_with_filename("Test")],
+            ..Default::default()
+        };
+        once.import_beam_mes_with_files("Data/Levels", &files);
+        assert_eq!(
+            once.missions[0].required_actions,
+            vec![Action::Climb, Action::Lockpick]
+        );
+        assert_eq!(once.missions[0].number_of_beam_mes, 1);
+
+        let mut twice = once.clone();
+        twice.import_beam_mes_with_files("Data/Levels", &files);
+        assert_eq!(
+            twice.missions[0].required_actions,
+            once.missions[0].required_actions
+        );
+        assert_eq!(
+            twice.missions[0].number_of_beam_mes,
+            once.missions[0].number_of_beam_mes
+        );
     }
 
     // ── Integration tests against Original binary profile.cpf files ───────
