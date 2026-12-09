@@ -1988,6 +1988,37 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         suite.ScenarioRun.note_entered_missions(run)
         self.assertEqual(run.choices[0]["entered_idx"], 20)
 
+    def test_deployment_readback_keeps_dismissing_the_hq_story_popup(self):
+        """A synchronized HQ story popup holds frame 0 until every seat acknowledges it.
+
+        The deployment posts wait for their target frame, so the bounded
+        readback must keep driving the real windows instead of blocking the
+        only surface-dismissal loop. The frame stall is the trigger: a map
+        that advances is never peppered with Return.
+        """
+        facts = campaign_facts(current_mission=0, awaiting_choice=True,
+                               suggested_choice=20, accessible_mission_indices=[20])
+        sample = state(facts, map="sherwood", frame=0)
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", display=":101",
+                                     alive=lambda: True)
+        run.peers = [host]
+        run.run = Path("/tmp/evidence")
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        admitted = state(campaign_facts(current_mission=0, awaiting_choice=True,
+                                        suggested_choice=20,
+                                        accessible_mission_indices=[20],
+                                        next_mission_idx=20),
+                         map="sherwood", frame=101)
+        samples = iter([sample, sample, admitted])
+        run.answer = mock.Mock(side_effect=lambda *args: next(samples, admitted))
+        dismiss = mock.Mock(return_value=[1])
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", dismiss):
+            run.await_deployment_admission(sample, 20, host)
+        self.assertGreaterEqual(dismiss.call_count, 1)
+
     def test_deployment_readback_fails_closed_when_the_hq_never_admits_it(self):
         """No published HQ admission means no choice event and no invented entry.
 
@@ -2140,6 +2171,42 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
             run.keep_moving()
         self.assertEqual(dismiss.call_count, 2)
         self.assertEqual(run.hq_dismissals, 1)
+
+    def test_a_throttled_hq_call_does_not_spend_the_dismissal_budget(self):
+        """The HQ budget bounds Return presses, not how often the poll loop runs.
+
+        A call throttled by SURFACE_RETRY_S sends nothing, so it must not
+        consume the press budget; otherwise the budget is gone within a few
+        polls and the story popup that holds frame 0 is never dismissed.
+        """
+        run = self.make_run(campaign=True)
+        run.latest[0]["campaign"] = campaign_facts(current_mission=0)
+        run.post_terminal_dismissals = 2
+        run.last_presented = suite.time.monotonic()
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 60), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+            run.keep_moving()
+            run.keep_moving()
+        dismiss.assert_not_called()
+        self.assertEqual(run.hq_dismissals, 0)
+
+    def test_a_frame_advance_rearms_the_hq_dismissal_budget(self):
+        """A new held page gets its own bounded presses.
+
+        The HQ intro is a chain of story popups; each one holds a later frame.
+        A budget that never re-arms after the frame moves stops dismissing part
+        way through the chain, exactly when a later page needs its Return.
+        """
+        run = self.make_run(campaign=True)
+        run.latest[0]["campaign"] = campaign_facts(current_mission=0)
+        run.post_terminal_dismissals = 2
+        run.hq_dismissals = suite.HQ_DISMISSAL_BUDGET
+        run.last_frame = run.latest[0]["frame"] - 1
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+            run.keep_moving()
+        self.assertEqual(run.hq_dismissals, 0)
+        dismiss.assert_not_called()
 
     def test_a_campaign_hq_stops_after_its_dismissal_budget(self):
         run = self.make_run(campaign=True)
