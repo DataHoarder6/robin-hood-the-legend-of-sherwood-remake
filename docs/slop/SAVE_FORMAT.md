@@ -1,11 +1,32 @@
 # Save format history
 
-Current save format version.
+Current save format version: **97** (`SaveFormatVersion::CURRENT` in
+`crates/robin_rs/src/save_file.rs`).
 
-Bumped on every incompatible change to the serialized fields.
-The counter starts from 1.
+A version number identifies exactly one schema. This build decodes versions 96
+and 97 and rejects every other version; 98 and 99 were briefly emitted and are
+now newer than this build. Loading runs the explicit migration chain:
+
+- **96 → 97** (`migrate_96_to_97`): `CoopRules.team` did not exist; the party
+  was automatic, which the current graph reads as `team = [0; MAX_PLAYERS]`.
+  The migration asserts that a v96 document carries no v97 team or campaign
+  data.
+
+Adding a field under an already released version keeps its `#[serde(default)]`
+until a version bump gives it a migration arm; a new version without a
+migration arm is a compile error. A payload document carrying fields the
+current graph does not own is rejected.
 
 ## History
+
+Recent entries are newest-first, then the early Rust format is oldest-first.
+
+- **v97** (2026-10-01, exact team selection): `CoopRules.team` records the
+  exact party in display order; all zeroes keeps the automatic party. Mission
+  availability warnings ship in the same change. Versions 98 and 99 were
+  briefly emitted afterwards for deferred mission victory and cooperative
+  campaigns, then reverted to 97 by `32de44af0`; those saves are newer than
+  this build and rejected. The current version.
 - **v96** (2026-09-24, direct movement): actor state retains the direct-input
   instruction and its last refreshed frame so release and disconnect stop it
   deterministically. Network protocol 64, snapshot schema 6, and replay schema
@@ -14,6 +35,30 @@ The counter starts from 1.
   hero, and duplicate origin identities persist in mission saves. Network
   protocol 63 and snapshot schema 5 carry this state; replay schema 55 records
   the cooperative rules used to construct the initial party.
+- **v94** (2026-09-16, inline posture): posture and combat transition state
+  serialize inline (`7588e66a0`).
+- **v93** (2026-09-16, canonical host output): unified host output and
+  canonical combat records (`323dd048d`).
+- **v92** (2026-09-16, canonical ownership): canonical ownership and host
+  effect snapshots (`85bb725f5`).
+- **v91** (2026-09-16, live pending traversal): live pending traversal and
+  canonical script action dispatch (`78d357938`).
+- **v90** (2026-09-16, quick-action ownership): actor execution and
+  quick-action ownership consolidated (`ddeb6c7f0`).
+- **v89** (2026-09-16, save/runtime contracts): save and runtime contracts
+  synchronized after configuration cleanup (`12c8d23ee`).
+- **v88** (2026-09-16, canonical sequence links): actor and projectile updates
+  execute directly with canonical sequence links (`0746568a9`).
+- **v87** (2026-09-16, derived ability phases): duplicate actor execution
+  trackers removed; ability phases derive from orders (`0e6e97838`).
+- **v86** (2026-09-15, instruction acceptance): centralized instruction
+  acceptance; patch transitions execute directly (`17f7d5b2d`).
+- **v85** (2026-09-15, synchronous gameplay): synchronous gameplay executes
+  directly at call sites (`e8a614573`).
+- **v84** (2026-09-14, state wire versions): canonical state wire versions
+  published; active VM capture checks preserved (`a0d3f86b8`).
+- **v83** (2026-09-13, engine-stack reports): report conversations and macro
+  execution moved onto the engine stack (`429c8b5bc`).
 - **v1**: initial Rust format. `ElementData.sprite` was skipped; the
   embedded `PositionInterface` + sprite animation state did not persist.
 - **v2** (2026-04-20, PI-into-Sprite refactor): `ElementData.sprite` is
