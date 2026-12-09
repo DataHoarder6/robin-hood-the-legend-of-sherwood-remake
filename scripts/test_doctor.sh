@@ -77,7 +77,12 @@ git -C "$work/seed" commit --quiet -m base
 git -C "$work/seed" push --quiet "$work/origin.git" HEAD:main
 git -C "$work/origin.git" symbolic-ref HEAD refs/heads/main
 
-clone() { git clone --quiet "$work/origin.git" "$work/$1"; }
+clone() {
+    git clone --quiet "$work/origin.git" "$work/$1"
+    # The hooks check: a clone is only wired for the repository's own hooks
+    # when it points core.hooksPath at .githooks (the unwired case below).
+    git -C "$work/$1" config core.hooksPath .githooks
+}
 commit_file() { # REPO MESSAGE LINE
     printf '%s\n' "$3" >>"$1/file.txt"
     git -C "$1" commit --quiet -am "$2"
@@ -163,6 +168,7 @@ stop_build
 
 # No remote at all: the drift check is skipped, not crashed.
 git init --quiet "$work/local"
+git -C "$work/local" config core.hooksPath .githooks
 printf 'base\n' >"$work/local/file.txt"
 git -C "$work/local" add file.txt
 git -C "$work/local" commit --quiet -m base
@@ -178,6 +184,20 @@ expect_status 1 'quiet mode still fails'
 expect_contains 'quiet mode prints the finding' 'FAIL  main-dirty'
 expect_absent 'quiet mode drops the header' 'doctor: '
 expect_absent 'quiet mode drops notes' 'note  '
+
+# The repository's own git hooks are wired: a clone that never ran `just setup`
+# runs no commit hook at all, so doctor fails and names the one command.
+clone unhooked
+git -C "$work/unhooked" config --unset core.hooksPath
+run_doctor "$work/unhooked"
+expect_status 1 'unwired hooks fail'
+expect_contains 'unwired hooks name the setting' 'core.hooksPath'
+expect_contains 'unwired hooks name the fix' 'just setup'
+expect_contains 'unwired hooks name the command they enable' 'git config core.hooksPath .githooks'
+
+run_doctor "$work/clean"
+expect_status 0 'wired hooks pass'
+expect_contains 'wired hooks are reported' 'ok    hooks-wired'
 
 # Cargo output sizes are informational and never fatal.
 clone sized
@@ -208,6 +228,7 @@ git -C "$work/upstream-seed" commit --quiet -m base
 git -C "$work/upstream-seed" push --quiet "$work/upstream.git" HEAD:main
 git -C "$work/upstream.git" symbolic-ref HEAD refs/heads/main
 git clone --quiet "$work/upstream.git" "$work/forked"
+git -C "$work/forked" config core.hooksPath .githooks
 git -C "$work/forked" branch fork/main origin/main
 printf 'upstream\n' >"$work/upstream-seed/upstream.txt"
 git -C "$work/upstream-seed" add upstream.txt

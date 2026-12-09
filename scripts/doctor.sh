@@ -7,9 +7,10 @@
 #
 # Exit status is non-zero only for states that will bite: uncommitted work on
 # the shared `main`, `main` drifted from the integration ref, a build running
-# inside this checkout, an archived or detached tip holding commits the
-# integration ref does not have, or too little free disk. Sizes are reported,
-# never fatal. Nothing here writes to the repository.
+# inside this checkout, git not running this repository's own hooks, an archived
+# or detached tip holding commits the integration ref does not have, or too
+# little free disk. Sizes are reported, never fatal. Nothing here writes to the
+# repository.
 set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -146,7 +147,19 @@ else
     ok no-build 'no build process inside this checkout'
 fi
 
-# 5. Archived tips and a detached HEAD: the ways back that nobody watches.
+# 5. This checkout's own git hooks. AGENTS.md promises the commit hook formats
+# what a commit touches, but git only finds `.githooks` when core.hooksPath says
+# so: a fresh clone otherwise runs no hook at all, silently.
+hooks_path=$(git -C "$root" config --get core.hooksPath) || hooks_path=
+if [ "$hooks_path" = .githooks ]; then
+    ok hooks-wired "git runs this repository's .githooks"
+else
+    fail hooks-unwired \
+        "core.hooksPath is ${hooks_path:-unset}, not this repository's .githooks" \
+        'just setup  (git config core.hooksPath .githooks)'
+fi
+
+# 6. Archived tips and a detached HEAD: the ways back that nobody watches.
 archives=()
 while IFS= read -r archived; do
     [ -n "$archived" ] && archives+=("$archived")
@@ -184,7 +197,7 @@ if [ -n "$prunable" ]; then
         'git worktree prune'
 fi
 
-# 6. Cargo output is the space hog; report it every run, prune incremental first.
+# 7. Cargo output is the space hog; report it every run, prune incremental first.
 for directory in "$root/target" "$root/target/debug/incremental"; do
     if [ -d "$directory" ]; then
         bytes=$(du -s --block-size=1 "$directory" 2>/dev/null | cut -f1) || bytes=
@@ -196,7 +209,7 @@ for directory in "$root/target" "$root/target/debug/incremental"; do
     fi
 done
 
-# 7. Free disk. Levers are ordered by what they cost to rebuild.
+# 8. Free disk. Levers are ordered by what they cost to rebuild.
 available_kib=$(df -Pk "$root" | awk 'NR == 2 { print $4 }')
 if [ -n "$available_kib" ] && (( available_kib < min_free_gib * 1024 * 1024 )); then
     available_gib=$(awk -v k="$available_kib" 'BEGIN { printf "%.1f", k / 1048576 }')

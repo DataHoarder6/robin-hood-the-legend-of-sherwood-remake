@@ -1,3 +1,7 @@
+# Wire a fresh clone to this repository's own git hooks (`just doctor` checks it).
+setup:
+    git config core.hooksPath .githooks
+
 # Read-only preflight: exits non-zero on the states that cost a session.
 doctor:
     scripts/doctor.sh
