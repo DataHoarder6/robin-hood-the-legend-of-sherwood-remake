@@ -2598,7 +2598,8 @@ class ScenarioRun:
                 windows = []
                 for peer in self.peers:
                     if peer.alive() and getattr(peer, "display", None):
-                        windows += input_worker.dismiss_briefings(peer.display, self.run)
+                        windows += input_worker.dismiss_briefings(
+                            peer.display, self.run)["windows"]
                 self.events.event("hq_start_readiness_dismissed", attempt=dismissals,
                                   frame=frame, windows=windows)
                 held_since = now
