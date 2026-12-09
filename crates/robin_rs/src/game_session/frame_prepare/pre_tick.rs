@@ -693,10 +693,13 @@ mod tests {
         assert!(!host.transport.reconnecting());
         assert!(outgoing.try_recv().is_err());
 
-        timeline.network_mut().queue_input(
-            TimelineFrame::from_wire(30),
-            PlayerInput::new(PlayerId(2), PlayerCommand::SetLockAlt(true)),
-        );
+        timeline
+            .network_mut()
+            .queue_input(
+                TimelineFrame::from_wire(30),
+                PlayerInput::new(PlayerId(2), PlayerCommand::SetLockAlt(true)),
+            )
+            .unwrap();
         timeline
             .network_mut()
             .admit_remote_hash(25, state_hash(&authoritative));

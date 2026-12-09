@@ -588,6 +588,12 @@ impl NetDrain<'_> {
                         .record();
                     }
                     PlayerCommand::DisconnectSeat { player_id } => {
+                        // The server ordered every broadcast from this seat
+                        // before this command, so nothing left for it may
+                        // apply after it leaves.
+                        self.network.discard_seat_inputs(*player_id);
+                        self.late_inputs
+                            .retain(|(_, input)| input.player_id != *player_id);
                         self.host.frontend.remote_cursors.forget(*player_id);
                         let name = self
                             .manager
@@ -613,8 +619,20 @@ impl NetDrain<'_> {
                 }
                 let effective_frame = self.effective_frame;
                 if target_frame >= effective_frame {
-                    self.network
-                        .queue_input(TimelineFrame::from_wire(target_frame), input);
+                    if let Err(rejected) = self
+                        .network
+                        .queue_input(TimelineFrame::from_wire(target_frame), input)
+                    {
+                        // An admitted peer must not choose when this mission
+                        // ends: drop the command, say exactly why, and let the
+                        // per-25-frame hash comparison detect the divergence
+                        // and drive the ordinary snapshot reconnect.
+                        tracing::warn!(
+                            %rejected,
+                            frame = target_frame,
+                            "multiplayer: pending input limit rejected a command"
+                        );
+                    }
                 } else {
                     tracing::info!(
                         local_frame = effective_frame,
@@ -2409,10 +2427,12 @@ mod tests {
         let mut rewind = RewindBuffer::new();
         let mut pending = super::super::runtime::reconciliation::NetworkReconciliation::default();
         pending.admit_remote_hash(36, 0x0BAD_5EED);
-        pending.queue_input(
-            super::TimelineFrame::from_wire(36),
-            PlayerInput::new(PlayerId(2), PlayerCommand::CrouchDown),
-        );
+        pending
+            .queue_input(
+                super::TimelineFrame::from_wire(36),
+                PlayerInput::new(PlayerId(2), PlayerCommand::CrouchDown),
+            )
+            .unwrap();
 
         let drain = drain_net_inputs(
             &mut host,
@@ -2468,6 +2488,116 @@ mod tests {
         )
         .expect("network drain succeeds");
         assert!(!host.transport.reconnecting());
+    }
+
+    #[test]
+    fn disconnect_seat_purges_that_seats_pending_inputs() {
+        let (mut host, mut manager, mut assets, incoming, _outgoing) = network_drain_fixture();
+        let mut rewind = RewindBuffer::new();
+        let mut network = super::super::runtime::reconciliation::NetworkReconciliation::default();
+        let current = 10;
+        for (seat, frame) in [(2, current + 2), (2, current + 3), (3, current + 2)] {
+            network
+                .queue_input(
+                    super::TimelineFrame::from_wire(frame),
+                    PlayerInput::new(PlayerId(seat), PlayerCommand::CrouchDown),
+                )
+                .unwrap();
+        }
+        incoming
+            .send(NetEvent::Input {
+                server_frame: current,
+                origin_frame: current,
+                target_frame: current,
+                input: PlayerInput::host(PlayerCommand::DisconnectSeat {
+                    player_id: PlayerId(2),
+                }),
+            })
+            .unwrap();
+
+        let drain = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            current,
+            &mut network,
+            &mut assets,
+            &mut rewind,
+        )
+        .expect("disconnect drain succeeds");
+
+        assert!(
+            drain.inputs.iter().any(|input| matches!(
+                &input.command,
+                PlayerCommand::DisconnectSeat { player_id } if *player_id == PlayerId(2)
+            )),
+            "the disconnect command applies on its target frame"
+        );
+        assert_eq!(
+            network.pending_frame_count(),
+            1,
+            "only seat 3's frame survives the purge"
+        );
+        let surviving = network.take_inputs(super::TimelineFrame::from_wire(current + 2));
+        assert_eq!(
+            surviving
+                .iter()
+                .map(|input| input.player_id)
+                .collect::<Vec<_>>(),
+            vec![PlayerId(3)]
+        );
+        assert!(
+            network
+                .take_inputs(super::TimelineFrame::from_wire(current + 3))
+                .is_empty(),
+            "the disconnected seat's later frame is gone"
+        );
+    }
+
+    #[test]
+    fn future_target_flood_stops_at_the_per_seat_cap() {
+        use super::super::runtime::reconciliation::MAX_PENDING_INPUT_FRAMES_PER_SEAT;
+
+        let (mut host, mut manager, mut assets, incoming, _outgoing) = network_drain_fixture();
+        let mut rewind = RewindBuffer::new();
+        let mut network = super::super::runtime::reconciliation::NetworkReconciliation::default();
+        let current = 10;
+        let limit = MAX_PENDING_INPUT_FRAMES_PER_SEAT;
+        let over_limit = limit as u32 + 1;
+        for offset in 1..=over_limit {
+            incoming
+                .send(NetEvent::Input {
+                    server_frame: current,
+                    origin_frame: current,
+                    target_frame: current + offset,
+                    input: PlayerInput::new(PlayerId(2), PlayerCommand::CrouchDown),
+                })
+                .unwrap();
+        }
+
+        drain_net_inputs(
+            &mut host,
+            &mut manager,
+            current,
+            &mut network,
+            &mut assets,
+            &mut rewind,
+        )
+        .expect("flood drain succeeds");
+
+        assert_eq!(network.pending_frame_count(), limit);
+        assert!(
+            network
+                .take_inputs(super::TimelineFrame::from_wire(current + over_limit))
+                .is_empty(),
+            "the over-limit target was rejected"
+        );
+        assert_eq!(
+            network
+                .take_inputs(super::TimelineFrame::from_wire(current + 1))
+                .len(),
+            1,
+            "an admitted earlier target still holds its command"
+        );
     }
 
     #[test]
@@ -2990,7 +3120,9 @@ mod tests {
 
         // Seat 2's command for frame 2 is still a pending future input.
         let mut network = super::super::runtime::reconciliation::NetworkReconciliation::default();
-        network.queue_input(robin_engine::replay::TimelineFrame::from_wire(2), pending);
+        network
+            .queue_input(robin_engine::replay::TimelineFrame::from_wire(2), pending)
+            .unwrap();
         // The host's command for frame 2 arrives one frame late and triggers the
         // rollback reconstruction of frame 2.
         incoming

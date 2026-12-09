@@ -3759,14 +3759,24 @@ mod tests {
     #[test]
     fn authoritative_frame_adoption_drops_only_stale_typed_inputs() {
         let mut timeline = timeline_for_trace_test(FrameContract::Headless);
-        timeline.network.queue_input(
-            TimelineFrame::from_wire(3),
-            robin_engine::player_command::PlayerInput::host(PlayerCommand::QuitMissionRequested),
-        );
-        timeline.network.queue_input(
-            TimelineFrame::from_wire(7),
-            robin_engine::player_command::PlayerInput::host(PlayerCommand::QuitMissionRequested),
-        );
+        timeline
+            .network
+            .queue_input(
+                TimelineFrame::from_wire(3),
+                robin_engine::player_command::PlayerInput::host(
+                    PlayerCommand::QuitMissionRequested,
+                ),
+            )
+            .unwrap();
+        timeline
+            .network
+            .queue_input(
+                TimelineFrame::from_wire(7),
+                robin_engine::player_command::PlayerInput::host(
+                    PlayerCommand::QuitMissionRequested,
+                ),
+            )
+            .unwrap();
 
         timeline.adopt_frame(TimelineFrame::from_wire(5));
 

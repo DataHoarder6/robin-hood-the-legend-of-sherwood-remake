@@ -1,13 +1,97 @@
 //! Network inputs and hash samples belonging to one prediction generation.
 
 use super::TimelineFrame;
-use robin_engine::player_command::PlayerInput;
+use robin_engine::player_command::{PlayerId, PlayerInput};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Distinct future frames one seat may hold in `pending_inputs`.
+pub(in crate::game_session) const MAX_PENDING_INPUT_FRAMES_PER_SEAT: usize = 128;
+/// Queued commands one seat may hold across every frame.
+pub(in crate::game_session) const MAX_PENDING_INPUTS_PER_SEAT: usize = 512;
+
+/// One seat's future inputs, with its entry count kept in step with the map.
+#[derive(Default, Serialize)]
+#[serde(transparent)]
+struct SeatPendingInputs {
+    frames: BTreeMap<TimelineFrame, Vec<PlayerInput>>,
+    #[serde(skip)]
+    entries: usize,
+}
+
+impl SeatPendingInputs {
+    fn queue(
+        &mut self,
+        seat: PlayerId,
+        frame: TimelineFrame,
+        input: PlayerInput,
+    ) -> Result<(), PendingInputRejection> {
+        // The frame cap is checked first so a full seat always reports the
+        // structural limit for a new key.
+        if !self.frames.contains_key(&frame)
+            && self.frames.len() >= MAX_PENDING_INPUT_FRAMES_PER_SEAT
+        {
+            return Err(PendingInputRejection::Frames {
+                seat,
+                queued: self.frames.len(),
+                limit: MAX_PENDING_INPUT_FRAMES_PER_SEAT,
+            });
+        }
+        if self.entries >= MAX_PENDING_INPUTS_PER_SEAT {
+            return Err(PendingInputRejection::Entries {
+                seat,
+                queued: self.entries,
+                limit: MAX_PENDING_INPUTS_PER_SEAT,
+            });
+        }
+        self.frames.entry(frame).or_default().push(input);
+        self.entries += 1;
+        Ok(())
+    }
+
+    fn take(&mut self, frame: TimelineFrame) -> Vec<PlayerInput> {
+        let taken = self.frames.remove(&frame).unwrap_or_default();
+        self.entries -= taken.len();
+        taken
+    }
+
+    fn discard_before(&mut self, frame: TimelineFrame) {
+        let removed: usize = self
+            .frames
+            .range(..frame)
+            .map(|(_, inputs)| inputs.len())
+            .sum();
+        self.frames.retain(|&queued, _| queued >= frame);
+        self.entries -= removed;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+}
+
+/// Why the pending-input bounds refused one seat's input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(in crate::game_session) enum PendingInputRejection {
+    #[error("seat {seat:?} already holds {queued} pending input frames (limit {limit})")]
+    Frames {
+        seat: PlayerId,
+        queued: usize,
+        limit: usize,
+    },
+    #[error(
+        "seat {seat:?} already holds {queued} pending inputs across all frames (limit {limit})"
+    )]
+    Entries {
+        seat: PlayerId,
+        queued: usize,
+        limit: usize,
+    },
+}
 
 #[derive(Default, Serialize)]
 pub(in crate::game_session) struct NetworkReconciliation {
-    pending_inputs: BTreeMap<TimelineFrame, Vec<PlayerInput>>,
+    pending_inputs: BTreeMap<PlayerId, SeatPendingInputs>,
     peer_hashes: BTreeMap<u32, u64>,
     local_hashes: BTreeMap<u32, u64>,
     /// Diagnostics: the most recent frame whose hashes were compared, match or
@@ -25,23 +109,51 @@ impl NetworkReconciliation {
         &mut self,
         frame: TimelineFrame,
         input: PlayerInput,
-    ) {
-        self.pending_inputs.entry(frame).or_default().push(input);
+    ) -> Result<(), PendingInputRejection> {
+        let seat = input.player_id;
+        self.pending_inputs
+            .entry(seat)
+            .or_default()
+            .queue(seat, frame, input)
     }
 
     pub(in crate::game_session) fn take_inputs(
         &mut self,
         frame: TimelineFrame,
     ) -> Vec<PlayerInput> {
-        self.pending_inputs.remove(&frame).unwrap_or_default()
+        let mut taken = Vec::new();
+        self.pending_inputs.retain(|_, seat_inputs| {
+            taken.extend(seat_inputs.take(frame));
+            !seat_inputs.is_empty()
+        });
+        taken
     }
 
     pub(in crate::game_session) fn pending_frame_count(&self) -> usize {
-        self.pending_inputs.len()
+        let mut frames = BTreeSet::new();
+        for seat_inputs in self.pending_inputs.values() {
+            frames.extend(seat_inputs.frames.keys().copied());
+        }
+        frames.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::game_session) fn pending_entry_count(&self) -> usize {
+        self.pending_inputs
+            .values()
+            .map(|seat_inputs| seat_inputs.entries)
+            .sum()
+    }
+
+    pub(in crate::game_session) fn discard_seat_inputs(&mut self, seat: PlayerId) {
+        self.pending_inputs.remove(&seat);
     }
 
     pub(in crate::game_session) fn discard_inputs_before(&mut self, frame: TimelineFrame) {
-        self.pending_inputs.retain(|&queued, _| queued >= frame);
+        self.pending_inputs.retain(|_, seat_inputs| {
+            seat_inputs.discard_before(frame);
+            !seat_inputs.is_empty()
+        });
     }
 
     pub(in crate::game_session) fn discard_pending_inputs(&mut self) {
@@ -149,22 +261,140 @@ robin_util::deny_deserialize!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use robin_engine::player_command::PlayerCommand;
+    use robin_engine::player_command::{PlayerCommand, PlayerId};
 
     #[test]
     fn diagnostic_serialization_cannot_restore_prediction_authority() {
-        let json = serde_json::to_value(NetworkReconciliation::default()).unwrap();
+        let mut network = NetworkReconciliation::default();
+        network
+            .queue_input(
+                TimelineFrame::from_wire(36),
+                PlayerInput::new(PlayerId(2), PlayerCommand::CrouchDown),
+            )
+            .unwrap();
+        let json = serde_json::to_value(network).unwrap();
         assert!(serde_json::from_value::<NetworkReconciliation>(json).is_err());
+    }
+
+    #[test]
+    fn pending_inputs_are_capped_per_seat_by_frames() {
+        let mut network = NetworkReconciliation::default();
+        let seat = PlayerId(2);
+        for frame in 0..MAX_PENDING_INPUT_FRAMES_PER_SEAT as u32 {
+            network
+                .queue_input(
+                    TimelineFrame::from_wire(frame),
+                    PlayerInput::new(seat, PlayerCommand::Noop),
+                )
+                .unwrap();
+        }
+        let rejected = MAX_PENDING_INPUT_FRAMES_PER_SEAT as u32;
+        assert_eq!(
+            network.queue_input(
+                TimelineFrame::from_wire(rejected),
+                PlayerInput::new(seat, PlayerCommand::Noop),
+            ),
+            Err(PendingInputRejection::Frames {
+                seat,
+                queued: MAX_PENDING_INPUT_FRAMES_PER_SEAT,
+                limit: MAX_PENDING_INPUT_FRAMES_PER_SEAT,
+            })
+        );
+        // The budget is per seat: another seat may queue the same frame.
+        network
+            .queue_input(
+                TimelineFrame::from_wire(rejected),
+                PlayerInput::new(PlayerId(3), PlayerCommand::Noop),
+            )
+            .unwrap();
+        // Taking one of the full seat's frames frees exactly one key.
+        network.take_inputs(TimelineFrame::from_wire(0));
+        network
+            .queue_input(
+                TimelineFrame::from_wire(rejected),
+                PlayerInput::new(seat, PlayerCommand::Noop),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn pending_inputs_are_capped_per_seat_by_entries() {
+        let mut network = NetworkReconciliation::default();
+        let seat = PlayerId(2);
+        let frame = TimelineFrame::from_wire(5);
+        for _ in 0..MAX_PENDING_INPUTS_PER_SEAT {
+            network
+                .queue_input(frame, PlayerInput::new(seat, PlayerCommand::Noop))
+                .unwrap();
+        }
+        assert_eq!(
+            network.queue_input(frame, PlayerInput::new(seat, PlayerCommand::Noop)),
+            Err(PendingInputRejection::Entries {
+                seat,
+                queued: MAX_PENDING_INPUTS_PER_SEAT,
+                limit: MAX_PENDING_INPUTS_PER_SEAT,
+            })
+        );
+        assert_eq!(network.pending_entry_count(), MAX_PENDING_INPUTS_PER_SEAT);
+        assert_eq!(
+            network.take_inputs(frame).len(),
+            MAX_PENDING_INPUTS_PER_SEAT
+        );
+        assert_eq!(network.pending_entry_count(), 0);
+    }
+
+    #[test]
+    fn discarding_one_seat_leaves_other_seats_pending() {
+        let mut network = NetworkReconciliation::default();
+        for (seat, frame) in [(2, 3), (2, 4), (3, 4)] {
+            network
+                .queue_input(
+                    TimelineFrame::from_wire(frame),
+                    PlayerInput::new(PlayerId(seat), PlayerCommand::Noop),
+                )
+                .unwrap();
+        }
+        network.discard_seat_inputs(PlayerId(2));
+        assert!(network.take_inputs(TimelineFrame::from_wire(3)).is_empty());
+        let remaining = network.take_inputs(TimelineFrame::from_wire(4));
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].player_id, PlayerId(3));
+        assert_eq!(network.pending_frame_count(), 0);
+        // The discarded seat's budget is reset: it holds a full frame quota.
+        for frame in 0..MAX_PENDING_INPUT_FRAMES_PER_SEAT as u32 {
+            network
+                .queue_input(
+                    TimelineFrame::from_wire(frame),
+                    PlayerInput::new(PlayerId(2), PlayerCommand::Noop),
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn pending_frame_count_counts_a_frame_shared_by_seats_once() {
+        let mut network = NetworkReconciliation::default();
+        for seat in [2, 3] {
+            network
+                .queue_input(
+                    TimelineFrame::from_wire(7),
+                    PlayerInput::new(PlayerId(seat), PlayerCommand::Noop),
+                )
+                .unwrap();
+        }
+        assert_eq!(network.pending_frame_count(), 1);
     }
 
     #[test]
     fn initial_adoption_retains_future_wire_events_but_replacement_discards_generation() {
         let mut network = NetworkReconciliation::default();
         for frame in [3, 7] {
-            network.queue_input(
-                TimelineFrame::from_wire(frame),
-                PlayerCommand::QuitMissionRequested.into(),
-            );
+            network
+                .queue_input(
+                    TimelineFrame::from_wire(frame),
+                    PlayerCommand::QuitMissionRequested.into(),
+                )
+                .unwrap();
             network.admit_remote_hash(frame, u64::from(frame));
             network.remember_local_hash(frame, u64::from(frame));
         }

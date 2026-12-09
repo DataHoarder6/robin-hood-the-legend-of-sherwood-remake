@@ -30,7 +30,8 @@ fn begin_interactive_frame(
         .begin_execution_trace(FrameContractStage::NetworkIngress);
 
     // ── Multiplayer: drain incoming wire events ───────────────
-    // - Future inputs queue in `pending_inputs[target_frame]`.
+    // - Future inputs queue per seat in
+    //   `pending_inputs[seat][target_frame]`.
     // - Late inputs (target < sim_frame) splice into the rewind
     //   buffer and trigger a rollback to reconstruct the engine
     //   state with the late input woven in.  `drain_net_inputs`
