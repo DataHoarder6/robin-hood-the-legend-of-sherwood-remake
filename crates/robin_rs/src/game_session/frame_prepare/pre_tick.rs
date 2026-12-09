@@ -564,7 +564,7 @@ mod tests {
                 .send(NetEvent::InitialSnapshot {
                     frame: target,
                     engine_bytes: manager.engine.encode_native_snapshot(),
-                    state_hash: state_hash(&manager.engine),
+                    state_hash: robin_engine::replay::state_hash(&manager.engine),
                 })
                 .unwrap();
             incoming
