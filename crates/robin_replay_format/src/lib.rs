@@ -332,7 +332,7 @@ fn validate_canonical_bytes(
     Ok(())
 }
 
-fn decode_zstd_bounded(
+pub(crate) fn decode_zstd_bounded(
     compressed: &[u8],
     max_decompressed_bytes: Option<usize>,
     max_window_log: Option<u32>,

@@ -4,11 +4,13 @@ use robin_engine::{
     replay::{ReplayData, state_hash},
 };
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 
 pub const INTERVAL: u32 = 250;
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DECODED_BYTES: usize = 128 * 1024 * 1024;
+/// The sidecar is produced by the same zstd encoder as the replay, so it
+/// inherits replay admission's window ceiling.
+pub const MAX_ZSTD_WINDOW_LOG: u32 = crate::DEFAULT_REPLAY_ADMISSION_LIMITS.max_zstd_window_log;
 pub const MEDIA_TYPE: &str = "application/x-robin-rhseek";
 const MAGIC: &[u8] = b"RHSEEK\x01";
 
@@ -177,21 +179,15 @@ impl ReplaySeekSidecar {
         let compressed = bytes
             .strip_prefix(MAGIC)
             .ok_or("invalid seek sidecar header")?;
-        let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|e| e.to_string())?;
-        let mut raw = Vec::new();
-        decoder
-            .take(MAX_DECODED_BYTES as u64 + 1)
-            .read_to_end(&mut raw)
-            .map_err(|e| e.to_string())?;
-        if raw.len() > MAX_DECODED_BYTES {
-            return Err("seek sidecar exceeds decoded limit".into());
-        }
+        let raw = crate::decode_zstd_bounded(
+            compressed,
+            Some(MAX_DECODED_BYTES),
+            Some(MAX_ZSTD_WINDOW_LOG),
+        )
+        .map_err(|error| format!("seek sidecar: {error}"))?;
         let sidecar: Self = bitcode::decode(&raw).map_err(|e| e.to_string())?;
         if sidecar.replay_sha256 != replay_sha256
-            || !(sidecar.engine_version == crate::engine_version_hash()
-                // The schema-52 viewer patch changes only host-side seeking.
-                || (robin_engine::replay::REPLAY_SCHEMA_VERSION == 52
-                    && sidecar.engine_version == "e7557179eb05"))
+            || sidecar.engine_version != crate::engine_version_hash()
             || sidecar.replay_schema != replay.header().version
             || sidecar.frames != replay.frame_count()
         {
@@ -243,5 +239,93 @@ impl ReplaySeekSidecar {
             }
         }
         Ok(sidecar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-frame replay, enough for the identity checks behind a decode.
+    fn replay_fixture() -> ReplayData {
+        use robin_engine::engine::SimulationFrameInput;
+        use robin_engine::player_command::{PlayerCommand, PlayerInput};
+        use robin_engine::replay::{ReplayFile, ReplayFrame, ReplayHeader};
+        ReplayData::try_from(ReplayFile {
+            header: ReplayHeader {
+                mission_profiles: None,
+                mission_id: "seek-sidecar-fixture".into(),
+                mission_assets: robin_engine::mission_assets::MissionAssetDescriptor::built_in(
+                    "seek-sidecar-fixture",
+                    "seek-sidecar-fixture",
+                    "seek-sidecar-fixture",
+                )
+                .unwrap(),
+                rng_seed: 7,
+                sim_config: robin_engine::engine::SimConfig::default(),
+                spellforge_package: None,
+                version: robin_engine::replay::REPLAY_SCHEMA_VERSION,
+                total_frames: 1,
+                rankability: robin_engine::replay_rankability::ReplayRankability::rankable(),
+                campaign: bitcode::encode(&robin_engine::campaign::Campaign::default()),
+            },
+            frames: [(
+                0,
+                ReplayFrame {
+                    timeline_before: 0,
+                    timeline_after: 1,
+                    input: SimulationFrameInput::from_player_inputs(vec![PlayerInput::host(
+                        PlayerCommand::CrouchDown,
+                    )]),
+                    host_controls: Vec::new(),
+                },
+            )]
+            .into(),
+            hashes: [(0, 0)].into(),
+            save_markers: Default::default(),
+            load_backs: Default::default(),
+        })
+        .expect("valid replay fixture")
+    }
+
+    /// A zstd frame header declaring a `2^window_exponent` byte window,
+    /// followed by one empty last block.
+    fn forged_frame(window_exponent: u32) -> Vec<u8> {
+        let mut bytes = MAGIC.to_vec();
+        // Non-single-segment, no content size, no dictionary ID.
+        bytes.extend([
+            0x28,
+            0xb5,
+            0x2f,
+            0xfd,
+            0x00,
+            ((window_exponent - 10) << 3) as u8,
+        ]);
+        bytes.extend([0x01, 0x00, 0x00]);
+        bytes
+    }
+
+    #[test]
+    fn decode_rejects_a_zstd_window_above_the_admission_limit() {
+        let replay = replay_fixture();
+        let Err(error) = ReplaySeekSidecar::decode(&forged_frame(25), [0; 32], &replay) else {
+            panic!("a forged 2^25 window must be rejected");
+        };
+        assert!(error.contains("ZstdWindowBytes"), "{error}");
+        // Exactly 2^24 is the cap: it passes the window gate and fails later at bitcode.
+        let Err(error) = ReplaySeekSidecar::decode(&forged_frame(24), [0; 32], &replay) else {
+            panic!("the forged payload is not valid bitcode");
+        };
+        assert!(!error.contains("ZstdWindowBytes"), "{error}");
+    }
+
+    #[test]
+    fn decode_rejects_a_compressed_sidecar_above_the_limit() {
+        let replay = replay_fixture();
+        let bytes = vec![0; MAX_BYTES + 1];
+        let Err(error) = ReplaySeekSidecar::decode(&bytes, [0; 32], &replay) else {
+            panic!("an oversized sidecar must be rejected");
+        };
+        assert_eq!(error, "seek sidecar exceeds compressed limit");
     }
 }
