@@ -375,8 +375,9 @@ impl std::fmt::Display for Direction {
 pub struct SectorHandle {
     public: crate::sector::SectorNumber,
     /// Optional exact live arena object. Equality and hashing deliberately
-    /// remain public-number based; original-game identity comparisons must opt in
-    /// through [`Self::arena_index`]. Keeping the companion in this copyable
+    /// remain public-number based ([`Self::same_public_number`]); original-game
+    /// identity comparisons must opt in through [`Self::arena_index`]. Keeping
+    /// the companion in this copyable
     /// value lets position-plus-vector copies retain provenance
     /// without changing every `Position` literal.
     arena: Option<crate::fast_find_grid::SectorIndex>,

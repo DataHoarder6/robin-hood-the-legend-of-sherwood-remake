@@ -524,9 +524,9 @@ pub struct AiGlobalState {
     #[serde(default)]
     pub offmap_budget: OffmapReinforcementBudget,
 
-    /// Buildings the AI knows about — populated during AI initialization from
-    /// every sector whose `sector_type.is_building()` is true, with
-    /// each house's occupant list and doors filled in.
+    /// Buildings the AI knows about - populated during AI initialization from
+    /// every building-interior sector that owns an AI-house door, with each
+    /// house's exact arena slot and doors filled in.
     pub houses: Vec<House>,
 
     /// Owner-ordered mirror of human primary-target multiplicity.
@@ -716,13 +716,9 @@ impl AiGlobalState {
                 }
             }
             if let Some(index) = from_doors {
-                let sector = level.sectors.get(usize::from(index)).unwrap_or_else(|| {
+                level.sectors.get(usize::from(index)).unwrap_or_else(|| {
                     panic!("house {ordinal} door interior sector {index} is absent from the grid")
                 });
-                assert!(
-                    sector.sector_type.is_building(),
-                    "house {ordinal} door interior sector {index} is not a building sector"
-                );
                 house.sector_index = index;
                 continue;
             }
