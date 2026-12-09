@@ -930,6 +930,7 @@ fn timestamp_sort_is_numeric_and_puts_invalid_legacy_values_last() {
 #[test]
 fn native_index_without_player_metadata_is_rejected() {
     let json = serde_json::json!({
+        "version": SAVE_INDEX_VERSION,
         "saves": [{
             "text": "Legacy",
             "filename": "Savegame_000",
