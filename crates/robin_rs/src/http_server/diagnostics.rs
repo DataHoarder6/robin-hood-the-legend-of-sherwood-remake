@@ -253,6 +253,7 @@ pub(crate) fn snapshot_host_debug(
     frontend: &crate::host::HostFrontend,
     local_seat: robin_engine::player_command::PlayerId,
     assets: &LevelAssets,
+    sherwood: Option<crate::sherwood_hud::SherwoodHudDebug>,
 ) -> serde_json::Value {
     let selected_action = engine.selected_action_for_seat(local_seat);
     let selected_pc = engine.hero_selection(local_seat).first().copied();
@@ -295,9 +296,23 @@ pub(crate) fn snapshot_host_debug(
         _ => None,
     };
 
+    // The Sherwood HUD surface a driver may act on: the same layout the game
+    // hit-tests, plus the confirmation that currently owns input. `null` when
+    // the caller has no interactive Sherwood frontend to report.
+    let sherwood = sherwood.map(|debug| {
+        let rect = debug.layout.start_mission;
+        serde_json::json!({
+            "start_mission": { "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h },
+            "start_mission_offered": debug.start_mission_offered,
+            "start_mission_enabled": debug.start_mission_enabled,
+            "confirmation": debug.confirmation.map(|kind| kind.as_str()),
+        })
+    });
+
     serde_json::json!({
         "frame": engine.frame_counter(),
         "selected_action": selected_action,
+        "sherwood_hud": sherwood,
         "background_decals": frontend.resources.background_decals,
         "background_patch_blits": engine.background_patch_blits(assets),
         "selection": engine.hero_selection(local_seat),

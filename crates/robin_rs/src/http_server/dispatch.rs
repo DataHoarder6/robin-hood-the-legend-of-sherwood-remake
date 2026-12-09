@@ -11,6 +11,7 @@ impl SessionIngress {
         assets: &LevelAssets,
         post_commands: &mut FrameCommands,
         session: SessionFacts,
+        sherwood: Option<crate::sherwood_hud::SherwoodHudDebug>,
     ) -> Vec<engine_api::ExternalAction> {
         let mut selected = frontend.selected_view_element();
         let mut external_actions = Vec::new();
@@ -24,6 +25,7 @@ impl SessionIngress {
             DispatchCapabilities::Interactive {
                 frontend,
                 local_seat: transport.local_seat(),
+                sherwood,
             },
             Some(session),
         );
@@ -125,6 +127,7 @@ enum DispatchCapabilities<'a> {
     Interactive {
         frontend: &'a mut crate::host::HostFrontend,
         local_seat: robin_engine::player_command::PlayerId,
+        sherwood: Option<crate::sherwood_hud::SherwoodHudDebug>,
     },
     Headless,
 }
@@ -163,7 +166,8 @@ impl DispatchCapabilities<'_> {
             Self::Interactive {
                 frontend,
                 local_seat,
-            } => Ok(snapshot_host_debug(engine, frontend, *local_seat, assets).into()),
+                sherwood,
+            } => Ok(snapshot_host_debug(engine, frontend, *local_seat, assets, *sherwood).into()),
             Self::Headless => Err(RpcError::unavailable_capability(
                 "host-debug is unavailable in a headless runner",
             )),

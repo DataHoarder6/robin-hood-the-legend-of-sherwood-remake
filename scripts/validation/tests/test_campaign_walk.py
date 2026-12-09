@@ -1735,8 +1735,10 @@ class DeclarativeCampaignChoiceTest(unittest.TestCase):
         facts = campaign_facts(current_mission=0, awaiting_choice=True,
                                suggested_choice=5, accessible_mission_indices=[2, 5])
         run, host, posts = self.driver(state(facts))
-        with mock.patch.object(suite.time, "sleep"):
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite.ScenarioRun, "start_mission_from_hq") as hq_exit:
             run.commit_declarative_choice()
+        hq_exit.assert_called_once_with(host, 5)
         self.assertEqual(posts, [
             ("command", "/command", {"CampaignSelectNextMission": {"mission_idx": 5}}),
             ("walk_blazon_off", "/command",
@@ -1819,7 +1821,8 @@ class DeclarativeCampaignChoiceTest(unittest.TestCase):
                 accessible_mission_indices=[2, 5]))
 
         run.poll = mock.Mock(side_effect=poll)
-        with mock.patch.object(suite.time, "sleep"):
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite.ScenarioRun, "start_mission_from_hq"):
             run.commit_declarative_choice()
         self.assertEqual(posts, [
             ("command", "/command", {"CampaignSelectNextMission": {"mission_idx": 5}}),
@@ -1915,8 +1918,9 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                                suggested_choice=20, accessible_mission_indices=[20])
         sample = state(facts, map="sherwood")
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
-        host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
+        host = types.SimpleNamespace(seat=0, name="host", display=":99", alive=lambda: True)
         run.peers = [host]
+        run.run = Path("/tmp/evidence")
         run.trace = []
         run.choices = []
         run.latest = {0: {"frame": 101}}
@@ -1927,15 +1931,28 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         posts = []
         run.post = mock.Mock(side_effect=lambda peer, name, path, body, description:
                              posts.append((name, path, body)) or {"ok": True})
+        admitted = campaign_facts(current_mission=0, awaiting_choice=True,
+                                  suggested_choice=20, accessible_mission_indices=[20],
+                                  next_mission_idx=20)
+        entered = campaign_facts(current_mission=20, awaiting_choice=False,
+                                 suggested_choice=None)
+        state_reads = []
+
         def answer(peer, path, body, description):
+            if path == "/host-debug":
+                return {"sherwood_hud": {
+                    "start_mission": {"x": 0, "y": 0, "w": 10, "h": 10},
+                    "start_mission_enabled": True,
+                    "confirmation": "start_mission"}}
             if path == "/state":
                 # The game's fresh HQ facts after the posts: the choice is
                 # admitted as `next_mission_idx` while still on Sherwood. No
-                # engine-dump or log text is consulted.
-                admitted = campaign_facts(current_mission=0, awaiting_choice=True,
-                                          suggested_choice=20, accessible_mission_indices=[20],
-                                          next_mission_idx=20)
-                return state(admitted, map="sherwood", frame=101)
+                # engine-dump or log text is consulted. After the HUD exit the
+                # chosen mission is the running one.
+                state_reads.append(1)
+                if len(state_reads) == 1:
+                    return state(admitted, map="sherwood", frame=101)
+                return state(entered, map="nottingham", frame=140)
             return {
                 "next_seq": 1,
                 "events": [{"kind": "campaign_choice", "seat": 0,
@@ -1947,9 +1964,19 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         self.assertEqual(step["action"], "choose_next")
         self.assertEqual(step["mission_idx"], 20)
 
-        with mock.patch.object(suite.time, "sleep"):
+        clicks, keys = [], []
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite.input_worker, "client_xtest_click",
+                                  lambda display, x, y, evidence, button=1:
+                                  clicks.append((x, y))), \
+                mock.patch.object(suite.input_worker, "client_key",
+                                  lambda display, name, evidence: keys.append(name)):
             run.commit_choice(sample, step, host)
 
+        # The HQ exit is the real HUD control at the centre of the published
+        # rect, and its Yes/No confirmation is answered with the Yes shortcut.
+        self.assertEqual(clicks, [(5, 5)])
+        self.assertEqual(keys, ["Return"])
         self.assertEqual(posts, [
             ("command", "/command",
              {"CampaignSelectNextMission": {"mission_idx": 20}}),

@@ -48,3 +48,15 @@ def client_key(display, name, evidence):
     retained_script("namespace_x11.py", evidence)
     run_input("client_x11.py", ["key", name], evidence,
               env={**os.environ, "DISPLAY": display})
+
+
+def client_xtest_click(display, x, y, evidence, button=1):
+    """Click at window-relative (x, y) through the confined XTEST transport.
+
+    HUD controls are hit-tested against window-space rects, and the client's
+    XI2 mouse path ignores SendEvent, so the click is injected by the server
+    with the window's root offset already applied by the worker.
+    """
+    retained_script("namespace_x11.py", evidence)
+    run_input("client_x11.py", ["xtest-click-window", str(x), str(y), str(button)],
+              evidence, env={**os.environ, "DISPLAY": display})

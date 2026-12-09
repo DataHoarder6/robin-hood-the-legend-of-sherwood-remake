@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Bounded synthetic input, only through the namespace-confined X transport.
 
-Usage: client_x11.py key Escape | click X Y | move X Y | xtest-click X Y [BUTTON] | close
+Usage: client_x11.py key Escape | click X Y | move X Y | xtest-click X Y [BUTTON]
+       | xtest-click-window X Y [BUTTON] | close
 Keyboard/click use SendEvent; the client's XI2 mouse path needs xtest-click.
+`xtest-click-window` takes coordinates relative to the Robin window, for HUD
+controls whose rects the game publishes in window space.
 """
 import sys
 import time
@@ -46,6 +49,22 @@ def send_input(arguments):
         target = targets[-1]
         print(f"window={target.id} title={target.get_wm_name()}")
         target.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+        if action == "xtest-click-window":
+            # The harness has no window manager, so the top-level Robin window
+            # is a direct child of root and its geometry origin is the root
+            # offset the HUD's window-space rect must be shifted by.
+            button = int(arguments[3]) if len(arguments) > 3 else 1
+            geometry = target.get_geometry()
+            x = geometry.x + int(arguments[1])
+            y = geometry.y + int(arguments[2])
+            xtest.fake_input(connection, X.MotionNotify, x=x, y=y)
+            connection.sync()
+            xtest.fake_input(connection, X.ButtonPress, button)
+            connection.sync()
+            time.sleep(0.2)
+            xtest.fake_input(connection, X.ButtonRelease, button)
+            connection.sync()
+            return
         if action == "move":
             target.warp_pointer(int(arguments[1]), int(arguments[2]))
         elif action in ("key", "click"):

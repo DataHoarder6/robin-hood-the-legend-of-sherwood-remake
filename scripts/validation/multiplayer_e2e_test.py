@@ -744,5 +744,72 @@ class DisplayStartupTest(unittest.TestCase):
                 suite.start_display(Path("/tmp"), "fixture")
 
 
+class HqStartMissionTest(unittest.TestCase):
+    """The HQ exit is the real HUD control, not a mission-result shortcut."""
+
+    class Events:
+        def __init__(self):
+            self.names = []
+
+        def event(self, name, **_fields):
+            self.names.append(name)
+
+    def fake_run(self, replies):
+        run = object.__new__(suite.ScenarioRun)
+        run.run = Path("/tmp")
+        run.events = self.Events()
+        run.answer = lambda peer, path, body, description: replies.pop(0)
+        return run
+
+    def test_clicks_the_published_rect_then_confirms_once_entered(self):
+        rect = {"x": 10, "y": 20, "w": 40, "h": 30}
+        run = self.fake_run([
+            {"sherwood_hud": {"start_mission": rect, "start_mission_enabled": True,
+                              "confirmation": None}},
+            {"sherwood_hud": {"start_mission": rect, "start_mission_enabled": True,
+                              "confirmation": "start_mission"}},
+            {"campaign": {"current_mission": 7, "next_mission_idx": None}},
+        ])
+        clicks, keys = [], []
+        host = mock.Mock(name="host", display=":99")
+        with mock.patch.object(suite.input_worker, "client_xtest_click",
+                               lambda display, x, y, evidence, button=1: clicks.append((x, y))), \
+             mock.patch.object(suite.input_worker, "client_key",
+                               lambda display, name, evidence: keys.append(name)):
+            suite.ScenarioRun.start_mission_from_hq(run, host, 7)
+        self.assertEqual(clicks, [(30, 35)], "the click is the rect's centre")
+        self.assertEqual(keys, ["Return"], "the Yes seal is answered once")
+        self.assertEqual(run.events.names,
+                         ["hq_start_mission_clicked", "hq_start_mission_confirmed",
+                          "hq_start_mission_entered"])
+
+    def test_no_published_rect_is_a_named_failure_and_never_clicks(self):
+        run = self.fake_run([{"sherwood_hud": {"start_mission": None,
+                                             "start_mission_enabled": True}}])
+        clicks = []
+        host = mock.Mock(name="host", display=":99")
+        with mock.patch.object(suite.input_worker, "client_xtest_click",
+                               lambda *arguments, **keywords: clicks.append(arguments)):
+            with self.assertRaisesRegex(RuntimeError, "no usable StartMission rect"):
+                suite.ScenarioRun.start_mission_from_hq(run, host, 7)
+        self.assertEqual(clicks, [])
+
+    def test_a_click_without_a_confirmation_is_not_repeated(self):
+        # A second click after an accepted StartMission would hit the
+        # transport's "a campaign transition is already deferred" assertion.
+        rect = {"x": 0, "y": 0, "w": 10, "h": 10}
+        run = self.fake_run([])
+        run.answer = lambda *arguments: {"sherwood_hud": {
+            "start_mission": rect, "start_mission_enabled": True, "confirmation": None}}
+        clicks = []
+        host = mock.Mock(name="host", display=":99")
+        with mock.patch.object(suite, "BARRIER_DEADLINE_S", 0.05), \
+             mock.patch.object(suite.input_worker, "client_xtest_click",
+                               lambda *arguments, **keywords: clicks.append(arguments)):
+            with self.assertRaises(suite.ScenarioDeadline):
+                suite.ScenarioRun.start_mission_from_hq(run, host, 7)
+        self.assertEqual(len(clicks), 1, "one press, then only observation")
+
+
 if __name__ == "__main__":
     unittest.main()

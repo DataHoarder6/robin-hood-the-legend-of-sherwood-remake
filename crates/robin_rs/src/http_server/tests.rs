@@ -534,6 +534,7 @@ mod dispatch_tests {
                     &assets,
                     &mut commands,
                     detached_session_facts(),
+                    None,
                 );
                 assert!(external.is_empty());
                 commands
@@ -613,6 +614,7 @@ mod dispatch_tests {
             assets,
             &mut commands,
             detached_session_facts(),
+            None,
         );
         assert!(
             matches!(reply.try_recv().unwrap(), Ok(ReplyBody::Json(value)) if value == serde_json::json!({"ok": true})),
@@ -871,6 +873,7 @@ mod dispatch_tests {
                     &assets,
                     &mut FrameCommands::new(),
                     detached_session_facts(),
+                    None,
                 );
                 assert!(
                     matches!(dump.try_recv().unwrap(), Err(error) if error.kind == RpcErrorKind::Internal && error.message.starts_with("engine serialize:"))
@@ -894,6 +897,7 @@ mod dispatch_tests {
             &crate::host::HostFrontend,
             robin_engine::player_command::PlayerId,
             &LevelAssets,
+            Option<crate::sherwood_hud::SherwoodHudDebug>,
         ) -> serde_json::Value = snapshot_host_debug;
     }
 
@@ -1120,5 +1124,50 @@ mod dispatch_tests {
         assert!(req.full_map);
         assert!(req.hide_ui);
         assert_eq!(req.flags.entity_ids, Some(false));
+    }
+
+    /// A driver clicks the StartMission control instead of guessing panel
+    /// geometry: `/host-debug` must publish the exact rect the HUD hit-tests,
+    /// plus the confirmation that owns input once the click opens it.
+    #[test]
+    fn host_debug_publishes_the_sherwood_start_mission_rect_and_confirmation() {
+        let (engine, assets) = robin_engine::test_support::fresh_engine_sized(1024.0, 768.0);
+        let host = crate::host::Host::scratch(1024.0, 768.0);
+        let layout = crate::sherwood_hud::SherwoodHudLayout::for_resolution(
+            1024,
+            768,
+            &crate::sherwood_hud::SherwoodButtonSprites::default(),
+        );
+        let debug = snapshot_host_debug(
+            &engine,
+            &host.frontend,
+            robin_engine::player_command::PlayerId::HOST,
+            &assets,
+            Some(crate::sherwood_hud::SherwoodHudDebug {
+                layout,
+                start_mission_offered: true,
+                start_mission_enabled: true,
+                confirmation: Some(crate::sherwood_hud::SherwoodConfirmation::StartMission),
+            }),
+        );
+        let published = &debug["sherwood_hud"];
+        assert_eq!(published["start_mission"]["x"], layout.start_mission.x);
+        assert_eq!(published["start_mission"]["y"], layout.start_mission.y);
+        assert_eq!(published["start_mission"]["w"], layout.start_mission.w);
+        assert_eq!(published["start_mission"]["h"], layout.start_mission.h);
+        assert_eq!(published["start_mission_offered"], true);
+        assert_eq!(published["start_mission_enabled"], true);
+        assert_eq!(published["confirmation"], "start_mission");
+
+        // No interactive Sherwood surface: the field is explicitly null, not
+        // an invented layout.
+        let absent = snapshot_host_debug(
+            &engine,
+            &host.frontend,
+            robin_engine::player_command::PlayerId::HOST,
+            &assets,
+            None,
+        );
+        assert_eq!(absent["sherwood_hud"], serde_json::Value::Null);
     }
 }

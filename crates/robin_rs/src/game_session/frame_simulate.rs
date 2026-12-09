@@ -945,6 +945,18 @@ impl InteractiveFrameSimulation {
         } = flags;
 
         frame.restrict_hourglass(!frontend.ui.terminal_flow_active());
+        // The live Sherwood surface for `/host-debug`: the layout the HUD
+        // hit-tests and the confirmation that currently owns input. Read
+        // before the frame borrows the resources it needs.
+        let start_mission = crate::sherwood_hud::SherwoodButton::StartMission;
+        let offered = frontend.hud.sherwood_rail.present(start_mission);
+        let sherwood = Some(crate::sherwood_hud::SherwoodHudDebug {
+            layout: frontend.hud.sherwood_layout,
+            start_mission_offered: offered,
+            start_mission_enabled: offered
+                && frontend.hud.sherwood_enable.is_enabled(start_mission),
+            confirmation: frontend.ui.sherwood_confirmation(),
+        });
         let tick_exit_code = Self::advance_timeline(
             http,
             runtime,
@@ -957,6 +969,7 @@ impl InteractiveFrameSimulation {
             },
             &mut frame,
             execution,
+            sherwood,
         );
         let history_commit_pending = frame.timeline_advances(execution.advances_live_timeline());
         SimulationVisualRefresh {
@@ -1554,6 +1567,7 @@ impl InteractiveFrameSimulation {
         world: SimulationTickWorld<'_>,
         frame: &mut MissionFrame,
         execution: FrameExecutionMode,
+        sherwood: Option<crate::sherwood_hud::SherwoodHudDebug>,
     ) -> Option<GameCode> {
         let SimulationTickWorld {
             host,
@@ -1643,6 +1657,7 @@ impl InteractiveFrameSimulation {
                 assets,
                 dev: &mut *dev,
                 final_operation: game.operation.get_current(),
+                sherwood,
             },
             frame,
         );
@@ -2030,6 +2045,7 @@ mod tests {
                 },
                 &mut frame,
                 mode,
+                None,
             );
             assert_eq!(engine.simulation_tick(), before_tick);
             assert_eq!(engine.is_lock_alt(), mode != FrameExecutionMode::Rewind);

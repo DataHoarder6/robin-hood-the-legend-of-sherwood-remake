@@ -488,6 +488,43 @@ impl SherwoodHudLayout {
     }
 }
 
+/// Debug view of the live Sherwood HUD surface, published on `/host-debug`.
+///
+/// `layout` is the same layout drawing and hit-testing use, so a driver clicks
+/// the control the game itself would. `confirmation` names the Yes/No dialog
+/// that currently owns input, if any: a driver must answer that dialog before
+/// it can press another control.
+#[derive(Debug, Clone, Copy)]
+pub struct SherwoodHudDebug {
+    pub layout: SherwoodHudLayout,
+    /// Whether the rail offers StartMission at all this frame (the mission
+    /// requirements gate). A driver waits for it before reading the rect.
+    pub start_mission_offered: bool,
+    /// Whether the StartMission control is offered and its click gate is open
+    /// this frame. A driver waits for this instead of clicking a hidden or
+    /// greyed control.
+    pub start_mission_enabled: bool,
+    pub confirmation: Option<SherwoodConfirmation>,
+}
+
+/// The Sherwood Yes/No confirmation that owns input, named for drivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SherwoodConfirmation {
+    ReturnToMap,
+    LeaveWonMission,
+    StartMission,
+}
+
+impl SherwoodConfirmation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReturnToMap => "return_to_map",
+            Self::LeaveWonMission => "leave_won_mission",
+            Self::StartMission => "start_mission",
+        }
+    }
+}
+
 pub type SherwoodButtonSprites = crate::hud_sprite::ButtonSprites<SherwoodButton, 6>;
 pub type SherwoodHoverState = crate::hud_sprite::HoverState<SherwoodButton>;
 

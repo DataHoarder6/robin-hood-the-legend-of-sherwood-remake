@@ -12,7 +12,7 @@ use super::runtime::MissionRuntime;
 use super::setup::{
     LoadedInteractiveResources, MissionSprites, load_mission_sprites, setup_input_and_camera,
 };
-use super::sherwood_flow::SherwoodCampaignFlow;
+use super::sherwood_flow::{SherwoodCampaignFlow, SherwoodConfirmationAction};
 use super::terminal_debriefing::TerminalDebriefingState;
 use super::tick::tick_audio;
 use super::ui_task_state::ActiveUiTask;
@@ -28,8 +28,8 @@ use crate::input_translator::InputTranslator;
 use crate::menu::CampaignMapState;
 use crate::renderer::Renderer;
 use crate::sherwood_hud::{
-    SherwoodButtonEnable, SherwoodButtonSprites, SherwoodHudLayout, SherwoodRail,
-    SherwoodTooltipTracker,
+    SherwoodButtonEnable, SherwoodButtonSprites, SherwoodConfirmation, SherwoodHudLayout,
+    SherwoodRail, SherwoodTooltipTracker,
 };
 use crate::stature_hud::{StatureHudLayout, StatureSprites, StatureTooltipTracker};
 use crate::ui_panel::{BlazonTooltipTracker, PcActionTooltipTracker, RequirementsTooltipTracker};
@@ -194,6 +194,22 @@ impl MissionUi {
             lost_sherwood_gate: LostSherwoodGateState::new(),
             restart_allowed,
         }
+    }
+
+    /// The Sherwood Yes/No confirmation that owns input, named for drivers.
+    /// `/host-debug` publishes it beside the live HUD layout so a driver knows
+    /// whether a click will reach a control or be consumed by the dialog.
+    pub(super) fn sherwood_confirmation(&self) -> Option<SherwoodConfirmation> {
+        let SherwoodCampaignFlow::Confirmation { action, .. } =
+            self.sherwood_campaign_flow.as_ref()?
+        else {
+            return None;
+        };
+        Some(match action {
+            SherwoodConfirmationAction::ReturnToMap => SherwoodConfirmation::ReturnToMap,
+            SherwoodConfirmationAction::LeaveWonMission => SherwoodConfirmation::LeaveWonMission,
+            SherwoodConfirmationAction::StartMission { .. } => SherwoodConfirmation::StartMission,
+        })
     }
 
     /// Close the pause surface before another blocking modal takes ownership.

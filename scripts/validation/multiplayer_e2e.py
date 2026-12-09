@@ -2404,6 +2404,10 @@ class ScenarioRun:
         entry from a published field mission. This pins admission, not the
         frame grouping the UI's staged commands have; that stays a process-proof
         question.
+
+        Returns `(sample, at_hq)`: `at_hq` is true while the host is still on
+        the map with the chosen mission only published as `next_mission_idx`,
+        which is the window where the HUD StartMission control is the exit.
         """
         hq_map = state.get("map")
         deadline = time.monotonic() + DEPLOYMENT_READBACK_S
@@ -2448,7 +2452,7 @@ class ScenarioRun:
                                       current_mission=facts.get("current_mission"),
                                       next_mission_idx=facts.get("next_mission_idx"),
                                       at_hq=at_hq)
-                    return sample
+                    return sample, at_hq
                 # A synchronized HQ story popup holds frame 0 until every seat
                 # acknowledges it, and the deployment posts wait for a later
                 # target frame. This readback is the only loop running now, so
@@ -2476,6 +2480,103 @@ class ScenarioRun:
         raise ScenarioDeadline(
             f"no HQ deployment admission for mission {index} in /state within "
             f"{DEPLOYMENT_READBACK_S}s")
+
+    def hq_surface(self, host, description):
+        """The Sherwood HUD block `/host-debug` publishes for this host."""
+        reply = self.answer(host, "/host-debug", None, description)
+        if not isinstance(reply, dict):
+            raise RuntimeError(f"{host.name}: /host-debug {description} returned {reply!r}")
+        return reply.get("sherwood_hud")
+
+    def start_mission_from_hq(self, host, index):
+        """Leave the HQ through the real Sherwood HUD StartMission control.
+
+        The HQ script has no level-exit native: it only walks the selected PCs
+        into the deployment zone. The one HQ exit is this HUD control, which
+        serializes Sherwood and defers the multiplayer campaign exit. Its rect
+        is read from `/host-debug` (the layout the game itself hit-tests),
+        never recomputed here. The Yes/No confirmation is answered with Return
+        (the Yes seal's shortcut) only after the debug surface reports the
+        dialog owns input, and the chosen mission entering is the proof that
+        the control, not the walk, left the HQ.
+        """
+        # The rail hides StartMission until the committed mission's
+        # requirements are met by the deployed mission team, so wait for the
+        # game's own gate rather than clicking a control that is not offered.
+        # A synchronized HQ story popup can hold the frame while the party is
+        # still walking, so drive the real windows on a stalled frame exactly
+        # as the deployment readback does; a map that advances is never
+        # peppered with Return.
+        deadline = time.monotonic() + BARRIER_DEADLINE_S
+        held_frame = None
+        held_since = time.monotonic()
+        dismissals = 0
+        while time.monotonic() < deadline:
+            sample = self.answer(host, "/state", None, "StartMission readiness state")
+            surface = self.hq_surface(host, "StartMission readiness")
+            if isinstance(surface, dict) and surface.get("start_mission_enabled"):
+                break
+            frame = sample.get("frame") if isinstance(sample, dict) else None
+            admission = ((sample or {}).get("multiplayer") or {}).get("admission")
+            now = time.monotonic()
+            if frame != held_frame:
+                held_frame = frame
+                held_since = now
+            elif (admission in RUNNING_PHASES
+                  and dismissals < HQ_DISMISSAL_BUDGET
+                  and now - held_since >= SURFACE_RETRY_S):
+                dismissals += 1
+                windows = []
+                for peer in self.peers:
+                    if peer.alive() and getattr(peer, "display", None):
+                        windows += input_worker.dismiss_briefings(peer.display, self.run)
+                self.events.event("hq_start_readiness_dismissed", attempt=dismissals,
+                                  frame=frame, windows=windows)
+                held_since = now
+            time.sleep(0.1)
+        else:
+            raise ScenarioDeadline(
+                f"{host.name}: StartMission never became enabled at the HQ")
+        rect = surface.get("start_mission") if isinstance(surface, dict) else None
+        if (not isinstance(rect, dict)
+                or not isinstance(rect.get("w"), int) or rect["w"] <= 0
+                or not isinstance(rect.get("h"), int) or rect["h"] <= 0):
+            raise RuntimeError(
+                f"{host.name}: /host-debug published no usable StartMission rect: {surface!r}")
+        point = (rect["x"] + rect["w"] // 2, rect["y"] + rect["h"] // 2)
+        input_worker.client_xtest_click(host.display, point[0], point[1], self.run)
+        self.events.event("hq_start_mission_clicked", peer=host.name,
+                          rect=rect, point=list(point))
+        deadline = time.monotonic() + BARRIER_DEADLINE_S
+        while time.monotonic() < deadline:
+            surface = self.hq_surface(host, "StartMission confirmation readback")
+            if isinstance(surface, dict) and surface.get("confirmation") == "start_mission":
+                break
+            time.sleep(0.1)
+        else:
+            raise ScenarioDeadline(
+                f"{host.name}: the StartMission click opened no Yes/No confirmation")
+        input_worker.client_key(host.display, "Return", self.run)
+        self.events.event("hq_start_mission_confirmed", peer=host.name)
+        deadline = time.monotonic() + BARRIER_DEADLINE_S
+        while time.monotonic() < deadline:
+            try:
+                sample = self.answer(host, "/state", None, "StartMission entry readback")
+            except RuntimeError:
+                # The campaign exit retires the old mission's HTTP surface
+                # before the replacement publishes its own: a refused read is
+                # the transition, not a failed exit. A host that stays dead is
+                # still bounded by the deadline below.
+                time.sleep(0.1)
+                continue
+            facts = (sample or {}).get("campaign") or {}
+            if facts.get("current_mission") == index and facts.get("next_mission_idx") is None:
+                self.events.event("hq_start_mission_entered", peer=host.name,
+                                  mission_idx=index, frame=sample.get("frame"))
+                return
+            time.sleep(0.1)
+        raise ScenarioDeadline(
+            f"{host.name}: StartMission confirmation never entered mission {index}")
 
     def commit_choice(self, state, step, host):
         """Commit the game's suggestion, deploy it, and read its event back.
@@ -2516,7 +2617,10 @@ class ScenarioRun:
              f"campaign walk deploy {index}"),
         ):
             self.post(host, name, "/command", command, description)
-        self.await_deployment_admission(state, index, host)
+        _, at_hq = self.await_deployment_admission(state, index, host)
+        if at_hq:
+            # The deployment only starts the walk; the HUD control is the exit.
+            self.start_mission_from_hq(host, index)
         choice = {
             "seat": host.seat,
             "mission_idx": index,

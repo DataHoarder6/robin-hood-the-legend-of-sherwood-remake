@@ -443,6 +443,7 @@ impl MissionRuntime {
                 assets: &self.world.assets,
                 dev: &mut self.world.dev,
                 final_operation: self.world.game.operation.get_current(),
+                sherwood: None,
             },
             frame,
         );
@@ -522,6 +523,9 @@ pub(super) struct PostTickRpcPhase<'a> {
     pub(super) dev: &'a mut DevState,
     /// `Game::operation` at this boundary, reported by `/state`.
     pub(super) final_operation: robin_engine::game_operation::GameCode,
+    /// Live Sherwood HUD surface for `/host-debug`; `None` on the headless
+    /// driver, which owns no interactive HUD.
+    pub(super) sherwood: Option<crate::sherwood_hud::SherwoodHudDebug>,
 }
 
 /// Shared post-tick effect/RPC boundary. Neither driver grants access to Game,
@@ -546,6 +550,7 @@ pub(super) fn drain_post_tick_rpc(
         assets,
         dev,
         final_operation,
+        sherwood,
     } = phase;
     let session = crate::http_server::SessionFacts {
         admission: timeline.multiplayer().admission(),
@@ -576,6 +581,7 @@ pub(super) fn drain_post_tick_rpc(
         assets,
         &mut frame.stage_post_commands(),
         session,
+        sherwood,
     );
     timeline
         .replay
@@ -1919,6 +1925,7 @@ mod tests {
                 assets: &assets,
                 dev: &mut dev,
                 final_operation: robin_engine::game_operation::GameCode::LevelInProgress,
+                sherwood: None,
             },
             &mut frame,
         );
@@ -1958,6 +1965,7 @@ mod tests {
                 assets: &assets,
                 dev: &mut dev,
                 final_operation: robin_engine::game_operation::GameCode::LevelInProgress,
+                sherwood: None,
             },
             &mut frame,
         );
