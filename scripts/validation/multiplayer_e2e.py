@@ -1816,17 +1816,23 @@ class ScenarioRun:
             if not peer.alive():
                 continue
             try:
-                accepted = input_worker.dismiss_briefings(peer.display, self.run)
+                outcome = input_worker.dismiss_briefings(peer.display, self.run)
             except RuntimeError as error:
                 self.events.event("surface_dismissal_failed", attempt=self.dismissals,
                                   peer=peer.name, error=str(error))
                 continue
-            if not accepted:
-                # Every window was destroyed between enumeration and input:
+            if outcome["refused"]:
+                # A window that stayed alive but never accepted Return is a
+                # failed dismissal, not a vanished surface.
+                self.events.event("surface_dismissal_failed", attempt=self.dismissals,
+                                  peer=peer.name,
+                                  error=f"windows refused Return: {outcome['refused']}")
+            elif not outcome["windows"]:
+                # Every target was destroyed between enumeration and input:
                 # there is no surface left to dismiss, which is not a failure.
                 self.events.event("surface_nothing_to_dismiss", attempt=self.dismissals,
                                   peer=peer.name)
-            windows += accepted
+            windows += outcome["windows"]
         self.events.event("surface_dismissed", attempt=self.dismissals, frame=frame,
                           windows=windows)
 

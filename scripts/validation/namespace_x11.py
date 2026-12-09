@@ -25,6 +25,38 @@ def _namespace_socket(name, protocol, host, number):
         raise
 
 
+DELIVERED = "delivered"
+DESTROYED = "destroyed"
+REFUSED = "refused"
+
+
+def deliver(errors, steps, exists, benign, label):
+    """Deliver ordered `steps`, never repeating one that already succeeded.
+
+    A step that fails with a benign X error (its target was destroyed mid-input)
+    is retried once while `exists()` still reports the target. Steps before it
+    already reached the server, so a retry resumes at the failed step instead of
+    resending a KeyPress whose KeyRelease failed. Returns DELIVERED, DESTROYED
+    (the target is gone) or REFUSED (it is alive but did not accept the input).
+    """
+    retried = set()
+    index = 0
+    while index < len(steps):
+        failures = errors.perform(steps[index])
+        fatal = [error for error in failures if not isinstance(error, benign)]
+        if fatal:
+            raise RuntimeError(f"{label} X input failed: {fatal[0]}")
+        if [error for error in failures if isinstance(error, benign)]:
+            if not exists():
+                return DESTROYED
+            if index in retried:
+                return REFUSED
+            retried.add(index)
+            continue
+        index += 1
+    return DELIVERED
+
+
 class XErrors:
     """Record asynchronous X errors instead of raising from a global handler.
 

@@ -88,6 +88,9 @@ class FakeConnection:
     def keysym_to_keycode(self, _keysym):
         return 36
 
+    def intern_atom(self, _name):
+        return 1
+
     def close(self):
         pass
 
@@ -136,7 +139,7 @@ class RuntimeEvidenceTests(unittest.TestCase):
              patch.object(briefing_x11, "open_display", return_value=connection) as opened, \
              patch.object(briefing_x11.time, "sleep"):
             self.assertEqual(briefing_x11.dismiss_briefings(":77"),
-                             {"windows": [11, 33], "skipped": []})
+                             {"windows": [11, 33], "refused": [], "destroyed": []})
         opened.assert_called_once_with(":77")
         self.assertEqual(windows[0].send_event.call_count, 2)
         windows[1].send_event.assert_not_called()
@@ -155,7 +158,7 @@ class RuntimeEvidenceTests(unittest.TestCase):
         X, protocol, error = fake_x()
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(briefing_x11.dismiss_targets(connection, X, protocol, error, 36),
-                             {"windows": [11], "skipped": [22]})
+                             {"windows": [11], "refused": [], "destroyed": [22]})
         self.assertEqual(doomed.attempts, 1)
 
     def test_briefing_skips_a_window_destroyed_while_enumerating(self):
@@ -167,7 +170,7 @@ class RuntimeEvidenceTests(unittest.TestCase):
         doomed.get_wm_name = gone
         X, protocol, error = fake_x()
         self.assertEqual(briefing_x11.dismiss_targets(connection, X, protocol, error, 36),
-                         {"windows": [11], "skipped": []})
+                         {"windows": [11], "refused": [], "destroyed": [22]})
 
     def test_briefing_retries_once_while_the_window_still_exists(self):
         connection = FakeConnection([])
@@ -177,7 +180,7 @@ class RuntimeEvidenceTests(unittest.TestCase):
         X, protocol, error = fake_x()
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(briefing_x11.dismiss_targets(connection, X, protocol, error, 36),
-                             {"windows": [], "skipped": [33]})
+                             {"windows": [], "refused": [33], "destroyed": []})
         self.assertEqual(stubborn.attempts, 2)
 
     def test_briefing_raises_on_an_unexpected_x_error(self):
@@ -196,6 +199,71 @@ class RuntimeEvidenceTests(unittest.TestCase):
         X, protocol, error = fake_x()
         with self.assertRaisesRegex(RuntimeError, "no real Robin windows"):
             briefing_x11.dismiss_targets(connection, X, protocol, error, 36)
+
+    def test_briefing_stdout_carries_only_the_machine_result(self):
+        connection = FakeConnection([])
+        alive, doomed, stubborn = (FakeWindow(11, connection.root),
+                                   FakeWindow(22, connection.root),
+                                   FakeWindow(33, connection.root))
+        connection.root.windows[:] = [alive, doomed, stubborn]
+        original = doomed.set_input_focus
+        def destroy_then_focus(*arguments):
+            original(*arguments)
+            doomed.alive = False
+        doomed.set_input_focus = destroy_then_focus
+        stubborn.fail_focus = True
+        X, protocol, error = fake_x()
+        xlib = SimpleNamespace(X=X, XK=Mock(), protocol=protocol, error=error)
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(sys.modules, {"Xlib": xlib}), \
+             patch.object(briefing_x11, "open_display", return_value=connection), \
+             patch.object(briefing_x11.time, "sleep"), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            briefing_x11.main([":77"])
+        self.assertEqual(json.loads(out.getvalue()),
+                         {"windows": [11], "refused": [33], "destroyed": [22]})
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+        self.assertIn("briefing target 33 refused Return", err.getvalue())
+
+    def test_client_reports_a_window_destroyed_before_its_input(self):
+        connection = FakeConnection([])
+        doomed = FakeWindow(22, connection.root)
+        connection.root.windows[:] = [doomed]
+        original = doomed.set_input_focus
+        def destroy_then_focus(*arguments):
+            original(*arguments)
+            doomed.alive = False
+        doomed.set_input_focus = destroy_then_focus
+        xlib = SimpleNamespace(X=SimpleNamespace(RevertToPointerRoot=1, CurrentTime=0,
+            NONE=0, KeyPressMask=1, KeyReleaseMask=2),
+            XK=Mock(), protocol=Mock(),
+            error=SimpleNamespace(BadWindow=FakeBadWindow, BadDrawable=FakeBadDrawable))
+        with patch.dict(sys.modules, {"Xlib": xlib, "Xlib.ext": SimpleNamespace(xtest=Mock())}), \
+             patch.object(client_x11, "open_display", return_value=connection), \
+             patch.object(client_x11.time, "sleep"), \
+             patch.object(connection, "close", wraps=connection.close) as closed, \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "vanished before accepting key"):
+                client_x11.send_input(["key", "Escape"])
+        self.assertEqual(doomed.attempts, 1)
+        closed.assert_called_once()
+
+    def test_client_close_accepts_an_already_destroyed_window(self):
+        connection = FakeConnection([])
+        doomed = FakeWindow(22, connection.root)
+        connection.root.windows[:] = [doomed]
+        def destroy(_event, **_keywords):
+            doomed.alive = False
+            connection.pending.append(FakeBadWindow(22))
+        doomed.send_event = destroy
+        xlib = SimpleNamespace(X=SimpleNamespace(RevertToPointerRoot=1, CurrentTime=0,
+            NONE=0, KeyPressMask=1, KeyReleaseMask=2),
+            XK=Mock(), protocol=Mock(),
+            error=SimpleNamespace(BadWindow=FakeBadWindow, BadDrawable=FakeBadDrawable))
+        with patch.dict(sys.modules, {"Xlib": xlib, "Xlib.ext": SimpleNamespace(xtest=Mock())}), \
+             patch.object(client_x11, "open_display", return_value=connection), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            client_x11.send_input(["close"])
 
 
     @unittest.skipUnless(sys.platform == "linux", "Linux abstract sockets")
@@ -236,10 +304,11 @@ class RuntimeEvidenceTests(unittest.TestCase):
             def successful(argv, **kwargs):
                 # stderr diagnostics share the log with the machine result.
                 kwargs["log"].write_text(
-                    "briefing target 99 vanished; skipped\n"
-                    '{"windows": [101, 202], "skipped": [99]}\n')
+                    "briefing target 99 refused Return\n"
+                    '{"windows": [101, 202], "refused": [99], "destroyed": []}\n')
             with patch.object(input_worker, "run", successful):
-                self.assertEqual(input_worker.dismiss_briefings(":1", root), [101, 202])
+                self.assertEqual(input_worker.dismiss_briefings(":1", root),
+                                 {"windows": [101, 202], "refused": [99], "destroyed": []})
                 worker = root / "briefing_x11.py"
                 worker.chmod(0o755)
                 worker.write_text("changed input")
@@ -250,9 +319,10 @@ class RuntimeEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             def successful(argv, **kwargs):
-                kwargs["log"].write_text('{"windows": [], "skipped": [99]}\n')
+                kwargs["log"].write_text('{"windows": [], "refused": [], "destroyed": [99]}\n')
             with patch.object(input_worker, "run", successful):
-                self.assertEqual(input_worker.dismiss_briefings(":1", root), [])
+                self.assertEqual(input_worker.dismiss_briefings(":1", root),
+                                 {"windows": [], "refused": [], "destroyed": [99]})
 
     def test_input_result_ignores_a_traceback_without_a_result_line(self):
         with tempfile.TemporaryDirectory() as temporary:

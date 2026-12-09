@@ -140,7 +140,7 @@ def main():
                         raise
                 return request("/state", timeout=1)
             wait("live engine RPC", live_state)
-            summary["windows"] = dismiss_briefings(display, evidence)
+            summary["windows"] = dismiss_briefings(display, evidence)["windows"]
             last_dismissal = time.monotonic()
             def ordinary_ticks():
                 nonlocal last_dismissal

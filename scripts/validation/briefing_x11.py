@@ -4,7 +4,7 @@ import json
 import sys
 import time
 
-from namespace_x11 import XErrors, open_display
+from namespace_x11 import DELIVERED, DESTROYED, XErrors, deliver, open_display
 
 
 def _children(root, errors):
@@ -15,77 +15,80 @@ def _children(root, errors):
     return children
 
 
-def _robin(window, errors, vanished):
+def _identify(window, errors, vanished):
+    """The window's title, or None when it was destroyed while being named."""
     names = []
     try:
         failures = errors.perform(lambda: names.append(window.get_wm_name()))
     except vanished:
         # A synchronous reply request on a destroyed window raises the X error
         # directly; the global handler only sees asynchronous requests.
-        return False
+        return None
     if failures:
-        return False
-    return "robin" in (names[0] or "").lower()
+        raise RuntimeError(f"briefing X input failed naming window {window.id}: {failures[0]}")
+    return names[0] or ""
 
 
 def _targets(root, errors, vanished):
-    return [window for window in _children(root, errors)
-            if _robin(window, errors, vanished)]
+    """Robin windows and the ids destroyed before they could be named."""
+    targets, destroyed = [], []
+    for window in _children(root, errors):
+        title = _identify(window, errors, vanished)
+        if title is None:
+            destroyed.append(window.id)
+        elif "robin" in title.lower():
+            targets.append(window)
+    return targets, destroyed
 
 
-def _press_return(errors, root, target, detail, X, protocol):
-    def action():
+def _exists(root, errors, target_id):
+    return any(window.id == target_id for window in _children(root, errors))
+
+
+def _press_return(errors, root, target, detail, X, protocol, benign):
+    """The ordered requests that press Return, resumable at the failed one."""
+    def focus():
         target.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
-        for index, (event_type, mask) in enumerate(
-                ((protocol.event.KeyPress, X.KeyPressMask),
-                 (protocol.event.KeyRelease, X.KeyReleaseMask))):
-            event = event_type(time=X.CurrentTime, root=root, window=target,
-                               child=X.NONE, root_x=640, root_y=480,
-                               event_x=640, event_y=480, state=0,
-                               detail=detail, same_screen=1)
-            target.send_event(event, propagate=True, event_mask=mask)
-            if index == 0:
-                errors.connection.sync()
-            time.sleep(0.15)
-    return errors.perform(action)
-
-
-def _dismiss_target(errors, root, target, detail, X, protocol, benign):
-    """Return whether `target` accepted Return; retry once while it exists."""
-    for _attempt in range(2):
-        failures = _press_return(errors, root, target, detail, X, protocol)
-        fatal = [error for error in failures if not isinstance(error, benign)]
-        if fatal:
-            raise RuntimeError(f"briefing X input failed: {fatal[0]}")
-        if not [error for error in failures if isinstance(error, benign)]:
-            return True
-        if target.id not in {window.id for window in _children(root, errors)}:
-            return False
-    return False
+    def pause():
+        time.sleep(0.15)
+    steps = [focus]
+    for event_type, mask in ((protocol.event.KeyPress, X.KeyPressMask),
+                             (protocol.event.KeyRelease, X.KeyReleaseMask)):
+        def send(event_type=event_type, mask=mask):
+            target.send_event(event_type(time=X.CurrentTime, root=root, window=target,
+                                         child=X.NONE, root_x=640, root_y=480,
+                                         event_x=640, event_y=480, state=0,
+                                         detail=detail, same_screen=1),
+                              propagate=True, event_mask=mask)
+        steps += [send, pause]
+    return deliver(errors, steps, lambda: _exists(root, errors, target.id), benign, "briefing")
 
 
 def dismiss_targets(connection, X, protocol, error_module, detail):
-    """Press Return on every live Robin window; return the ids that accepted.
+    """Press Return on every live Robin window and classify each target.
 
-    A window destroyed after enumeration is skipped, not raised: the peer exit
-    or mission teardown that destroys it is normal. Finding no Robin window at
-    all is the one real error.
+    Returns ``{"windows": [accepted], "refused": [alive but unaccepted],
+    "destroyed": [gone before or during input]}``. A window destroyed by the
+    peer exit or mission teardown is normal; finding no Robin window at all is
+    the one real error.
     """
     errors = XErrors(connection)
     root = connection.screen().root
     benign = (error_module.BadWindow, error_module.BadDrawable)
-    targets = _targets(root, errors, benign)
-    if not targets:
+    targets, destroyed = _targets(root, errors, benign)
+    if not targets and not destroyed:
         raise RuntimeError("no real Robin windows for briefing dismissal")
-    accepted, skipped = [], []
+    accepted, refused = [], []
     for target in targets:
-        if _dismiss_target(errors, root, target, detail, X, protocol, benign):
+        outcome = _press_return(errors, root, target, detail, X, protocol, benign)
+        if outcome == DELIVERED:
             accepted.append(target.id)
+        elif outcome == DESTROYED:
+            destroyed.append(target.id)
         else:
-            skipped.append(target.id)
-            print(f"briefing target {target.id} did not accept Return; skipped",
-                  file=sys.stderr, flush=True)
-    return {"windows": accepted, "skipped": skipped}
+            refused.append(target.id)
+            print(f"briefing target {target.id} refused Return", file=sys.stderr, flush=True)
+    return {"windows": accepted, "refused": refused, "destroyed": destroyed}
 
 
 def dismiss_briefings(display):
@@ -100,5 +103,9 @@ def dismiss_briefings(display):
         connection.close()
 
 
+def main(arguments):
+    print(json.dumps(dismiss_briefings(arguments[0])), flush=True)
+
+
 if __name__ == "__main__":
-    print(json.dumps(dismiss_briefings(sys.argv[1])), flush=True)
+    main(sys.argv[1:])

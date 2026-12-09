@@ -36,16 +36,17 @@ def run_input(name, arguments, evidence, *, env=None, timeout=10):
 def briefing_result(log):
     """The worker's JSON result line, ignoring diagnostics around it.
 
-    The subprocess log merges stdout and stderr, so a traceback or a skip note
-    can sit next to the machine-readable result. Only a line that parses as the
-    result object is accepted.
+    The subprocess log merges stdout and stderr, so a traceback or a refusal
+    note can sit next to the machine-readable result. Only a line carrying the
+    full outcome object is accepted.
     """
+    fields = ("windows", "refused", "destroyed")
     for line in reversed(log.read_text(errors="replace").splitlines()):
         try:
             result = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(result, dict) and isinstance(result.get("windows"), list):
+        if isinstance(result, dict) and all(isinstance(result.get(field), list) for field in fields):
             return result
     raise RuntimeError(f"no briefing input result in {log}")
 
@@ -53,13 +54,14 @@ def briefing_result(log):
 def dismiss_briefings(display, evidence, *, timeout=10):
     retained_script("namespace_x11.py", evidence)
     log = run_input("briefing_x11.py", [display], evidence, timeout=timeout)
-    # A successful worker reports every window that accepted Return. An empty
-    # list means the targets vanished first: nothing left to dismiss.
+    # Every matched window is classified: accepted Return, refused it while
+    # alive, or was destroyed first. An empty accepted list alone does not say
+    # which, so callers get the whole outcome.
     result = briefing_result(log)
-    windows = result["windows"]
-    if any(type(window) is not int or window <= 0 for window in windows):
-        raise RuntimeError(f"invalid briefing input result: {log}")
-    return windows
+    for field in ("windows", "refused", "destroyed"):
+        if any(type(window) is not int or window <= 0 for window in result[field]):
+            raise RuntimeError(f"invalid briefing input result: {log}")
+    return result
 
 
 def client_key(display, name, evidence):

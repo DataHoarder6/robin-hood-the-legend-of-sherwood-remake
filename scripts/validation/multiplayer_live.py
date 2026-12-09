@@ -215,7 +215,7 @@ def main():
                 raise RuntimeError(f"{name} exited during admission")
         summary["checks"]["two_production_processes_admitted"] = True
         if display:
-            event("synthetic_briefing_return", windows=dismiss_briefings(display, evidence))
+            event("synthetic_briefing_return", windows=dismiss_briefings(display, evidence)["windows"])
         # BeginSim advertises a future wall-clock release; ConnectSeat is a
         # scheduled authoritative input, not guaranteed installed at receipt.
         for port in (7780, 7781):
@@ -268,7 +268,7 @@ def main():
             peer, restarted_log = launch("renamed-peer", 7781, connect, restart=True)
             wait_for("replacement process BeginSim", lambda: "begin-sim barrier released" in log(restarted_log), 60)
             if display:
-                event("synthetic_replacement_briefing_return", windows=dismiss_briefings(display, evidence))
+                event("synthetic_replacement_briefing_return", windows=dismiss_briefings(display, evidence)["windows"])
 
         start_offset = len(log(restarted_log))
         result = request(7780, "/step-forward", {"n": 4, "synchronized_multiplayer": True}, timeout=20)

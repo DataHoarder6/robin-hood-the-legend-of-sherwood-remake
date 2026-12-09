@@ -2254,8 +2254,9 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
 
     def test_a_campaign_mission_dismisses_story_scrolls_after_the_leaderboard_notice(self):
         run = self.make_run(campaign=True)
+        outcome = {"windows": [1], "refused": [], "destroyed": []}
         with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
-                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=outcome) as dismiss:
             run.keep_moving()
         self.assertEqual(run.dismissals, 0)
         self.assertEqual(dismiss.call_count, 2)
@@ -2339,8 +2340,9 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
     def test_a_non_campaign_row_still_stops_after_two_post_terminal_dismissals(self):
         run = self.make_run(campaign=False)
         run.post_terminal_dismissals = 2
+        outcome = {"windows": [1], "refused": [], "destroyed": []}
         with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
-                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=outcome) as dismiss:
             run.keep_moving()
         self.assertEqual(run.dismissals, 6)
         dismiss.assert_not_called()
@@ -2351,7 +2353,7 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
         run.post_terminal_dismissals = 2
         run.hq_dismissals = 0
         with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
-                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value={"windows": [1], "refused": [], "destroyed": []}) as dismiss:
             run.keep_moving()
         self.assertEqual(dismiss.call_count, 2)
         self.assertEqual(run.hq_dismissals, 1)
@@ -2362,7 +2364,7 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
         run.post_terminal_dismissals = 2
         run.hq_dismissals = suite.HQ_DISMISSAL_BUDGET
         with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
-                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value={"windows": [1], "refused": [], "destroyed": []}) as dismiss:
             run.keep_moving()
         dismiss.assert_not_called()
 
@@ -2380,6 +2382,25 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
         run.keep_moving()
         self.assertEqual(run.dismissals, 0)
         self.assertEqual(run.hq_dismissals, 0)
+    def test_keep_moving_records_a_refusal_as_a_failed_dismissal(self):
+        run = self.make_run(campaign=True)
+        outcome = {"windows": [], "refused": [42], "destroyed": []}
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=outcome):
+            run.keep_moving()
+        events = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("surface_dismissal_failed", events)
+        self.assertNotIn("surface_nothing_to_dismiss", events)
+
+    def test_keep_moving_records_destroyed_targets_as_nothing_to_dismiss(self):
+        run = self.make_run(campaign=True)
+        outcome = {"windows": [], "refused": [], "destroyed": [42]}
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=outcome):
+            run.keep_moving()
+        events = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("surface_nothing_to_dismiss", events)
+        self.assertNotIn("surface_dismissal_failed", events)
 
 
 class H36DesyncBindingTest(unittest.TestCase):

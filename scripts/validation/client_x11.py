@@ -10,7 +10,7 @@ controls whose rects the game publishes in window space.
 import sys
 import time
 
-from namespace_x11 import XErrors, open_display
+from namespace_x11 import DESTROYED, REFUSED, XErrors, deliver, open_display
 
 
 def _children(root, errors):
@@ -21,41 +21,39 @@ def _children(root, errors):
     return children
 
 
-def _robin(window, errors, vanished):
+def _identify(window, errors, vanished):
+    """The window's title, or None when it was destroyed while being named.
+
+    A synchronous reply request on a destroyed window raises the X error
+    directly; the global handler only sees asynchronous requests.
+    """
     names = []
     try:
         failures = errors.perform(lambda: names.append(window.get_wm_name()))
     except vanished:
-        # A synchronous reply request on a destroyed window raises the X error
-        # directly; the global handler only sees asynchronous requests.
-        return False
+        return None
     if failures:
-        return False
-    return "robin" in (names[0] or "").lower()
+        raise RuntimeError(f"client X input failed naming window {window.id}: {failures[0]}")
+    return names[0] or ""
 
 
 def _targets(root, errors, vanished):
-    return [window for window in _children(root, errors)
-            if _robin(window, errors, vanished)]
+    targets = []
+    for window in _children(root, errors):
+        title = _identify(window, errors, vanished)
+        if title is not None and "robin" in title.lower():
+            targets.append((window, title))
+    return targets
 
 
-def _attempt(errors, action, target_id, benign, label):
-    """Run `action`, retrying once while its target still exists.
+def _exists(errors, target_id):
+    return any(window.id == target_id
+               for window in _children(errors.connection.screen().root, errors))
 
-    Returns False when the target disappeared (a normal peer exit), True when
-    it accepted the input. Any error other than BadWindow/BadDrawable raises.
-    """
-    for _attempt in range(2):
-        failures = errors.perform(action)
-        fatal = [error for error in failures if not isinstance(error, benign)]
-        if fatal:
-            raise RuntimeError(f"{label} X input failed: {fatal[0]}")
-        if not [error for error in failures if isinstance(error, benign)]:
-            return True
-        if not [window for window in _children(errors.connection.screen().root, errors)
-                if window.id == target_id]:
-            return False
-    return False
+
+def _attempt(errors, steps, target_id, benign, label):
+    """Deliver `steps`, retrying the failed one once while its target exists."""
+    return deliver(errors, steps, lambda: _exists(errors, target_id), benign, label)
 
 
 def send_input(arguments):
@@ -86,16 +84,22 @@ def send_input(arguments):
             raise RuntimeError("No Robin window found")
         if action == "close":
             # Preserve the existing close-first / diagnostic-input-last policy.
-            target = targets[0]
+            target = targets[0][0]
             def close():
                 target.send_event(protocol.event.ClientMessage(
                     window=target, client_type=connection.intern_atom("WM_PROTOCOLS"),
                     data=(32, [connection.intern_atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0])))
-            _attempt(errors, close, target.id, benign, "client")
+            outcome = _attempt(errors, [close], target.id, benign, "client")
+            if outcome == REFUSED:
+                raise RuntimeError(f"client window {target.id} did not accept close")
             return
-        target = targets[-1]
-        print(f"window={target.id} title={target.get_wm_name()}", file=sys.stderr)
-        target.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+        target, title = targets[-1]
+        print(f"window={target.id} title={title}", file=sys.stderr)
+        def focus():
+            target.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+        def pause():
+            time.sleep(0.15)
+        steps = [focus]
         if action == "xtest-click-window":
             # The harness has no window manager, so the top-level Robin window
             # is a direct child of root and its geometry origin is the root
@@ -104,18 +108,20 @@ def send_input(arguments):
             geometry = target.get_geometry()
             x = geometry.x + int(arguments[1])
             y = geometry.y + int(arguments[2])
-            xtest.fake_input(connection, X.MotionNotify, x=x, y=y)
-            connection.sync()
-            xtest.fake_input(connection, X.ButtonPress, button)
-            connection.sync()
-            time.sleep(0.2)
-            xtest.fake_input(connection, X.ButtonRelease, button)
-            connection.sync()
-            return
-        if action == "move":
-            def move():
-                target.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+            def motion():
+                xtest.fake_input(connection, X.MotionNotify, x=x, y=y)
+                connection.sync()
+            def press():
+                xtest.fake_input(connection, X.ButtonPress, button)
+                connection.sync()
+            def release():
+                xtest.fake_input(connection, X.ButtonRelease, button)
+                connection.sync()
+            steps += [motion, press, pause, release]
+        elif action == "move":
+            def warp():
                 target.warp_pointer(int(arguments[1]), int(arguments[2]))
+            steps += [warp]
         elif action in ("key", "click"):
             key = action == "key"
             detail = connection.keysym_to_keycode(XK.string_to_keysym(arguments[1])) if key else 1
@@ -124,26 +130,25 @@ def send_input(arguments):
                       (protocol.event.KeyRelease, X.KeyReleaseMask)) if key else (
                       (protocol.event.ButtonPress, X.ButtonPressMask),
                       (protocol.event.ButtonRelease, X.ButtonReleaseMask))
-            def press():
-                target.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
-                if not key:
+            if not key:
+                def warp():
                     target.warp_pointer(px, py)
-                for index, (event_type, mask) in enumerate(events):
-                    event = event_type(time=X.CurrentTime, root=root, window=target,
-                                       child=X.NONE, root_x=px, root_y=py,
-                                       event_x=px, event_y=py, state=0,
-                                       detail=detail, same_screen=1)
-                    target.send_event(event, propagate=True, event_mask=mask)
-                    if index == 0:
-                        errors.connection.sync()
-                    time.sleep(0.15)
+                steps.append(warp)
+            for event_type, mask in events:
+                def send(event_type=event_type, mask=mask):
+                    target.send_event(event_type(time=X.CurrentTime, root=root, window=target,
+                                                 child=X.NONE, root_x=px, root_y=py,
+                                                 event_x=px, event_y=py, state=0,
+                                                 detail=detail, same_screen=1),
+                                      propagate=True, event_mask=mask)
+                steps += [send, pause]
         else:
             raise RuntimeError(f"Unknown action: {action}")
-        if action == "move":
-            action_func = move
-        else:
-            action_func = press
-        _attempt(errors, action_func, target.id, benign, "client")
+        outcome = _attempt(errors, steps, target.id, benign, "client")
+        if outcome == DESTROYED:
+            raise RuntimeError(f"client window {target.id} vanished before accepting {action}")
+        if outcome == REFUSED:
+            raise RuntimeError(f"client window {target.id} did not accept {action}")
     finally:
         connection.close()
 
