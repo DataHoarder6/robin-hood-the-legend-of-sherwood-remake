@@ -1409,7 +1409,7 @@ mod tests {
     }
 
     #[test]
-    fn sixteen_dimensions_are_budgeted_before_the_payload_is_read() {
+    fn sixteen_dimensions_are_budgeted_before_the_payload() {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&16_384u16.to_le_bytes());
         bytes.extend_from_slice(&4_096u16.to_le_bytes());
@@ -1431,6 +1431,21 @@ mod tests {
         );
         assert!(error.contains("decode budget"), "{error}");
         assert!(error.contains("pixel decode limit"), "{error}");
+
+        // The stream path budgets the header before it reads the declared
+        // payload: the oversized packed size would fail the remaining-bytes
+        // check if it were read first.
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let vfs = std::sync::Arc::new(robin_util::asset_fs::AssetVfs::new());
+        let files = robin_data_io::sbfile::SbFileSystem::new(vfs.clone());
+        vfs.install_preloaded_asset("over-budget-sixteen", bytes)
+            .unwrap();
+        let mut file = files.open("over-budget-sixteen").unwrap();
+        let error = format!(
+            "{:#}",
+            Picture::load_sixteen_from_stream(&mut file).unwrap_err()
+        );
+        assert!(error.contains("decode budget"), "{error}");
     }
 
     #[test]
