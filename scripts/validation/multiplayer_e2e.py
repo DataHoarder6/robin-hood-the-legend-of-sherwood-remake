@@ -1887,6 +1887,33 @@ class ScenarioRun:
         self.events.event("surface_dismissed", attempt=self.dismissals, frame=frame,
                           windows=windows)
 
+    def dismiss_held_surface(self, frame, admission, held, dismissals, budget, event):
+        """Spend one bounded Return sweep on a frame that stopped moving.
+
+        A synchronized story popup holds the frame until every seat
+        acknowledges it, so a readback that only observes state would sit on
+        it forever. `held` is the `(frame, since)` stall being tracked; a
+        changed frame re-arms the clock and the budget, because the budget
+        bounds presses on one held page, not the whole run. Nothing is pressed
+        while admission is not running, after `budget` sweeps, or before
+        `SURFACE_RETRY_S`: a frame that advances is never peppered with
+        Return. Returns the updated `(held, dismissals)`.
+        """
+        now = time.monotonic()
+        if frame != held[0]:
+            return (frame, now), 0
+        if (admission not in RUNNING_PHASES
+                or dismissals >= budget
+                or now - held[1] < SURFACE_RETRY_S):
+            return held, dismissals
+        windows = []
+        for peer in self.peers:
+            if peer.alive() and getattr(peer, "display", None):
+                outcome = input_worker.dismiss_briefings(peer.display, self.run)
+                windows += outcome["windows"]
+        self.events.event(event, attempt=dismissals + 1, frame=frame, windows=windows)
+        return held, dismissals + 1
+
     def booting(self):
         """Whether a live peer has not yet published a frame (see `still_booting`)."""
         return still_booting(self.latest, [peer.seat for peer in self.peers if peer.alive()])
@@ -2577,8 +2604,7 @@ class ScenarioRun:
         # as the deployment readback does; a map that advances is never
         # peppered with Return.
         deadline = time.monotonic() + BARRIER_DEADLINE_S
-        held_frame = None
-        held_since = time.monotonic()
+        held = (None, time.monotonic())
         dismissals = 0
         while time.monotonic() < deadline:
             sample = self.answer(host, "/state", None, "StartMission readiness state")
@@ -2587,22 +2613,9 @@ class ScenarioRun:
                 break
             frame = sample.get("frame") if isinstance(sample, dict) else None
             admission = ((sample or {}).get("multiplayer") or {}).get("admission")
-            now = time.monotonic()
-            if frame != held_frame:
-                held_frame = frame
-                held_since = now
-            elif (admission in RUNNING_PHASES
-                  and dismissals < HQ_DISMISSAL_BUDGET
-                  and now - held_since >= SURFACE_RETRY_S):
-                dismissals += 1
-                windows = []
-                for peer in self.peers:
-                    if peer.alive() and getattr(peer, "display", None):
-                        windows += input_worker.dismiss_briefings(
-                            peer.display, self.run)["windows"]
-                self.events.event("hq_start_readiness_dismissed", attempt=dismissals,
-                                  frame=frame, windows=windows)
-                held_since = now
+            held, dismissals = self.dismiss_held_surface(
+                frame, admission, held, dismissals, HQ_DISMISSAL_BUDGET,
+                "hq_start_readiness_dismissed")
             time.sleep(0.1)
         else:
             raise ScenarioDeadline(
@@ -2629,6 +2642,13 @@ class ScenarioRun:
         input_worker.client_key(host.display, "Return", self.run)
         self.events.event("hq_start_mission_confirmed", peer=host.name)
         deadline = time.monotonic() + BARRIER_DEADLINE_S
+        # The Return answers the Yes/No, but the HQ can still hold the frame
+        # with a synchronized story popup announced around the press. The
+        # deferred campaign exit is taken at a frame boundary, so a held frame
+        # would never reach it; drive the real windows exactly as the
+        # readiness readback does instead of only observing state.
+        held = (None, time.monotonic())
+        dismissals = 0
         while time.monotonic() < deadline:
             try:
                 sample = self.answer(host, "/state", None, "StartMission entry readback")
@@ -2644,6 +2664,10 @@ class ScenarioRun:
                 self.events.event("hq_start_mission_entered", peer=host.name,
                                   mission_idx=index, frame=sample.get("frame"))
                 return
+            admission = ((sample or {}).get("multiplayer") or {}).get("admission")
+            held, dismissals = self.dismiss_held_surface(
+                sample.get("frame"), admission, held, dismissals,
+                HQ_DISMISSAL_BUDGET, "hq_start_entry_dismissed")
             time.sleep(0.1)
         raise ScenarioDeadline(
             f"{host.name}: StartMission confirmation never entered mission {index}")

@@ -741,7 +741,7 @@ class DisplayStartupTest(unittest.TestCase):
         # started. Stop at Popen and require that exact point to be reached.
         with mock.patch.object(suite.subprocess, "Popen", side_effect=RuntimeError("stop")):
             with self.assertRaises(RuntimeError):
-                suite.start_display(Path("/tmp"), "fixture")
+                suite.start_display(Path("/tmp"), "fixture", suite.DEFAULT_BUDGET_S)
 
 
 class HqStartMissionTest(unittest.TestCase):
@@ -750,26 +750,40 @@ class HqStartMissionTest(unittest.TestCase):
     class Events:
         def __init__(self):
             self.names = []
+            self.fields = []
 
-        def event(self, name, **_fields):
+        def event(self, name, **fields):
             self.names.append(name)
+            self.fields.append(fields)
 
-    def fake_run(self, replies):
+    def fake_run(self, surfaces, states=()):
+        # The HQ exit reads two surfaces, so the fake routes by path: a single
+        # ordered queue cannot say which read a reply belongs to.
         run = object.__new__(suite.ScenarioRun)
         run.run = Path("/tmp")
         run.events = self.Events()
-        run.answer = lambda peer, path, body, description: replies.pop(0)
+        surfaces = list(surfaces)
+        states = list(states or [{"frame": 0}])
+        def answer(peer, path, body, description):
+            if path == "/host-debug":
+                return surfaces.pop(0)
+            return states.pop(0) if len(states) > 1 else states[0]
+        run.answer = answer
         return run
 
     def test_clicks_the_published_rect_then_confirms_once_entered(self):
         rect = {"x": 10, "y": 20, "w": 40, "h": 30}
-        run = self.fake_run([
-            {"sherwood_hud": {"start_mission": rect, "start_mission_enabled": True,
-                              "confirmation": None}},
-            {"sherwood_hud": {"start_mission": rect, "start_mission_enabled": True,
-                              "confirmation": "start_mission"}},
-            {"campaign": {"current_mission": 7, "next_mission_idx": None}},
-        ])
+        run = self.fake_run(
+            surfaces=[
+                {"sherwood_hud": {"start_mission": rect, "start_mission_enabled": True,
+                                  "confirmation": None}},
+                {"sherwood_hud": {"start_mission": rect, "start_mission_enabled": True,
+                                  "confirmation": "start_mission"}},
+            ],
+            states=[
+                {"frame": 1},
+                {"campaign": {"current_mission": 7, "next_mission_idx": None}},
+            ])
         clicks, keys = [], []
         host = mock.Mock(name="host", display=":99")
         with mock.patch.object(suite.input_worker, "client_xtest_click",
@@ -793,6 +807,87 @@ class HqStartMissionTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "no usable StartMission rect"):
                 suite.ScenarioRun.start_mission_from_hq(run, host, 7)
         self.assertEqual(clicks, [])
+
+    def test_a_held_entry_frame_is_dismissed_before_the_mission_enters(self):
+        # The confirmation Return can be spent while a synchronized story
+        # popup announced around it still holds the frame. The deferred
+        # campaign exit is taken at a frame boundary, so the entry wait must
+        # press Return on the seats instead of only observing /state.
+        rect = {"x": 0, "y": 0, "w": 10, "h": 10}
+        run = self.fake_run([])
+        surfaces = iter([
+            {"sherwood_hud": {"start_mission": rect, "start_mission_enabled": True,
+                              "confirmation": None}},
+            {"sherwood_hud": {"start_mission": rect, "start_mission_enabled": True,
+                              "confirmation": "start_mission"}},
+        ])
+        held = {"frame": 5, "multiplayer": {"admission": "running"},
+                "campaign": {"current_mission": 0, "next_mission_idx": 7}}
+        entered = {"frame": 9, "multiplayer": {"admission": "running"},
+                   "campaign": {"current_mission": 7, "next_mission_idx": None}}
+        reads = {"entry": 0}
+
+        def answer(peer, path, body, description):
+            if path == "/host-debug":
+                return next(surfaces)
+            if description == "StartMission readiness state":
+                return held
+            reads["entry"] += 1
+            return entered if reads["entry"] > 2 else held
+
+        run.answer = answer
+        peer = mock.Mock(display=":99")
+        peer.alive.return_value = True
+        run.peers = [peer]
+        dismissed = []
+        host = mock.Mock(name="host", display=":99")
+        with mock.patch.object(suite.input_worker, "client_xtest_click",
+                               lambda *arguments, **keywords: None), \
+             mock.patch.object(suite.input_worker, "client_key",
+                               lambda *arguments, **keywords: None), \
+             mock.patch.object(suite.input_worker, "dismiss_briefings",
+                               lambda display, evidence: dismissed.append(display) or {
+                                   "windows": [], "refused": [], "destroyed": []}), \
+             mock.patch.object(suite, "SURFACE_RETRY_S", 0):
+            suite.ScenarioRun.start_mission_from_hq(run, host, 7)
+        self.assertEqual(dismissed, [":99"], "the held frame is driven once")
+        self.assertEqual(run.events.names,
+                         ["hq_start_mission_clicked", "hq_start_mission_confirmed",
+                          "hq_start_entry_dismissed", "hq_start_mission_entered"])
+
+    def test_a_moving_frame_is_never_dismissed(self):
+        run = self.fake_run([])
+        peer = mock.Mock(display=":99")
+        peer.alive.return_value = True
+        run.peers = [peer]
+        dismissed = []
+        with mock.patch.object(suite.input_worker, "dismiss_briefings",
+                               lambda display, evidence: dismissed.append(display)):
+            held = (None, time.monotonic())
+            dismissals = 0
+            held, dismissals = suite.ScenarioRun.dismiss_held_surface(
+                run, 1, "running", held, dismissals, 4, "held")
+            held, dismissals = suite.ScenarioRun.dismiss_held_surface(
+                run, 2, "running", held, dismissals, 4, "held")
+        self.assertEqual(dismissed, [], "an advancing frame gets no Return")
+        self.assertEqual(dismissals, 0)
+        self.assertEqual(run.events.names, [])
+
+    def test_a_held_dismissal_records_the_pressed_windows_not_the_result_keys(self):
+        # dismiss_briefings returns a structured outcome. Extending the window
+        # list with the dict would record its keys ("windows", "refused",
+        # "destroyed") in the event instead of the pressed window ids.
+        run = self.fake_run([])
+        peer = mock.Mock(display=":99")
+        peer.alive.return_value = True
+        run.peers = [peer]
+        outcome = {"windows": [2097154], "refused": [], "destroyed": []}
+        with mock.patch.object(suite.input_worker, "dismiss_briefings",
+                               lambda display, evidence: outcome), \
+             mock.patch.object(suite, "SURFACE_RETRY_S", 0):
+            suite.ScenarioRun.dismiss_held_surface(
+                run, 1, "running", (1, time.monotonic()), 0, 4, "held")
+        self.assertEqual(run.events.fields[-1]["windows"], [2097154])
 
     def test_a_click_without_a_confirmation_is_not_repeated(self):
         # A second click after an accepted StartMission would hit the
