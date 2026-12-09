@@ -4,6 +4,7 @@
 
 - [Project quick start and platform overview](../README.md)
 - [Testing and feature matrix](TESTING.md)
+- [Supply chain](SUPPLY_CHAIN.md) — the cargo-deny policy and one ledger row per fork with its exit plan
 - [Playing: stable and dev builds](PLAY.md) — the channel each machine runs, delivery, and the version check before a shared session
 - [Coordinates](COORDINATES.md), [rendering](slop/RENDERING.md), and [gameplay profiling](slop/GAMEPLAY_PROFILING.md)
 - [Game data distributions](DATADIRS.md)
