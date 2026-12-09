@@ -684,12 +684,14 @@ impl AiGlobalState {
     /// Upgrade `House::sector_index` values written before it became an exact
     /// arena slot.
     ///
-    /// Old saves stored the script-facing public sector number there. New
-    /// saves already satisfy the first rule, so a round-trip leaves them
-    /// unchanged. Per house, in order: the exact interior slot shared by all
-    /// of its doors, the unique sector carrying its building index, or the
-    /// unique motion-area sector carrying the stored public number. Anything
-    /// else is an error: guessing would attach a house to the wrong building.
+    /// Old saves stored the script-facing public sector number there. Per
+    /// house, in order: the exact interior slot shared by all of its doors,
+    /// the unique sector carrying its building index, or the unique
+    /// motion-area sector carrying its legacy public number. The last rule
+    /// first recognises a value this upgrade already wrote, so running it
+    /// again on the same save cannot reinterpret an exact slot as a number.
+    /// Anything else is an error: guessing would attach a house to the wrong
+    /// building.
     pub fn exactify_house_sector_indices(
         &mut self,
         level: &crate::fast_find_grid::LevelGrid,
@@ -698,21 +700,22 @@ impl AiGlobalState {
         for (ordinal, house) in self.houses.iter_mut().enumerate() {
             let stored = house.sector_index;
 
+            // Rule 1: every door carries the same exact interior endpoint.
+            // A door without one, or doors that disagree, fall through: old
+            // saves can hold a single merged house with doors into several
+            // buildings, and the building index below is then the best key.
             let mut from_doors = None;
             for &door_index in &house.door_indices {
                 let door = doors.get(door_index as usize).unwrap_or_else(|| {
                     panic!("house {ordinal} references missing door {door_index}")
                 });
-                let Some(index) = door.sector_in_index else {
-                    from_doors = None;
-                    break;
-                };
-                match from_doors {
-                    None => from_doors = Some(index),
-                    Some(previous) => assert_eq!(
-                        previous, index,
-                        "house {ordinal} doors disagree on their exact interior sector"
-                    ),
+                match (door.sector_in_index, from_doors) {
+                    (Some(index), None) => from_doors = Some(index),
+                    (Some(index), Some(previous)) if previous == index => {}
+                    _ => {
+                        from_doors = None;
+                        break;
+                    }
                 }
             }
             if let Some(index) = from_doors {
@@ -723,6 +726,7 @@ impl AiGlobalState {
                 continue;
             }
 
+            // Rule 2: the unique sector carrying this house's building index.
             if let Some(building_index) = house.building_index {
                 let matches = level
                     .sectors
@@ -746,12 +750,54 @@ impl AiGlobalState {
                 }
             }
 
-            let Ok(public) = u16::try_from(stored.get()) else {
-                panic!(
-                    "house {ordinal} stored sector {stored} is not a legacy public number and has no door or building identity"
-                );
+            // A previous run may already have written an exact arena slot
+            // here; such a slot always names a motion-area sector and agrees
+            // with the public interior endpoint of every door. Never run the
+            // legacy number interpretation on that value.
+            let stored_is_exact = level
+                .sectors
+                .get(usize::from(stored))
+                .is_some_and(|sector| {
+                    sector.sector_type.is_motion()
+                        && sector.sector_type.is_area()
+                        && house.door_indices.iter().all(|&door_index| {
+                            doors
+                                .get(door_index as usize)
+                                .is_none_or(|door| door.sector_in == sector.sector_number)
+                        })
+                });
+            if stored_is_exact {
+                continue;
+            }
+
+            // Rule 3: the stored value is a pre-`SectorIndex` public number.
+            // Prefer the doors' common public endpoint: they are canonical,
+            // and writing a slot consistent with them keeps this rule
+            // idempotent on the next load.
+            let mut door_number = None;
+            for &door_index in &house.door_indices {
+                let door = doors.get(door_index as usize).unwrap_or_else(|| {
+                    panic!("house {ordinal} references missing door {door_index}")
+                });
+                match door_number {
+                    None => door_number = Some(door.sector_in),
+                    Some(previous) => assert_eq!(
+                        previous, door.sector_in,
+                        "house {ordinal} doors disagree on their public interior sector"
+                    ),
+                }
+            }
+            let number = match door_number {
+                Some(number) => number,
+                None => {
+                    let Ok(public) = u16::try_from(stored.get()) else {
+                        panic!(
+                            "house {ordinal} stored sector {stored} is not a legacy public number and has no door or building identity"
+                        );
+                    };
+                    crate::sector::SectorNumber::new(public as i16)
+                }
             };
-            let number = crate::sector::SectorNumber::new(public as i16);
             let candidates = level
                 .sector_indices_for_number(number)
                 .into_iter()

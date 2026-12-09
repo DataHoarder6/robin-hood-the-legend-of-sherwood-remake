@@ -559,6 +559,168 @@ fn exactify_house_sector_indices_rejects_an_unresolvable_legacy_house() {
 }
 
 #[test]
+fn exactify_house_sector_indices_is_idempotent_for_a_number_only_house() {
+    use crate::fast_find_grid::{GridSector, LevelGrid, SectorIndex};
+    use crate::gate::Door;
+    use crate::sector::{SectorNumber, SectorType};
+
+    let number = SectorNumber::new(95);
+    let mut level = LevelGrid::default();
+    level.sectors.push(GridSector {
+        sector_type: SectorType::MOTION | SectorType::AREA | SectorType::BUILDING,
+        sector_number: number,
+        ..Default::default()
+    });
+    let doors = vec![Door {
+        sector_in: number,
+        sector_in_index: None,
+        ..Door::default()
+    }];
+    let mut global = AiGlobalState::default();
+    global.houses.push(House {
+        sector_index: SectorIndex::new(95).unwrap(),
+        building_index: None,
+        door_indices: vec![0],
+        arrow_reserve: false,
+    });
+
+    global.exactify_house_sector_indices(&level, &doors);
+    let migrated = global.houses[0].sector_index;
+    assert_eq!(migrated, SectorIndex::new(0).unwrap());
+
+    // A later load sees the exact slot this run wrote; it must not read it
+    // back as a public number.
+    global.exactify_house_sector_indices(&level, &doors);
+    assert_eq!(global.houses[0].sector_index, migrated);
+}
+
+#[test]
+fn exactify_house_sector_indices_uses_the_building_index_when_doors_disagree() {
+    use crate::fast_find_grid::{GridSector, LevelGrid, SectorIndex};
+    use crate::gate::Door;
+    use crate::sector::{BuildingIdx, SectorNumber, SectorType};
+
+    let number = SectorNumber::new(95);
+    let mut level = LevelGrid::default();
+    for building in 0..2 {
+        level.sectors.push(GridSector {
+            sector_type: SectorType::MOTION | SectorType::AREA | SectorType::BUILDING,
+            sector_number: number,
+            building_index: BuildingIdx::new(building),
+            ..Default::default()
+        });
+    }
+    let doors = vec![
+        Door {
+            sector_in: number,
+            sector_in_index: SectorIndex::new(0),
+            ..Door::default()
+        },
+        Door {
+            sector_in: number,
+            sector_in_index: SectorIndex::new(1),
+            ..Door::default()
+        },
+    ];
+    let mut global = AiGlobalState::default();
+    global.houses.push(House {
+        // A merged legacy house: one entry, doors into both buildings.
+        sector_index: SectorIndex::new(95).unwrap(),
+        building_index: BuildingIdx::new(1),
+        door_indices: vec![0, 1],
+        arrow_reserve: false,
+    });
+
+    global.exactify_house_sector_indices(&level, &doors);
+
+    assert_eq!(global.houses[0].sector_index, SectorIndex::new(1).unwrap());
+}
+
+#[test]
+fn exactify_house_sector_indices_never_reinterprets_its_own_output() {
+    use crate::fast_find_grid::{GridSector, LevelGrid, SectorIndex};
+    use crate::gate::Door;
+    use crate::sector::{SectorNumber, SectorType};
+
+    // Slot 1 carries public number 95; slot 0 carries number 1, so reading
+    // the migrated value 1 as a public number would move the house.
+    let mut level = LevelGrid::default();
+    for number in [1, 95] {
+        level.sectors.push(GridSector {
+            sector_type: SectorType::MOTION | SectorType::AREA | SectorType::BUILDING,
+            sector_number: SectorNumber::new(number),
+            ..Default::default()
+        });
+    }
+    let doors = vec![Door {
+        sector_in: SectorNumber::new(95),
+        sector_in_index: None,
+        ..Door::default()
+    }];
+    let mut global = AiGlobalState::default();
+    global.houses.push(House {
+        sector_index: SectorIndex::new(95).unwrap(),
+        building_index: None,
+        door_indices: vec![0],
+        arrow_reserve: false,
+    });
+
+    global.exactify_house_sector_indices(&level, &doors);
+    let migrated = SectorIndex::new(1).unwrap();
+    assert_eq!(global.houses[0].sector_index, migrated);
+
+    // The previous run wrote an exact slot; a second load must keep it even
+    // though slot 1 is not what public number 1 would resolve to.
+    global.exactify_house_sector_indices(&level, &doors);
+    assert_eq!(global.houses[0].sector_index, migrated);
+}
+
+/// Pre-`SectorIndex` shape of a house, used to prove the newtype kept the
+/// serialized, bitcoded and hashed representation of a raw u32.
+#[derive(serde::Serialize, robin_state_hash_derive::StateHash, bitcode::Encode)]
+struct RawHouse {
+    sector_index: u32,
+    building_index: Option<crate::sector::BuildingIdx>,
+    door_indices: Vec<u32>,
+    arrow_reserve: bool,
+}
+
+#[test]
+fn house_sector_index_keeps_the_raw_u32_representation() {
+    use crate::fast_find_grid::SectorIndex;
+    use crate::sector::BuildingIdx;
+
+    let house = House {
+        sector_index: SectorIndex::new(7).unwrap(),
+        building_index: BuildingIdx::new(3),
+        door_indices: vec![1, 4],
+        arrow_reserve: true,
+    };
+    let raw = RawHouse {
+        sector_index: 7,
+        building_index: BuildingIdx::new(3),
+        door_indices: vec![1, 4],
+        arrow_reserve: true,
+    };
+
+    assert_eq!(
+        serde_json::to_value(&house).unwrap(),
+        serde_json::to_value(&raw).unwrap(),
+        "the save JSON must be unchanged"
+    );
+    assert_eq!(
+        bitcode::encode(&house),
+        bitcode::encode(&raw),
+        "the native snapshot bytes must be unchanged"
+    );
+    assert_eq!(
+        robin_util::state_hash::compute(&house),
+        robin_util::state_hash::compute(&raw),
+        "the state-hash stream must be unchanged"
+    );
+}
+
+#[test]
 fn ambush_point_init_lift_defaults() {
     // New AmbushPoints default to z=0 and id=0 before init runs.
     let ap = AmbushPoint {
