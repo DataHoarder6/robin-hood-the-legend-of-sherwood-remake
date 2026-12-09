@@ -43,12 +43,12 @@ fn last_failure() -> serde_json::Value {
 mod browser {
     use super::*;
     use crate::blob_store::{BlobStore as _, BrowserLocalStorage};
+    use crate::persistence_input::{BlobLimits, PROFILE_ARCHIVE_BYTES as BYTE_LIMIT};
     use crate::savegame::autosave_store::{AutosaveManifest, decode_browser_blob};
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
 
     const PROFILE_KEY: &str = "robin-hood-player-profiles-v1";
-    const BYTE_LIMIT: usize = 4 * 1024 * 1024;
     const AUTOSAVE_PREFIX: &str = "robinhood.autosave.v1.";
 
     fn digest(text: &str) -> String {
@@ -148,7 +148,9 @@ mod browser {
             let Some(encoded) = storage.read_text(&key).unwrap_or(None) else {
                 continue;
             };
-            let Ok(manifest) = decode_browser_blob::<AutosaveManifest>(&encoded) else {
+            let Ok(manifest) =
+                decode_browser_blob::<AutosaveManifest>(&encoded, BlobLimits::MANIFEST)
+            else {
                 // A corrupt manifest is explicit; it must not be mistaken for
                 // "no campaign" and silently reset.
                 return json!({ "available": false, "missionId": null, "slotKind": null, "errorKind": "corrupt-manifest" });

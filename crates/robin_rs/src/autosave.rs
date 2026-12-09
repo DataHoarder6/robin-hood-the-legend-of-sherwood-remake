@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn streamed_browser_decoding_rejects_truncated_and_trailing_base64() {
         let value = vec!["payload"; 2048];
-        let encoded = encode_browser_blob(&value).unwrap();
+        let encoded = encode_browser_blob(&value, TEST_BLOB_LIMITS).unwrap();
         let original: BrowserBlob = serde_json::from_str(&encoded).unwrap();
         for suffix in ["!", " ", "=", "AAAA", "!!!!", "\n"] {
             let malformed = BrowserBlob {
@@ -507,8 +507,11 @@ mod tests {
                 compressed_base64: format!("{}{suffix}", original.compressed_base64),
             };
             assert!(
-                decode_browser_blob::<Vec<String>>(&serde_json::to_string(&malformed).unwrap())
-                    .is_err(),
+                decode_browser_blob::<Vec<String>>(
+                    &serde_json::to_string(&malformed).unwrap(),
+                    TEST_BLOB_LIMITS
+                )
+                .is_err(),
                 "accepted suffix {suffix:?}"
             );
         }
@@ -521,12 +524,18 @@ mod tests {
                     .into(),
             };
             assert!(
-                decode_browser_blob::<Vec<String>>(&serde_json::to_string(&malformed).unwrap())
-                    .is_err(),
+                decode_browser_blob::<Vec<String>>(
+                    &serde_json::to_string(&malformed).unwrap(),
+                    TEST_BLOB_LIMITS
+                )
+                .is_err(),
                 "accepted truncated input by {removed}"
             );
         }
-        assert_eq!(decode_browser_blob::<Vec<String>>(&encoded).unwrap(), value);
+        assert_eq!(
+            decode_browser_blob::<Vec<String>>(&encoded, TEST_BLOB_LIMITS).unwrap(),
+            value
+        );
     }
 
     #[test]
@@ -543,7 +552,7 @@ mod tests {
                 compressed_base64: base64::engine::general_purpose::STANDARD.encode(compressed),
             };
             assert_eq!(
-                encode_browser_blob(&value).unwrap(),
+                encode_browser_blob(&value, TEST_BLOB_LIMITS).unwrap(),
                 serde_json::to_string(&expected).unwrap()
             );
         }
@@ -588,6 +597,14 @@ mod tests {
     }
 
     use super::*;
+
+    use crate::persistence_input::BlobLimits;
+
+    const TEST_BLOB_LIMITS: BlobLimits = BlobLimits {
+        encoded: 1024 * 1024,
+        compressed: 1024 * 1024,
+        decoded: 1024 * 1024,
+    };
 
     #[cfg(unix)]
     #[test]
@@ -932,8 +949,8 @@ mod tests {
             timestamp: u64::MAX,
             label: "Forêt de Sherwood 🏹".to_owned(),
         };
-        let encoded = encode_browser_blob(&fixture).unwrap();
-        let decoded: PortableFixture = decode_browser_blob(&encoded).unwrap();
+        let encoded = encode_browser_blob(&fixture, TEST_BLOB_LIMITS).unwrap();
+        let decoded: PortableFixture = decode_browser_blob(&encoded, TEST_BLOB_LIMITS).unwrap();
         assert_eq!(decoded, fixture);
 
         let mut envelope: BrowserBlob = serde_json::from_str(&encoded).unwrap();
@@ -944,8 +961,13 @@ mod tests {
         };
         envelope.sha256.replace_range(0..1, replacement);
         let corrupted = serde_json::to_string(&envelope).unwrap();
-        let error = decode_browser_blob::<PortableFixture>(&corrupted).unwrap_err();
+        let error =
+            decode_browser_blob::<PortableFixture>(&corrupted, TEST_BLOB_LIMITS).unwrap_err();
         assert!(error.to_string().contains("checksum mismatch"));
+        assert!(matches!(
+            error.downcast_ref::<crate::persistence_input::PersistenceInputError>(),
+            Some(crate::persistence_input::PersistenceInputError::ChecksumMismatch { .. })
+        ));
     }
 
     #[test]

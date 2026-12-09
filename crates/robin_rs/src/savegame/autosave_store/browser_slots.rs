@@ -6,6 +6,7 @@
 //! two special slots reuse that backend instead of failing the quick-save key.
 
 use super::{browser_key, decode_browser_blob, encode_browser_blob};
+use crate::persistence_input::BlobLimits;
 use crate::save_file::GameSaveFile;
 use anyhow::{Context, Result};
 
@@ -28,7 +29,7 @@ pub(crate) fn write_payload<S: QuickSlotStore + ?Sized>(
     filename: &str,
     save: &GameSaveFile,
 ) -> Result<()> {
-    let value = encode_browser_blob(save)
+    let value = encode_browser_blob(save, BlobLimits::SAVE)
         .with_context(|| format!("encoding browser save slot {filename:?}"))?;
     store
         .write(&slot_key(save_directory, filename), &value)
@@ -66,7 +67,7 @@ pub(crate) fn read_payload<S: QuickSlotStore + ?Sized>(
     let encoded = store
         .read(&key)?
         .with_context(|| format!("browser save slot {filename:?} is missing"))?;
-    decode_browser_blob(&encoded)
+    decode_browser_blob(&encoded, BlobLimits::SAVE)
         .with_context(|| format!("decoding browser save slot {filename:?}"))
 }
 

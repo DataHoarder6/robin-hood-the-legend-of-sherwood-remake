@@ -5,14 +5,21 @@ pub(crate) fn manifest_path(save_directory: &str) -> PathBuf {
 }
 
 pub(crate) fn load_manifest(save_directory: &str) -> Result<Option<AutosaveManifest>> {
+    use crate::persistence_input::{AUTOSAVE_MANIFEST_BYTES, read_utf8};
+
     let path = manifest_path(save_directory);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    let text = match read_utf8(&path, AUTOSAVE_MANIFEST_BYTES, "autosave manifest") {
+        Ok(text) => text,
+        Err(error) => {
+            let error = std::io::Error::from(error);
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(error).with_context(|| format!("reading {}", path.display()));
+        }
     };
     let manifest: AutosaveManifest =
-        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     manifest.validate()?;
     Ok(Some(manifest))
 }

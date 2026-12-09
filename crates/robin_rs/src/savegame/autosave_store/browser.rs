@@ -1,5 +1,6 @@
 use super::*;
 use crate::blob_store::{BlobStore as _, BrowserLocalStorage};
+use crate::persistence_input::BlobLimits;
 
 pub(crate) fn load_manifest(save_directory: &str) -> Result<Option<AutosaveManifest>> {
     let storage = BrowserLocalStorage::open()?;
@@ -10,7 +11,7 @@ pub(crate) fn load_manifest(save_directory: &str) -> Result<Option<AutosaveManif
     else {
         return Ok(None);
     };
-    let manifest: AutosaveManifest = decode_browser_blob(&encoded)?;
+    let manifest: AutosaveManifest = decode_browser_blob(&encoded, BlobLimits::MANIFEST)?;
     manifest.validate()?;
     Ok(Some(manifest))
 }
@@ -19,7 +20,7 @@ pub(crate) fn persist_manifest(save_directory: &str, manifest: &AutosaveManifest
     manifest.validate()?;
     let storage = BrowserLocalStorage::open()?;
     let key = browser_key(save_directory, "manifest");
-    let value = encode_browser_blob(manifest)?;
+    let value = encode_browser_blob(manifest, BlobLimits::MANIFEST)?;
     storage
         .write_text(&key, &value)
         .map_err(|error| anyhow::anyhow!("publishing browser autosave manifest failed: {error}"))
@@ -34,13 +35,13 @@ pub(crate) fn persist_payload(
     validate_generated_filename(filename)?;
     let storage = BrowserLocalStorage::open()?;
     let payload_key = browser_key(save_directory, &format!("payload.{filename}"));
-    let payload_value = encode_browser_blob(payload)?;
+    let payload_value = encode_browser_blob(payload, BlobLimits::SAVE)?;
     storage
         .write_text(&payload_key, &payload_value)
         .map_err(|error| anyhow::anyhow!("writing browser autosave payload failed: {error}"))?;
     if let Some(thumbnail) = thumbnail {
         let thumbnail_key = browser_key(save_directory, &format!("thumbnail.{filename}"));
-        match encode_browser_blob(thumbnail) {
+        match encode_browser_blob(thumbnail, BlobLimits::THUMBNAIL) {
             Ok(thumbnail_value) => {
                 if let Err(error) = storage.write_text(&thumbnail_key, &thumbnail_value) {
                     // Keep the payload loadable when browser quota permits
@@ -70,7 +71,7 @@ pub(crate) fn read_payload(save_directory: &str, filename: &str) -> Result<GameS
         .read_text(&key)
         .map_err(|error| anyhow::anyhow!("reading browser autosave payload failed: {error}"))?
         .with_context(|| format!("browser autosave payload {filename:?} is missing"))?;
-    decode_browser_blob(&encoded)
+    decode_browser_blob(&encoded, BlobLimits::SAVE)
 }
 
 pub(crate) fn payload_exists(save_directory: &str, filename: &str) -> Result<bool> {
@@ -92,7 +93,9 @@ pub(crate) fn read_thumbnail(save_directory: &str, filename: &str) -> Result<Opt
     else {
         return Ok(None);
     };
-    decode_browser_blob(&encoded).map(Some)
+    let thumbnail: Thumbnail = decode_browser_blob(&encoded, BlobLimits::THUMBNAIL)?;
+    thumbnail.validate_layout()?;
+    Ok(Some(thumbnail))
 }
 
 pub(crate) fn remove_payload(save_directory: &str, filename: &str) -> Result<()> {
