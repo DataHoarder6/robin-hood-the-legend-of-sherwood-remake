@@ -48,6 +48,11 @@ pub enum SbFileError {
     PathNotInSet,
     #[error("invalid archive")]
     BadArchive,
+    /// A zip overlay entry or archive exceeded its byte budget. Zip overlays
+    /// can be user-installed custom missions, so this is a policy rejection
+    /// of untrusted content, not an I/O failure.
+    #[error(transparent)]
+    ZipOverlayLimit(#[from] ZipOverlayLimitError),
     #[error("filesystem mount configuration is sealed")]
     Sealed,
 }
@@ -69,6 +74,37 @@ impl PartialEq for SbFileError {
 }
 
 impl Eq for SbFileError {}
+
+/// A zip overlay entry or archive exceeded its byte budget.
+///
+/// Zip overlays can be user-installed custom missions, so a central directory
+/// that declares gigabytes, or a stream that expands to them, is untrusted
+/// content rejected by policy. Every variant names what was rejected and the
+/// limit that rejected it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ZipOverlayLimitError {
+    /// One entry's central-directory size is over the per-entry budget; it is
+    /// rejected before any buffer is sized from it.
+    #[error("zip entry `{entry}` declares {declared} bytes; per-entry limit is {limit}")]
+    DeclaredEntry {
+        entry: String,
+        declared: u64,
+        limit: u64,
+    },
+    /// One entry produced more bytes than the per-entry budget allows.
+    #[error("zip entry `{entry}` expanded past the {limit}-byte per-entry limit")]
+    ExpandedEntry { entry: String, limit: u64 },
+    /// The archive's entries collectively declare more than the aggregate
+    /// budget, so the archive is refused at mount.
+    #[error(
+        "zip entry `{entry}` ({declared} bytes) pushes the archive past its {limit}-byte aggregate limit"
+    )]
+    DeclaredArchive {
+        entry: String,
+        declared: u64,
+        limit: u64,
+    },
+}
 
 /// Instance-owned game-file lookup state.
 ///
@@ -450,6 +486,30 @@ impl OverlayRoot {
     }
 }
 
+/// Byte budget for one mounted zip overlay.
+///
+/// A zip overlay may be a user-installed custom mission, so its central
+/// directory is attacker-controlled: an entry can declare an enormous size,
+/// and a compressed stream can expand past what it declares. The declared
+/// size of one entry and the declared total of the whole archive are checked
+/// against this budget before any buffer is sized from them, and an actual
+/// read is bounded by `per_entry` independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ZipOverlayBudget {
+    /// Largest single entry this overlay will read.
+    per_entry: u64,
+    /// Largest declared total across every entry of one archive.
+    aggregate: u64,
+}
+
+/// The budget every zip overlay mounts and reads under. It keeps the same
+/// per-entry and uncompressed-total limits the distributed-mod admission
+/// already applies to mission archives.
+const ZIP_OVERLAY_BUDGET: ZipOverlayBudget = ZipOverlayBudget {
+    per_entry: 256 * 1024 * 1024,
+    aggregate: 512 * 1024 * 1024,
+};
+
 /// A zip archive mounted as an overlay root.  Reads files on demand,
 /// no on-disk extraction.
 ///
@@ -482,50 +542,114 @@ enum ZipArchiveReader {
 }
 
 impl ZipArchiveReader {
-    fn entry_names(&mut self) -> Result<Vec<String>, SbFileError> {
+    fn entry_names(&mut self, budget: ZipOverlayBudget) -> Result<Vec<String>, SbFileError> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
-            Self::File(archive) => collect_zip_entry_names(archive),
-            Self::Memory(archive) => collect_zip_entry_names(archive),
+            Self::File(archive) => collect_zip_entry_names(archive, budget),
+            Self::Memory(archive) => collect_zip_entry_names(archive, budget),
         }
     }
 
-    fn read_entry(&mut self, index: usize) -> Result<Vec<u8>, String> {
+    fn read_entry(
+        &mut self,
+        index: usize,
+        budget: ZipOverlayBudget,
+    ) -> Result<Vec<u8>, SbFileError> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
-            Self::File(archive) => read_zip_entry(archive, index),
-            Self::Memory(archive) => read_zip_entry(archive, index),
+            Self::File(archive) => read_zip_entry(archive, index, budget),
+            Self::Memory(archive) => read_zip_entry(archive, index, budget),
         }
     }
 }
 
 fn collect_zip_entry_names<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
+    budget: ZipOverlayBudget,
 ) -> Result<Vec<String>, SbFileError> {
     let mut entry_names = Vec::with_capacity(archive.len());
+    let mut declared_total: u64 = 0;
     for index in 0..archive.len() {
         let entry = archive
             .by_index_raw(index)
             .map_err(|_| SbFileError::BadArchive)?;
         let name = entry.name().map_err(|_| SbFileError::BadArchive)?;
+        // The central directory is attacker-controlled: its declared sizes
+        // must never exceed the archive budget. Overflow of the running total
+        // is itself over any budget.
+        match declared_total.checked_add(entry.size()) {
+            Some(total) if total <= budget.aggregate => declared_total = total,
+            _ => {
+                return Err(SbFileError::ZipOverlayLimit(
+                    ZipOverlayLimitError::DeclaredArchive {
+                        entry: name.replace('\\', "/"),
+                        declared: entry.size(),
+                        limit: budget.aggregate,
+                    },
+                ));
+            }
+        }
         entry_names.push(name.replace('\\', "/"));
     }
     Ok(entry_names)
 }
 
+/// Read one entry, bounded by `budget`.
+///
+/// The central-directory size is checked before it sizes anything, and the
+/// stream itself is read through a one-past-the-limit sentinel so a header
+/// that lies can never smuggle more than the budget into memory.
 fn read_zip_entry<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     index: usize,
-) -> Result<Vec<u8>, String> {
-    let mut entry = archive
-        .by_index(index)
-        .map_err(|error| format!("zip entry {index} open failed: {error}"))?;
-    let capacity = usize::try_from(entry.size())
-        .map_err(|_| format!("zip entry {index} is too large for this platform"))?;
-    let mut bytes = Vec::with_capacity(capacity);
-    entry
+    budget: ZipOverlayBudget,
+) -> Result<Vec<u8>, SbFileError> {
+    let mut entry = archive.by_index(index).map_err(|error| {
+        tracing::warn!("zip entry {index} open failed: {error}");
+        SbFileError::Read(None)
+    })?;
+    let entry_name = entry
+        .name()
+        .map_err(|error| {
+            tracing::warn!("zip entry {index} name failed: {error}");
+            SbFileError::Read(None)
+        })?
+        .into_owned();
+    let declared = entry.size();
+    if declared > budget.per_entry {
+        return Err(SbFileError::ZipOverlayLimit(
+            ZipOverlayLimitError::DeclaredEntry {
+                entry: entry_name,
+                declared,
+                limit: budget.per_entry,
+            },
+        ));
+    }
+    read_bounded(&mut entry, &entry_name, budget.per_entry)
+}
+
+/// Read `reader` to its end, admitting at most `limit` bytes.
+///
+/// A stream that yields `limit + 1` bytes is rejected rather than truncated:
+/// the sentinel byte is what distinguishes an exactly-at-limit entry from one
+/// that overflowed.
+fn read_bounded<R: Read>(reader: &mut R, entry: &str, limit: u64) -> Result<Vec<u8>, SbFileError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("zip entry {index} read failed: {error}"))?;
+        .map_err(|error| {
+            tracing::warn!("zip entry `{entry}` read failed: {error}");
+            SbFileError::Read(None)
+        })?;
+    if bytes.len() as u64 > limit {
+        return Err(SbFileError::ZipOverlayLimit(
+            ZipOverlayLimitError::ExpandedEntry {
+                entry: entry.to_owned(),
+                limit,
+            },
+        ));
+    }
     Ok(bytes)
 }
 
@@ -576,7 +700,7 @@ impl ZipOverlay {
         mut archive: ZipArchiveReader,
         selected_rhm_entry: Option<&str>,
     ) -> Result<Self, SbFileError> {
-        let entry_names = archive.entry_names()?;
+        let entry_names = archive.entry_names(ZIP_OVERLAY_BUDGET)?;
 
         let (strip, prepend) = match selected_rhm_entry {
             Some(selected) => {
@@ -648,10 +772,9 @@ impl ZipOverlay {
         };
         let mut archive = self.archive.lock().unwrap();
         archive
-            .read_entry(idx)
-            .inspect_err(|error| tracing::warn!("ZipOverlay::try_read: {error}"))
+            .read_entry(idx, ZIP_OVERLAY_BUDGET)
+            .inspect_err(|error| tracing::warn!("ZipOverlay::read_checked: {error}"))
             .map(Some)
-            .map_err(|_| SbFileError::Read(None))
     }
 
     fn exists(&self, path: &str) -> bool {
@@ -2244,6 +2367,137 @@ mod tests {
             writer.finish().unwrap();
         }
         Arc::from(cursor.into_inner())
+    }
+
+    /// Overwrite the uncompressed-size field of the local header and the
+    /// central-directory record for the entry named `name`, so the archive
+    /// declares a size its stored bytes do not have.
+    fn patch_declared_size(bytes: &mut [u8], name: &str, declared: u32) {
+        let name = name.as_bytes();
+        // (record signature, uncompressed-size field, name-length field,
+        // name field) for the local header and the central directory.
+        for (signature, size_field, name_len_field, name_field) in [
+            (b"PK\x03\x04".as_slice(), 22, 26, 30),
+            (b"PK\x01\x02".as_slice(), 24, 28, 46),
+        ] {
+            let mut search_from = 0;
+            while let Some(found) = bytes[search_from..]
+                .windows(signature.len())
+                .position(|window| window == signature)
+            {
+                let header = search_from + found;
+                let name_len = usize::from(u16::from_le_bytes([
+                    bytes[header + name_len_field],
+                    bytes[header + name_len_field + 1],
+                ]));
+                if &bytes[header + name_field..header + name_field + name_len] == name {
+                    let field = header + size_field;
+                    bytes[field..field + 4].copy_from_slice(&declared.to_le_bytes());
+                }
+                search_from = header + signature.len();
+            }
+        }
+    }
+
+    #[test]
+    fn zip_entry_declaring_more_than_the_per_entry_budget_is_rejected_before_reading() {
+        let path = "Data/Characters/bank";
+        let declared = ZIP_OVERLAY_BUDGET.per_entry + 1;
+        let mut bytes = in_memory_zip(&[(path, b"pixels")]).to_vec();
+        patch_declared_size(&mut bytes, path, u32::try_from(declared).unwrap());
+        let files = SbFileSystem::new(Arc::new(robin_util::asset_fs::AssetVfs::new()));
+        assert_eq!(
+            files.add_overlay_zip_bytes_for_mission("declared", bytes.into(), None),
+            Ok(())
+        );
+        match files.read_overlay("declared", path) {
+            Err(SbFileError::ZipOverlayLimit(ZipOverlayLimitError::DeclaredEntry {
+                entry,
+                declared: reported,
+                limit,
+            })) => {
+                assert_eq!(entry, path);
+                assert_eq!(reported, declared);
+                assert_eq!(limit, ZIP_OVERLAY_BUDGET.per_entry);
+            }
+            other => panic!("expected a declared-size rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn zip_archive_declaring_more_than_the_aggregate_budget_is_refused_at_mount() {
+        let mut bytes = in_memory_zip(&[("Data/small", b"small"), ("Data/big", b"big")]).to_vec();
+        patch_declared_size(
+            &mut bytes,
+            "Data/big",
+            u32::try_from(ZIP_OVERLAY_BUDGET.aggregate).unwrap(),
+        );
+        let files = SbFileSystem::new(Arc::new(robin_util::asset_fs::AssetVfs::new()));
+        match files.add_overlay_zip_bytes_for_mission("aggregate", bytes.into(), None) {
+            Err(SbFileError::ZipOverlayLimit(ZipOverlayLimitError::DeclaredArchive {
+                entry,
+                declared,
+                limit,
+            })) => {
+                assert_eq!(entry, "Data/big");
+                assert_eq!(declared, ZIP_OVERLAY_BUDGET.aggregate);
+                assert_eq!(limit, ZIP_OVERLAY_BUDGET.aggregate);
+            }
+            other => panic!("expected an aggregate-size rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn honest_entry_at_the_per_entry_budget_reads_whole() {
+        let path = "Data/Levels/honest.bin";
+        let budget = ZipOverlayBudget {
+            per_entry: 4096,
+            aggregate: 4096,
+        };
+        // Exactly at the cap and one byte under it both read completely.
+        for len in [budget.per_entry, budget.per_entry - 1] {
+            let payload = vec![0x5a; usize::try_from(len).unwrap()];
+            let mut archive =
+                zip::ZipArchive::new(Cursor::new(in_memory_zip(&[(path, payload.as_slice())])))
+                    .unwrap();
+            assert_eq!(
+                read_zip_entry(&mut archive, 0, budget).unwrap(),
+                payload,
+                "payload length {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_read_rejects_a_stream_that_expands_past_the_limit() {
+        // The zip crate already caps a by-index entry at its declared size, so
+        // a real archive cannot drive the expansion branch; feed the bounded
+        // reader directly, since it is what would catch a zip reader that
+        // stops enforcing that cap.
+        let entry = "Data/Levels/lying.rhm";
+        let limit: u64 = 64;
+        match read_bounded(
+            &mut Cursor::new(vec![0x11_u8; limit as usize + 1]),
+            entry,
+            limit,
+        ) {
+            Err(SbFileError::ZipOverlayLimit(ZipOverlayLimitError::ExpandedEntry {
+                entry: named,
+                limit: reported,
+            })) => {
+                assert_eq!(named, entry);
+                assert_eq!(reported, limit);
+            }
+            other => panic!("expected an expansion rejection, got {other:?}"),
+        }
+        assert_eq!(
+            read_bounded(
+                &mut Cursor::new(vec![0x11_u8; limit as usize]),
+                entry,
+                limit
+            ),
+            Ok(vec![0x11_u8; limit as usize])
+        );
     }
 
     #[test]
