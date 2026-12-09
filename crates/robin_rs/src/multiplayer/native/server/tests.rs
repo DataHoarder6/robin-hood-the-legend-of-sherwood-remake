@@ -59,7 +59,6 @@ fn dispatch_test_context_with_incoming(
         peer_tasks: Arc::new(tokio::sync::Semaphore::new(
             super::super::peer_limits::MAX_CONCURRENT_PEER_TASKS,
         )),
-        _campaign_lease: campaign.reserve_server().unwrap(),
         campaign: Arc::clone(campaign.state()),
         session_dispatch: super::Mutex::new(()),
         peers: super::Mutex::new(ServerPeers::new(2)),
@@ -2553,6 +2552,74 @@ fn campaign_endpoint_survives_mission_rotation_and_frozen_addr_reconnects() {
     let _ = second_out_tx;
     client.shutdown();
     second.shutdown();
+}
+
+/// H39: a peer handler admitted by a finished mission runs on the campaign's
+/// long-lived endpoint runtime, not the mission runtime, so it can outlive
+/// `ServerHandle` while its connection is still open. It must not keep the
+/// campaign transport lease: the old transport is retired at shutdown, and the
+/// replacement mission must be able to take the lease before that stale task
+/// finally observes cancellation.
+#[test]
+fn in_flight_peer_handler_from_a_finished_mission_does_not_block_the_next_mission() {
+    let campaign = super::MultiplayerCampaignSession::default();
+    let key = iroh::SecretKey::from_bytes(&[11; 32]);
+    let (first_in_tx, _first_in_rx) = channel();
+    let (_first_out_tx, first_out_rx) = channel();
+    let mut first = super::start_server_inner(
+        &campaign,
+        key.clone(),
+        ServerConfig {
+            host_nickname: "host".into(),
+            mission_id: "Dem_Lei_MP".into(),
+            mission_seed: 7,
+            sim_config: robin_engine::engine::SimConfig::default(),
+            speech_timing_locale: None,
+            expected_players: 2,
+            browser_join_enabled: false,
+        },
+        ServerChannels {
+            incoming_tx: first_in_tx,
+            outgoing_rx: first_out_rx,
+            frame_cursor: Arc::new(AtomicU32::new(0)),
+            initial_snapshot: Arc::new(StdMutex::new(None)),
+            session_seats: Default::default(),
+        },
+        None,
+    )
+    .expect("start the mission being left");
+    // What `run_campaign_accept_loop` keeps alive per admitted peer.
+    let retained_peer_handler = Arc::clone(&first.context);
+    first.preserve_session_for_next_mission();
+    first.shutdown();
+    drop(first);
+
+    let (_second_in_tx, _second_in_rx) = channel();
+    let (_second_out_tx, second_out_rx) = channel();
+    let mut second = super::start_server_inner(
+        &campaign,
+        key,
+        ServerConfig {
+            host_nickname: "host".into(),
+            mission_id: "S01_Not_VL".into(),
+            mission_seed: 8,
+            sim_config: robin_engine::engine::SimConfig::default(),
+            speech_timing_locale: None,
+            expected_players: 2,
+            browser_join_enabled: false,
+        },
+        ServerChannels {
+            incoming_tx: _second_in_tx,
+            outgoing_rx: second_out_rx,
+            frame_cursor: Arc::new(AtomicU32::new(0)),
+            initial_snapshot: Arc::new(StdMutex::new(None)),
+            session_seats: Default::default(),
+        },
+        None,
+    )
+    .expect("the retired mission's peer task must not hold the campaign transport lease");
+    second.shutdown();
+    drop(retained_peer_handler);
 }
 
 /// H40 pre-fix failure mode (RED): the pre-fix bootstrap left the campaign on

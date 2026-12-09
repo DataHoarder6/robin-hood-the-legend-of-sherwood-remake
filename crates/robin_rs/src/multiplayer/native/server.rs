@@ -189,6 +189,11 @@ pub struct ServerHandle {
     pub(super) endpoint_addr: EndpointAddr,
     pub(super) host_key: SecretKey,
     pub(super) mission_id: String,
+    /// The campaign's one-mission-transport lease. It belongs to the handle,
+    /// not to `ServerContext`: a peer handler admitted by this mission runs on
+    /// the campaign endpoint runtime and can outlive `shutdown`, so a context
+    /// clone must never keep the next mission from taking the lease.
+    pub(super) _campaign_lease: CampaignServerLease,
     pub(super) context: Arc<ServerContext>,
     pub(super) preserve_on_shutdown: bool,
     pub(super) cancellation: Arc<AtomicBool>,
@@ -657,7 +662,6 @@ pub(super) fn maybe_begin_sim_locked(
 
 /// Per-session context shared by every server task.
 pub(super) struct ServerContext {
-    pub(super) _campaign_lease: CampaignServerLease,
     pub(super) campaign: Arc<CampaignTransportState>,
     // Outermost lock: each synchronous protocol event is atomic relative to
     // claim/release/writer detachment. Never hold it across an await.
@@ -972,7 +976,6 @@ pub(super) fn start_server_inner(
     };
 
     let context = Arc::new(ServerContext {
-        _campaign_lease: campaign_lease,
         campaign: Arc::clone(campaign.state()),
         session_dispatch: Mutex::new(()),
         peers: Mutex::new(continuation.as_ref().map_or_else(
@@ -1064,6 +1067,7 @@ pub(super) fn start_server_inner(
         endpoint_addr,
         host_key: handle_key,
         mission_id: handle_mission_id,
+        _campaign_lease: campaign_lease,
         context,
         preserve_on_shutdown: false,
         cancellation,
