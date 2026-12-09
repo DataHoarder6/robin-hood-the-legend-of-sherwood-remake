@@ -137,7 +137,7 @@ pub(super) async fn run_server_outgoing_pump(
                     tracing::warn!(%error, "invalid local chat message rejected");
                     continue;
                 }
-                broadcast_chat(&context, context.host_nickname.clone(), text)?
+                broadcast_chat(&context, context.host_nickname.clone(), text, "host")?
             }
             NetOutbound::Input {
                 origin_frame,
@@ -146,7 +146,7 @@ pub(super) async fn run_server_outgoing_pump(
                 let now = context.frame_cursor.load(Ordering::Relaxed);
                 let (origin_frame, target) = schedule_input(now, origin_frame);
                 let inp = PlayerInput::new(PlayerId::HOST, command);
-                broadcast_input(&context, now, origin_frame, target, inp);
+                broadcast_input(&context, now, origin_frame, target, inp)?;
             }
             NetOutbound::StateHash(report) => {
                 // Authoritative-host state hash: broadcast as a wire
@@ -221,10 +221,13 @@ pub(super) async fn run_server_outgoing_pump(
                 // the decision. Its barrier awaits seat 0 too, so echo the ack
                 // into our own event loop as the host seat, exactly as a peer's
                 // wire ack is routed in server.rs. Without it pause evicts peers.
-                let _ = context.incoming_tx.send(NetEvent::CoopPauseAck {
-                    seat: PlayerId::HOST,
-                    ack,
-                });
+                super::publish_host_event(
+                    &context,
+                    NetEvent::CoopPauseAck {
+                        seat: PlayerId::HOST,
+                        ack,
+                    },
+                );
             }
             NetOutbound::ReconnectForSnapshot { player_id, reason } => {
                 drop_peer_for_snapshot(&context, player_id, reason);
@@ -412,12 +415,7 @@ pub(super) fn broadcast_modal_progress(
         }
         peers.modals.observe_progress(progress.clone());
     }
-    context
-        .incoming_tx
-        .send(NetEvent::ModalProgress(progress.clone()))
-        .map_err(|_| {
-            MultiplayerError::ChannelClosed("host modal progress channel closed".into())
-        })?;
+    super::publish_host_event(context, NetEvent::ModalProgress(progress.clone()));
     broadcast_msg_required(context, NetMsg::ModalProgress(progress));
     Ok(())
 }
@@ -461,10 +459,13 @@ pub(super) fn announce_begin_sim(
             start_epoch_ms,
             "multiplayer: ready barrier complete"
         );
-        let _ = context.incoming_tx.send(NetEvent::BeginSim {
-            frame: begin_frame,
-            start_epoch_ms,
-        });
+        super::publish_host_event(
+            context,
+            NetEvent::BeginSim {
+                frame: begin_frame,
+                start_epoch_ms,
+            },
+        );
         for writer in writers {
             queue_peer_message_for(
                 context,
@@ -567,13 +568,16 @@ pub(super) fn schedule_input(now: u32, origin_frame: u32) -> (u32, u32) {
 /// the local game-loop event stream.  A send failure just means that
 /// peer's writer task ended; the peer I/O driver releases its generation
 /// without waiting for the reader and emits `DisconnectSeat` on the way out.
+/// The echo is the one queue a peer shares with the host, so its overflow is
+/// returned: the caller ends the peer that caused it or fails the host for its
+/// own input.
 pub(super) fn broadcast_input(
     context: &ServerContext,
     server_frame: u32,
     origin_frame: u32,
     target_frame: u32,
     mut inp: PlayerInput,
-) {
+) -> Result<(), MultiplayerError> {
     // Anchor frame-derived command consequences (currently the cheat
     // teleport's fade and star titbits) to the authoritative target frame.
     // Every seat applies this same stamped command at that frame, whether it
@@ -586,12 +590,21 @@ pub(super) fn broadcast_input(
         *anchor = Some(target_frame);
     }
     // Local fan-in: feed the input back into our own game loop.
-    let _ = context.incoming_tx.send(NetEvent::Input {
-        server_frame,
-        origin_frame,
-        target_frame,
-        input: inp.clone(),
-    });
+    let producer = if inp.player_id == PlayerId::HOST {
+        "host"
+    } else {
+        "peer"
+    };
+    super::try_publish_event(
+        context,
+        NetEvent::Input {
+            server_frame,
+            origin_frame,
+            target_frame,
+            input: inp.clone(),
+        },
+        producer,
+    )?;
 
     broadcast_recoverable(
         context,
@@ -602,6 +615,7 @@ pub(super) fn broadcast_input(
             input: inp,
         },
     );
+    Ok(())
 }
 
 /// Publish text using only the authenticated connection's display name.
@@ -609,6 +623,7 @@ pub(super) fn broadcast_chat(
     context: &ServerContext,
     nickname: String,
     text: String,
+    producer: &'static str,
 ) -> Result<(), MultiplayerError> {
     let message = NetMsg::Chat {
         nickname: nickname.clone(),
@@ -617,10 +632,11 @@ pub(super) fn broadcast_chat(
     // Local host publications need the same bounds as decoded remote frames.
     robin_engine::multiplayer::decode_msg(&robin_engine::multiplayer::encode_msg(&message))
         .map_err(|error| MultiplayerError::RemoteProtocol(error.into()))?;
-    context
-        .incoming_tx
-        .send(NetEvent::Note(format!("{nickname}: {text}")))
-        .map_err(|_| MultiplayerError::ChannelClosed("chat receiver closed".into()))?;
+    super::try_publish_event(
+        context,
+        NetEvent::Note(format!("{nickname}: {text}")),
+        producer,
+    )?;
     broadcast_diagnostic(context, message);
     Ok(())
 }
@@ -654,10 +670,12 @@ pub(super) fn route_latency(
     reply: bool,
 ) -> Result<(), MultiplayerError> {
     if to == PlayerId::HOST {
-        context
-            .incoming_tx
-            .send(NetEvent::Latency { from, nonce, reply })
-            .map_err(|_| MultiplayerError::ChannelClosed("latency receiver closed".into()))?;
+        let producer = if from == PlayerId::HOST {
+            "host"
+        } else {
+            "peer"
+        };
+        super::try_publish_event(context, NetEvent::Latency { from, nonce, reply }, producer)?;
     } else {
         let writer = context
             .peers

@@ -19,7 +19,9 @@ use super::client_session::{
     StartupFailure,
 };
 use super::join_ticket::BrowserJoinTicket;
-use super::{MultiplayerError, NET_PROTOCOL_VERSION, NetEvent, NetMsg, NetOutbound};
+use super::{
+    MultiplayerError, NET_PROTOCOL_VERSION, NetEvent, NetEventSender, NetMsg, NetOutbound,
+};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use robin_engine::multiplayer::{
@@ -28,7 +30,7 @@ use robin_engine::multiplayer::{
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 use wasm_bindgen::JsCast as _;
 
@@ -54,7 +56,7 @@ pub use native_only::{MultiplayerCampaignSession, ServerHandle, connect_client_i
 pub fn connect_client(
     addr: impl AsRef<str>,
     nickname: String,
-    incoming_tx: Sender<NetEvent>,
+    incoming_tx: NetEventSender,
     outgoing_rx: Receiver<NetOutbound>,
 ) -> std::io::Result<ClientHandle> {
     robin_engine::multiplayer::validate_display_name(&nickname).map_err(std::io::Error::other)?;
@@ -79,7 +81,7 @@ pub fn connect_client(
 async fn run_client_io(
     ticket: BrowserJoinTicket,
     config: ClientConfig,
-    incoming_tx: Sender<NetEvent>,
+    incoming_tx: NetEventSender,
     mut outgoing_rx: Receiver<NetOutbound>,
     slots: ClientSlots,
 ) {
@@ -160,11 +162,11 @@ fn signed_invitation_session(
 
 fn publish_startup_error(
     slots: &ClientSlots,
-    incoming_tx: &Sender<NetEvent>,
+    incoming_tx: &NetEventSender,
     error: MultiplayerError,
 ) {
     slots.set_startup_error(error.clone());
-    let _ = incoming_tx.send(NetEvent::Fatal(NetFatal::new(error)));
+    let _ = incoming_tx.try_send(NetEvent::Fatal(NetFatal::new(error)));
 }
 
 // ─── Transport ───────────────────────────────────────────────────
@@ -274,7 +276,7 @@ impl ClientTransport for BrowserClientTransport {
     fn startup_failed(
         &self,
         slots: &ClientSlots,
-        incoming: &Sender<NetEvent>,
+        incoming: &NetEventSender,
         _failure: StartupFailure,
         error: MultiplayerError,
     ) {

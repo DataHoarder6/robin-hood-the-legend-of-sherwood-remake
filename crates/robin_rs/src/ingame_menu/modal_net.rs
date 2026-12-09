@@ -2,6 +2,7 @@ use robin_engine::multiplayer as engine_multiplayer;
 use robin_engine::player_command::{DialogResult, ModalKind, PlayerId};
 use serde::{Deserialize, Serialize};
 
+use crate::multiplayer::NetEventSender;
 use crate::observability::EventKind;
 
 pub use engine_multiplayer::ModalPublication;
@@ -282,7 +283,7 @@ mod tests {
 
     fn fixture() -> (
         NetChannels,
-        std::sync::mpsc::Sender<NetEvent>,
+        NetEventSender,
         std::sync::mpsc::Receiver<NetOutbound>,
     ) {
         let (net, incoming, outgoing, _cursor, _snapshot) = NetChannels::new();

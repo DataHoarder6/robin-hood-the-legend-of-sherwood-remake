@@ -483,7 +483,7 @@ impl ConsoleOverlay {
             if let Some(net) = host.transport.net() {
                 if let Err(error) =
                     net.outgoing
-                        .send(robin_engine::multiplayer::NetOutbound::Chat {
+                        .try_send(robin_engine::multiplayer::NetOutbound::Chat {
                             text: trimmed.to_owned(),
                         })
                 {

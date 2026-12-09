@@ -54,7 +54,7 @@ fn begin_interactive_frame(
                 if seat != host.transport.local_seat() {
                     match net
                         .outgoing
-                        .send(robin_engine::multiplayer::NetOutbound::Latency {
+                        .try_send(robin_engine::multiplayer::NetOutbound::Latency {
                             to: seat,
                             nonce: now,
                             reply: false,

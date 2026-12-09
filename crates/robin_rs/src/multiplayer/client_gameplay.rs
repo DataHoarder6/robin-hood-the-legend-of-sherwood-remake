@@ -3,26 +3,31 @@
 //! Welcome/content admission and session control (reconnect directives,
 //! rejections) belong to their lifecycle owners in `client_session`.
 
-use super::{MultiplayerError, NetEvent, NetMsg};
-use std::sync::mpsc::Sender;
+use super::{MultiplayerError, NetEvent, NetEventSender, NetMsg};
 
 /// Local lifecycle delivery is required while the owner exists. A closed
 /// receiver means that owner is gone: callers must stop, not reconnect a
 /// network session that can no longer publish its admission or readiness.
-pub(super) fn deliver(
-    incoming: &Sender<NetEvent>,
-    event: NetEvent,
-) -> Result<(), MultiplayerError> {
-    incoming.send(event).map_err(|_| {
-        MultiplayerError::ChannelClosed("client network event channel is closed".into())
-    })
+/// A full bounded queue is reported the same way instead of blocking: the
+/// browser's game loop shares this thread, so waiting would deadlock it, and
+/// the reconnect loop owns recovery on every target.
+pub(super) fn deliver(incoming: &NetEventSender, event: NetEvent) -> Result<(), MultiplayerError> {
+    match incoming.try_send(event) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            Err(MultiplayerError::EventQueueFull { producer: "host" })
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(
+            MultiplayerError::ChannelClosed("client network event channel is closed".into()),
+        ),
+    }
 }
 
 /// Publish lifecycle notifications in protocol order, stopping at the first
 /// lost receiver. This is deliberately not an atomic batch: the receiver owns
 /// any prefix it consumed, and dropping it terminates the entire transport.
 pub(super) fn deliver_lifecycle(
-    incoming: &Sender<NetEvent>,
+    incoming: &NetEventSender,
     events: impl IntoIterator<Item = NetEvent>,
 ) -> Result<(), MultiplayerError> {
     events
@@ -82,7 +87,7 @@ pub(super) fn decode(message: NetMsg) -> Result<NetEvent, NetMsg> {
 /// condition here; this does not make network transmission of notes reliable.
 pub(super) fn forward(
     message: NetMsg,
-    incoming: &Sender<NetEvent>,
+    incoming: &NetEventSender,
 ) -> Result<Option<NetMsg>, MultiplayerError> {
     match decode(message) {
         Ok(event) => {

@@ -27,7 +27,7 @@ use super::client_protocol::{
 use super::content_transfer::{ContentDecision, accept_chunk};
 use super::framing::{read_frame, write_frame};
 use super::identity::GAME_ALPN;
-use super::{InboundFramePolicy, MultiplayerError, NetEvent, NetMsg, NetOutbound};
+use super::{InboundFramePolicy, MultiplayerError, NetEvent, NetEventSender, NetMsg, NetOutbound};
 use futures::future::{Either, select};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr};
@@ -36,7 +36,6 @@ use robin_engine::player_command::PlayerId;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -230,7 +229,7 @@ pub(super) trait ClientTransport {
     fn startup_failed(
         &self,
         slots: &ClientSlots,
-        incoming: &Sender<NetEvent>,
+        incoming: &NetEventSender,
         failure: StartupFailure,
         error: MultiplayerError,
     );
@@ -465,7 +464,7 @@ async fn complete_content_admission<T: ClientTransport>(
     transport: &T,
     mut session: ClientSession,
     offer: &DistributedModOffer,
-    incoming: &Sender<NetEvent>,
+    incoming: &NetEventSender,
     outbound: &mut T::Outbound,
 ) -> Result<ContentAdmissionCompletion, MultiplayerError> {
     let timings = &T::TIMINGS;
@@ -673,9 +672,11 @@ fn reconnect_step(
 /// The published fatal is the outcome, not the log: it is what the game loop
 /// turns into leaving the mission, and therefore what releases the
 /// `pause_simulation` that `reconnecting()` holds for the whole retry.
-fn give_up_on_reconnect(incoming: &Sender<NetEvent>, error: MultiplayerError) {
+fn give_up_on_reconnect(incoming: &NetEventSender, error: MultiplayerError) {
     tracing::warn!(%error, "multiplayer: giving up on reconnection");
-    let _ = incoming.send(NetEvent::Fatal(NetFatal::new(error)));
+    if let Err(delivery) = deliver(incoming, NetEvent::Fatal(NetFatal::new(error))) {
+        tracing::warn!(%delivery, "multiplayer: fatal outcome could not be published");
+    }
 }
 
 /// Drive one connection: initial handshake and content admission, then each
@@ -685,7 +686,7 @@ fn give_up_on_reconnect(incoming: &Sender<NetEvent>, error: MultiplayerError) {
 pub(super) async fn run_client_io<T: ClientTransport>(
     transport: &T,
     outbound: &mut T::Outbound,
-    incoming: Sender<NetEvent>,
+    incoming: NetEventSender,
     slots: &ClientSlots,
 ) {
     let prelude = match initial_handshake(transport).await {
@@ -717,10 +718,13 @@ pub(super) async fn run_client_io<T: ClientTransport>(
                     (session, welcome, Some(offer))
                 }
                 Ok(ContentAdmissionCompletion::Prepared) => {
-                    let _ = incoming.send(NetEvent::Note(format!(
-                        "verified and cached host content {} without joining a gameplay seat",
-                        robin_engine::spellforge::hex_hash(&offer.full_mod_sha256)
-                    )));
+                    let _ = deliver(
+                        &incoming,
+                        NetEvent::Note(format!(
+                            "verified and cached host content {} without joining a gameplay seat",
+                            robin_engine::spellforge::hex_hash(&offer.full_mod_sha256)
+                        )),
+                    );
                     return;
                 }
                 Err(error) => {
@@ -826,7 +830,7 @@ pub(super) async fn run_client_io<T: ClientTransport>(
                 }
             }
             SessionEnd::Fatal(error) => {
-                let _ = incoming.send(NetEvent::Fatal(NetFatal::new(error)));
+                let _ = deliver(&incoming, NetEvent::Fatal(NetFatal::new(error)));
                 return;
             }
             SessionEnd::TransitionCommitted => {
@@ -891,7 +895,7 @@ pub(super) async fn run_client_io<T: ClientTransport>(
                         },
                         admitted_offer.as_ref(),
                     ) {
-                        let _ = incoming.send(NetEvent::Fatal(NetFatal::new(error)));
+                        let _ = deliver(&incoming, NetEvent::Fatal(NetFatal::new(error)));
                         return;
                     }
                     tracing::info!(?new_seat, seed = new_seed, "client reconnected");
@@ -945,7 +949,7 @@ async fn run_session<T: ClientTransport>(
     transport: &T,
     session: ClientSession,
     outbound: &mut T::Outbound,
-    incoming: &Sender<NetEvent>,
+    incoming: &NetEventSender,
 ) -> SessionEnd {
     let ClientSession {
         _conn,
@@ -1007,7 +1011,7 @@ async fn run_session<T: ClientTransport>(
 
 /// Handle one host message received during a session.
 pub(super) fn handle_client_wire_msg(
-    incoming: &Sender<NetEvent>,
+    incoming: &NetEventSender,
     message: NetMsg,
 ) -> Result<(), MultiplayerError> {
     let remote = |message: &'static str| MultiplayerError::RemoteProtocol(message.into());
@@ -1069,7 +1073,7 @@ pub(super) mod tests {
 
     /// Run the shared session handler.
     pub(in crate::multiplayer) fn handle(
-        incoming: &Sender<NetEvent>,
+        incoming: &NetEventSender,
         message: NetMsg,
     ) -> Result<(), MultiplayerError> {
         handle_client_wire_msg(incoming, message)
@@ -1162,7 +1166,8 @@ pub(super) mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn giving_up_publishes_the_fatal_that_ends_the_session() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
         let ReconnectStep::Spent(error) = reconnect_step(
             Some(web_time::Instant::now()),
             Duration::ZERO,
@@ -1199,7 +1204,8 @@ pub(super) mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn begin_sim_is_released_immediately() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
         handle(&tx, begin_sim()).unwrap();
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -1214,7 +1220,8 @@ pub(super) mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn begin_sim_requires_a_live_local_receiver() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
         drop(rx);
         assert!(
             handle(&tx, begin_sim())
@@ -1227,7 +1234,8 @@ pub(super) mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn wrong_direction_messages_are_client_only_errors() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
         assert!(
             handle(
                 &tx,

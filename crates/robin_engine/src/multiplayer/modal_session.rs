@@ -1059,7 +1059,7 @@ impl NetChannels {
             .map(|vote| vote.seats)
             .unwrap_or([false; crate::coop::MAX_PLAYERS]);
         self.outgoing
-            .send(NetOutbound::ModalProgress(ModalProgress {
+            .try_send(NetOutbound::ModalProgress(ModalProgress {
                 instance,
                 kind: kind.clone(),
                 accepted,
@@ -1183,8 +1183,8 @@ impl NetChannels {
             result,
             requested_frame: self.current_frame(),
         };
-        let duplicate = {
-            let sync = self
+        {
+            let mut sync = self
                 .modal_sync
                 .lock()
                 .map_err(|_| "modal state lock poisoned")?;
@@ -1192,27 +1192,27 @@ impl NetChannels {
                 .local_proposals
                 .iter()
                 .any(|old| old.instance == proposal.instance && old.kind == proposal.kind);
-            if !duplicate && sync.local_proposals.len() >= MAX_LOCAL_MODAL_PROPOSALS {
-                return Err("too many pending modal proposals".to_string());
+            if !duplicate {
+                if sync.local_proposals.len() >= MAX_LOCAL_MODAL_PROPOSALS {
+                    return Err("too many pending modal proposals".to_string());
+                }
+                // Retained before the send so the cap is exact under concurrent
+                // proposers; rolled back if the channel is gone.
+                sync.local_proposals.push(proposal.clone());
             }
-            duplicate
-        };
-        self.outgoing
-            .send(NetOutbound::ModalProposal(proposal.clone()))
-            .map_err(|_| "multiplayer modal proposal channel is closed".to_string())?;
-        if duplicate {
-            return Ok(());
         }
-        let mut sync = self
-            .modal_sync
-            .lock()
-            .map_err(|_| "modal state lock poisoned")?;
-        if !sync
-            .local_proposals
-            .iter()
-            .any(|old| old.instance == proposal.instance && old.kind == proposal.kind)
+        if let Err(error) = self
+            .outgoing
+            .try_send(NetOutbound::ModalProposal(proposal.clone()))
         {
-            sync.local_proposals.push(proposal);
+            self.modal_sync
+                .lock()
+                .map_err(|_| "modal state lock poisoned")?
+                .local_proposals
+                .retain(|old| old.instance != proposal.instance || old.kind != proposal.kind);
+            return Err(format!(
+                "multiplayer modal proposal channel is closed: {error}"
+            ));
         }
         Ok(())
     }
@@ -1229,7 +1229,7 @@ impl NetChannels {
             .clone();
         for proposal in proposals {
             self.outgoing
-                .send(NetOutbound::ModalProposal(proposal))
+                .try_send(NetOutbound::ModalProposal(proposal))
                 .map_err(|_| "multiplayer modal proposal channel is closed".to_string())?;
         }
         Ok(())
@@ -1254,7 +1254,7 @@ impl NetChannels {
             decision_frame: self.current_frame(),
         };
         self.outgoing
-            .send(NetOutbound::ModalDecision(decision.clone()))
+            .try_send(NetOutbound::ModalDecision(decision.clone()))
             .map_err(|_| "multiplayer modal decision channel is closed".to_string())?;
         self.retain_modal_decision(decision)
     }
@@ -1267,7 +1267,7 @@ mod tests {
     /// A host whose roster is two players. Both seats are in the session's
     /// simulation: the transport publishes that when the mission releases a
     /// seat into it, and the two fixtures below are the two sides of a session.
-    fn fixture() -> (NetChannels, Sender<NetEvent>, Receiver<NetOutbound>) {
+    fn fixture() -> (NetChannels, NetEventSender, Receiver<NetOutbound>) {
         let (net, input, output, _, _) = NetChannels::new();
         net.install_session_id(MultiplayerSessionId([7; 32]))
             .unwrap();
@@ -1279,7 +1279,7 @@ mod tests {
     /// A roster of two players where only the host simulates: seat 1 is
     /// admitted but has not been released into the mission, so it cannot see a
     /// shared page.
-    fn host_only_session() -> (NetChannels, Sender<NetEvent>, Receiver<NetOutbound>) {
+    fn host_only_session() -> (NetChannels, NetEventSender, Receiver<NetOutbound>) {
         let (net, input, output, _, _) = NetChannels::new();
         net.install_session_id(MultiplayerSessionId([7; 32]))
             .unwrap();
@@ -1292,7 +1292,7 @@ mod tests {
         ModalKind::PopupText { text_id: 17 }
     }
 
-    fn forward(output: &Receiver<NetOutbound>, input: &Sender<NetEvent>, from: PlayerId) {
+    fn forward(output: &Receiver<NetOutbound>, input: &NetEventSender, from: PlayerId) {
         for message in output.try_iter() {
             input
                 .send(match message {

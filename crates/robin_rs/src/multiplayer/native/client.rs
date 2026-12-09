@@ -23,7 +23,7 @@ use std::future::Future;
 pub fn connect_client(
     addr: impl AsRef<str>,
     nickname: String,
-    incoming_tx: Sender<NetEvent>,
+    incoming_tx: NetEventSender,
     outgoing_rx: Receiver<NetOutbound>,
 ) -> std::io::Result<ClientHandle> {
     connect_client_in_campaign(
@@ -39,7 +39,7 @@ pub fn connect_client_in_campaign(
     campaign: &MultiplayerCampaignSession,
     addr: impl AsRef<str>,
     nickname: String,
-    incoming_tx: Sender<NetEvent>,
+    incoming_tx: NetEventSender,
     outgoing_rx: Receiver<NetOutbound>,
 ) -> std::io::Result<ClientHandle> {
     connect_client_inner(
@@ -59,7 +59,7 @@ pub fn connect_client_with_key(
     key: SecretKey,
     addr: impl AsRef<str>,
     nickname: String,
-    incoming_tx: Sender<NetEvent>,
+    incoming_tx: NetEventSender,
     outgoing_rx: Receiver<NetOutbound>,
 ) -> std::io::Result<ClientHandle> {
     connect_client_inner(key, addr, nickname, incoming_tx, outgoing_rx)
@@ -69,7 +69,7 @@ pub(super) fn connect_client_inner(
     transport_key: SecretKey,
     addr: impl AsRef<str>,
     nickname: String,
-    incoming_tx: Sender<NetEvent>,
+    incoming_tx: NetEventSender,
     outgoing_rx: Receiver<NetOutbound>,
 ) -> std::io::Result<ClientHandle> {
     robin_engine::multiplayer::validate_display_name(&nickname).map_err(std::io::Error::other)?;
@@ -168,7 +168,7 @@ pub(super) fn connect_client_inner(
 ///
 /// Not serde: live channel ends and shared slots.
 pub(super) struct ClientIo<'a> {
-    pub(super) incoming_tx: Sender<NetEvent>,
+    pub(super) incoming_tx: NetEventSender,
     pub(super) outgoing_rx: &'a mut UnboundedReceiver<NetOutbound>,
     pub(super) slots: ClientSlots,
     pub(super) initial_handshake_tx:
@@ -294,7 +294,7 @@ impl ClientTransport for NativeClientTransport<'_> {
     fn startup_failed(
         &self,
         slots: &ClientSlots,
-        incoming: &Sender<NetEvent>,
+        incoming: &NetEventSender,
         failure: StartupFailure,
         error: MultiplayerError,
     ) {
@@ -305,7 +305,7 @@ impl ClientTransport for NativeClientTransport<'_> {
             let _ = self.initial_handshake_tx.send(Err(error.clone()));
         }
         if failure != StartupFailure::Connect {
-            let _ = incoming.send(NetEvent::Fatal(NetFatal::new(error)));
+            let _ = incoming.try_send(NetEvent::Fatal(NetFatal::new(error)));
         }
     }
 

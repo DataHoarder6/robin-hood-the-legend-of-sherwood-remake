@@ -8,12 +8,12 @@ use crate::host::ApplicationContext;
 use crate::multiplayer::{NetChannels, NetEvent};
 use robin_engine::multiplayer::DistributedModOffer;
 
-/// Admission retains at most as many unrelated transport events across its
-/// offer and transfer phases as the engine's deferred queue can take back.
-/// Exceeding this aborts admission explicitly; accepted events are never
-/// silently dropped or reordered. Per-message wire bounds remain the
-/// transport's responsibility.
-const DEFERRED_EVENT_LIMIT: usize = robin_engine::multiplayer::MAX_DEFERRED_EVENTS;
+/// Admission retains at most half the engine's deferred queue across its offer
+/// and transfer phases: the replay at the end must still fit when the modal
+/// drain has deferred its own events meanwhile. Exceeding this aborts
+/// admission explicitly; accepted events are never silently dropped or
+/// reordered. Per-message wire bounds remain the transport's responsibility.
+const DEFERRED_EVENT_LIMIT: usize = robin_engine::multiplayer::MAX_DEFERRED_EVENTS / 2;
 
 fn enforce_deadline(
     channels: &NetChannels,

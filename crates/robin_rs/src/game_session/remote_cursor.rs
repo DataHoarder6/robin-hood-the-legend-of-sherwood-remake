@@ -215,7 +215,7 @@ pub(crate) fn publish_local_cursor(
         seat: host.transport.local_seat(),
         state,
     };
-    if let Err(error) = net.outgoing.send(message) {
+    if let Err(error) = net.outgoing.try_send(message) {
         tracing::warn!(%error, "teammate cursor broadcast failed");
     }
     host.frontend.local_cursor_tx.last_sent_ms = now_ms;

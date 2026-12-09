@@ -513,10 +513,7 @@ pub(super) fn commit_snapshot_transition(
             notify_commit_frame_written(context, *seat);
         }
     }
-    context
-        .incoming_tx
-        .send(NetEvent::CommitSnapshotTransition { id })
-        .unwrap_or_else(|_| panic!("snapshot transition host event channel is closed"));
+    publish_host_event(context, NetEvent::CommitSnapshotTransition { id });
     // The detached writer queues are kept open by the drain above until the
     // runtime has seen every seat's commit frame. Dropping them here races the
     // writer and lets the client read `connection lost` instead of the commit
@@ -637,7 +634,7 @@ pub(super) struct ServerContext {
     // claim/release/writer detachment. Never hold it across an await.
     pub(super) session_dispatch: Mutex<()>,
     pub(super) peers: Mutex<ServerPeers>,
-    pub(super) incoming_tx: Sender<NetEvent>,
+    pub(super) incoming_tx: NetEventSender,
     pub(super) host_nickname: String,
     pub(super) mission_id: String,
     pub(super) mission_seed: u64,
@@ -712,11 +709,41 @@ pub(super) fn evict_peer(context: &ServerContext, error: &PeerSendError, reason:
     notify_commit_frame_written(context, error.seat);
 }
 
+/// Publish one event to the game loop without blocking a peer task or the
+/// host's transport thread. `producer` names who is responsible when the
+/// bounded queue is full: a peer's event ends that peer, a host event is a
+/// named fatal.
+pub(super) fn try_publish_event(
+    context: &ServerContext,
+    event: NetEvent,
+    producer: &'static str,
+) -> Result<(), MultiplayerError> {
+    match context.incoming_tx.try_send(event) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            Err(MultiplayerError::EventQueueFull { producer })
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(
+            MultiplayerError::ChannelClosed("host event channel is closed".into()),
+        ),
+    }
+}
+
+/// A host-authored event must reach the game loop: a full queue is a named
+/// fatal, never a silent drop or a blocked transport thread.
+pub(super) fn publish_host_event(context: &ServerContext, event: NetEvent) {
+    if let Err(error) = try_publish_event(context, event, "host") {
+        fail_server(context, error);
+    }
+}
+
 pub(super) fn fail_server(context: &ServerContext, error: MultiplayerError) {
     if !context.cancellation.swap(true, Ordering::AcqRel) {
+        // Best effort: when the bounded queue is full the cancellation flag
+        // and the shutdown signal are the authority the game loop observes.
         let _ = context
             .incoming_tx
-            .send(NetEvent::Fatal(NetFatal::new(error)));
+            .try_send(NetEvent::Fatal(NetFatal::new(error)));
     }
     let _ = context.shutdown_tx.send(true);
 }
@@ -756,7 +783,7 @@ pub struct ServerConfig {
 /// Not serde: these are live channel ends and shared slots, not data.
 pub struct ServerChannels {
     /// Events the server publishes to the game loop.
-    pub incoming_tx: Sender<NetEvent>,
+    pub incoming_tx: NetEventSender,
     /// Messages the game loop queues for broadcast.
     pub outgoing_rx: Receiver<NetOutbound>,
     /// The game loop's current simulation frame.
@@ -1045,11 +1072,11 @@ pub(super) async fn run_mission_runtime(
                 context.cancellation.store(true, Ordering::Release);
                 let _ = context
                     .incoming_tx
-                    .send(NetEvent::Fatal(NetFatal::new(error)));
+                    .try_send(NetEvent::Fatal(NetFatal::new(error)));
             }
             Err(error) => {
                 context.cancellation.store(true, Ordering::Release);
-                let _ = context.incoming_tx.send(NetEvent::Fatal(NetFatal::new(
+                let _ = context.incoming_tx.try_send(NetEvent::Fatal(NetFatal::new(
                     MultiplayerError::transport("multiplayer server outgoing pump failed", error),
                 )));
             }
@@ -1079,7 +1106,7 @@ pub(super) fn publish_connect_seats(context: &ServerContext, seats: Vec<(u8, Str
     for (seat, nickname) in seats {
         let now = context.frame_cursor.load(Ordering::Relaxed);
         let target = now.saturating_add(INPUT_DELAY_FRAMES);
-        broadcast_input(
+        if let Err(error) = broadcast_input(
             context,
             now,
             now,
@@ -1091,7 +1118,10 @@ pub(super) fn publish_connect_seats(context: &ServerContext, seats: Vec<(u8, Str
                     nickname,
                 },
             ),
-        );
+        ) {
+            fail_server(context, error);
+            return;
+        }
     }
 }
 
@@ -1588,7 +1618,9 @@ pub(super) fn release_peer_session(
                 player_id: assigned_seat,
             },
         );
-        broadcast_input(context, now, now, target, inp);
+        if let Err(error) = broadcast_input(context, now, now, target, inp) {
+            fail_server(context, error);
+        }
     }
 }
 
@@ -1884,7 +1916,6 @@ pub(super) fn apply_authenticated_peer_message(
     message: NetMsg,
 ) -> Result<(), MultiplayerError> {
     let remote = |message: String| MultiplayerError::RemoteProtocol(message.into());
-    let closed = |message: &'static str| MultiplayerError::ChannelClosed(message.into());
     validate_server_gameplay_wire_msg(&message)?;
     match message {
         NetMsg::Latency {
@@ -1892,7 +1923,7 @@ pub(super) fn apply_authenticated_peer_message(
         } => super::server_dispatch::route_latency(context, seat, to, nonce, reply)?,
         NetMsg::ChatSend { text } => {
             let nickname = context.peers.lock().sessions.nickname(seat).to_owned();
-            super::server_dispatch::broadcast_chat(context, nickname, text)?;
+            super::server_dispatch::broadcast_chat(context, nickname, text, "peer")?;
         }
         NetMsg::Cursor { state, .. } => {
             // The authenticated seat wins: a client cannot claim another seat.
@@ -1941,7 +1972,7 @@ pub(super) fn apply_authenticated_peer_message(
                 );
             }
             let inp = PlayerInput::new(seat, command);
-            broadcast_input(context, now, scheduled_origin, target, inp);
+            broadcast_input(context, now, scheduled_origin, target, inp)?;
         }
         NetMsg::Note(s) => {
             tracing::info!(?seat, note = %s, "peer note");
@@ -1952,13 +1983,14 @@ pub(super) fn apply_authenticated_peer_message(
                     "peer {seat:?} submitted a modal proposal for another session"
                 )));
             }
-            context
-                .incoming_tx
-                .send(NetEvent::ModalProposal {
+            try_publish_event(
+                context,
+                NetEvent::ModalProposal {
                     from: seat,
                     proposal,
-                })
-                .map_err(|_| closed("host modal proposal channel is closed"))?;
+                },
+                "peer",
+            )?;
         }
         NetMsg::ModalDecision { .. } => {
             return Err(remote(format!(
@@ -1968,10 +2000,7 @@ pub(super) fn apply_authenticated_peer_message(
         NetMsg::CoopPauseAck(ack) => {
             // The seat comes from the authenticated session, never the frame:
             // a peer cannot acknowledge on behalf of another player.
-            context
-                .incoming_tx
-                .send(NetEvent::CoopPauseAck { seat, ack })
-                .map_err(|_| closed("host coop-pause acknowledgement channel is closed"))?;
+            try_publish_event(context, NetEvent::CoopPauseAck { seat, ack }, "peer")?;
         }
         NetMsg::ReadyToSim { frame } => {
             let begin = {

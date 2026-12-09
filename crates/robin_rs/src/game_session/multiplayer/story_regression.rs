@@ -11,6 +11,7 @@ use crate::game_session::session_policy::{ModalBatchState, take_next_scripted_ba
 use crate::host::{Host, HostTransport};
 use crate::ingame_menu::modal_net::{ModalDismissalGate, ModalNet};
 use crate::multiplayer::NetChannels;
+use crate::multiplayer::NetEventSender;
 use crate::rewind::RewindBuffer;
 use robin_engine::engine::{HostEffects, LevelAssets};
 use robin_engine::engine_manager::EngineManager;
@@ -29,7 +30,7 @@ struct Peer {
     manager: EngineManager,
     assets: Arc<LevelAssets>,
     timeline: TimelineRuntime,
-    incoming: mpsc::Sender<NetEvent>,
+    incoming: NetEventSender,
     outgoing: mpsc::Receiver<NetOutbound>,
     batch: Option<ModalBatchState<ModalKind>>,
     visible: Option<(ModalInstanceId, ModalKind)>,

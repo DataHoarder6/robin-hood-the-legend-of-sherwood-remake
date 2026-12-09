@@ -112,7 +112,8 @@ fn host_stream_close(commit_transition: bool) {
         .recv_timeout(Duration::from_secs(30))
         .expect("fake host address");
 
-    let (client_in_tx, client_in_rx) = std::sync::mpsc::channel();
+    let (client_in_tx, client_in_rx) =
+        std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
     let (_client_out_tx, client_out_rx) = std::sync::mpsc::channel();
     let mut client = super::connect_client_with_key(
         iroh::SecretKey::generate(),
@@ -167,7 +168,7 @@ fn client_gameplay_wire_msg(outgoing: NetOutbound) -> Result<NetMsg, Multiplayer
 
 #[test]
 fn begin_sim_requires_a_live_local_receiver() {
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
     drop(rx);
     assert!(
         handle(&tx, begin_sim())
@@ -198,7 +199,8 @@ fn offer() -> robin_engine::multiplayer::DistributedModOffer {
 
 #[test]
 fn native_gameplay_rejects_late_content_and_opening_messages() {
-    let (incoming_tx, incoming_rx) = std::sync::mpsc::channel();
+    let (incoming_tx, incoming_rx) =
+        std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
     assert!(
         handle(&incoming_tx, NetMsg::ContentOffer { offer: offer() })
             .unwrap_err()
@@ -356,7 +358,8 @@ fn reconnect_rejects_identity_change_and_adopts_host_context() {
 
 #[test]
 fn host_reconnect_directive_ends_the_complete_client_session() {
-    let (incoming_tx, _incoming_rx) = std::sync::mpsc::channel();
+    let (incoming_tx, _incoming_rx) =
+        std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
     let error = handle(
         &incoming_tx,
         NetMsg::ReconnectRequired {
@@ -391,7 +394,8 @@ fn reconnect_discards_commands_queued_for_abandoned_session() {
 
 #[test]
 fn client_transition_events_preserve_exact_prepare_bytes_and_commit_id() {
-    let (incoming_tx, incoming_rx) = std::sync::mpsc::channel();
+    let (incoming_tx, incoming_rx) =
+        std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
     let id = robin_engine::multiplayer::SnapshotTransitionId {
         session_id: robin_engine::multiplayer::MultiplayerSessionId([5; 32]),
         sequence: 9,

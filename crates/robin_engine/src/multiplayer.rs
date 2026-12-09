@@ -24,7 +24,7 @@ use crate::engine::Engine;
 use crate::player_command::{DialogResult, ModalKind, PlayerCommand, PlayerId, PlayerInput};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 
 /// Cross-thread snapshot of the local game loop's current sim frame.
@@ -338,6 +338,18 @@ pub const MAX_REJECT_REASON_BYTES: usize = 1024;
 pub const MAX_SNAPSHOT_FRAME_BYTES: usize = 128 * 1024 * 1024;
 /// Events a nested modal loop may defer back to the main drain.
 pub const MAX_DEFERRED_EVENTS: usize = 256;
+/// Events the transport may queue for the game loop before the producer must
+/// apply its policy. Worst-case peer-driven bytes: this x the largest
+/// client-to-server frame class.
+pub const MAX_INCOMING_EVENTS: usize = 256;
+/// Commands the game loop may queue for the transport bridge.
+pub const MAX_OUTGOING_COMMANDS: usize = 128;
+
+/// The transport end of the event channel. Bounded: a producer that finds it
+/// full applies its policy instead of growing the host's memory.
+pub type NetEventSender = SyncSender<NetEvent>;
+/// The transport end of the command channel.
+pub type NetOutboundSender = SyncSender<NetOutbound>;
 
 /// A deferral batch larger than the remaining deferred-queue capacity. The
 /// batch is refused whole, so no event is silently lost.
@@ -907,7 +919,7 @@ pub fn seat_in_mask(mask: u32, seat: PlayerId) -> bool {
 
 /// Channel pair + frame cursor held by the [`crate::engine_manager::EngineManager`].
 pub struct NetChannels {
-    pub outgoing: Sender<NetOutbound>,
+    pub outgoing: NetOutboundSender,
     pub incoming: Receiver<NetEvent>,
     pub deferred_events: Arc<Mutex<std::collections::VecDeque<NetEvent>>>,
     pub frame_cursor: FrameCursor,
@@ -933,13 +945,13 @@ impl NetChannels {
     /// transport thread keeps the latter four.
     pub fn new() -> (
         Self,
-        Sender<NetEvent>,
+        NetEventSender,
         Receiver<NetOutbound>,
         FrameCursor,
         InitialSnapshot,
     ) {
-        let (out_tx, out_rx) = channel::<NetOutbound>();
-        let (in_tx, in_rx) = channel::<NetEvent>();
+        let (out_tx, out_rx) = sync_channel::<NetOutbound>(MAX_OUTGOING_COMMANDS);
+        let (in_tx, in_rx) = sync_channel::<NetEvent>(MAX_INCOMING_EVENTS);
         let cursor = new_frame_cursor();
         let snapshot = Arc::new(std::sync::Mutex::new(None));
         let deferred_events = Arc::new(Mutex::new(std::collections::VecDeque::new()));
@@ -1019,13 +1031,20 @@ impl NetChannels {
             Some((frame, engine.encode_native_snapshot()));
     }
 
-    /// Required commands must reach the worker. A closed worker is not an idle
-    /// connection and callers must propagate or explicitly report this failure.
+    /// Required commands must reach the worker. A closed or full worker is not
+    /// an idle connection and callers must propagate or explicitly report this
+    /// failure.
     fn send_required(&self, command: NetOutbound) -> Result<(), String> {
-        self.outgoing.send(command).map_err(|_| {
-            self.command_worker_closed.store(true, Ordering::Release);
-            "multiplayer transport worker is closed".to_string()
-        })
+        match self.outgoing.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                Err("multiplayer transport command queue is full".to_string())
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.command_worker_closed.store(true, Ordering::Release);
+                Err("multiplayer transport worker is closed".to_string())
+            }
+        }
     }
 
     /// Cache an authoritative host snapshot and push it to peers
@@ -1211,13 +1230,13 @@ impl NetChannels {
         reason: String,
     ) -> Result<(), String> {
         self.outgoing
-            .send(NetOutbound::ReconnectForSnapshot { player_id, reason })
+            .try_send(NetOutbound::ReconnectForSnapshot { player_id, reason })
             .map_err(|_| "multiplayer snapshot reconnect channel is closed".to_string())
     }
 
     pub fn reconnect_all_for_snapshot(&self, reason: String) -> Result<(), String> {
         self.outgoing
-            .send(NetOutbound::ReconnectAllForSnapshot { reason })
+            .try_send(NetOutbound::ReconnectAllForSnapshot { reason })
             .map_err(|_| "multiplayer snapshot reconnect channel is closed".to_string())
     }
 
@@ -1239,7 +1258,7 @@ impl NetChannels {
             sequence,
         };
         self.outgoing
-            .send(NetOutbound::BeginSnapshotTransition {
+            .try_send(NetOutbound::BeginSnapshotTransition {
                 id,
                 payload: SnapshotTransitionPayload::Save {
                     mission_id,
@@ -1266,7 +1285,7 @@ impl NetChannels {
             sequence,
         };
         self.outgoing
-            .send(NetOutbound::BeginSnapshotTransition {
+            .try_send(NetOutbound::BeginSnapshotTransition {
                 id,
                 payload: SnapshotTransitionPayload::CampaignExit {
                     exit_code,
@@ -1279,7 +1298,7 @@ impl NetChannels {
 
     pub fn acknowledge_snapshot_transition(&self, id: SnapshotTransitionId) -> Result<(), String> {
         self.outgoing
-            .send(NetOutbound::SnapshotTransitionReady { id })
+            .try_send(NetOutbound::SnapshotTransitionReady { id })
             .map_err(|_| "multiplayer snapshot transition channel is closed".to_string())
     }
 }
@@ -1565,6 +1584,76 @@ mod tests {
         assert!(matches!(
             channels.try_recv_event(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn incoming_event_queue_is_bounded_and_reports_full() {
+        use super::*;
+        let (channels, incoming, _outgoing, _, _) = NetChannels::new();
+        for index in 0..MAX_INCOMING_EVENTS {
+            incoming
+                .try_send(NetEvent::Note(index.to_string()))
+                .unwrap();
+        }
+        assert!(matches!(
+            incoming.try_send(NetEvent::Note("overflow".into())),
+            Err(std::sync::mpsc::TrySendError::Full(_))
+        ));
+        // A drained slot admits the next event and FIFO order is preserved.
+        assert!(matches!(channels.try_recv_event(), Ok(NetEvent::Note(note)) if note == "0"));
+        incoming
+            .try_send(NetEvent::Note("after drain".into()))
+            .unwrap();
+        for index in 1..MAX_INCOMING_EVENTS {
+            assert!(
+                matches!(channels.try_recv_event(), Ok(NetEvent::Note(note)) if note == index.to_string())
+            );
+        }
+        assert!(
+            matches!(channels.try_recv_event(), Ok(NetEvent::Note(note)) if note == "after drain")
+        );
+    }
+
+    #[test]
+    fn outgoing_command_queue_is_bounded_and_reports_full() {
+        use super::*;
+        let (channels, _incoming, outgoing, _, _) = NetChannels::new();
+        for index in 0..MAX_OUTGOING_COMMANDS {
+            channels
+                .outgoing
+                .try_send(NetOutbound::ReconnectAllForSnapshot {
+                    reason: index.to_string(),
+                })
+                .unwrap();
+        }
+        assert!(matches!(
+            channels
+                .outgoing
+                .try_send(NetOutbound::ReconnectAllForSnapshot {
+                    reason: "overflow".into()
+                }),
+            Err(std::sync::mpsc::TrySendError::Full(_))
+        ));
+        assert!(matches!(
+            outgoing.try_recv(),
+            Ok(NetOutbound::ReconnectAllForSnapshot { reason }) if reason == "0"
+        ));
+        channels
+            .outgoing
+            .try_send(NetOutbound::ReconnectAllForSnapshot {
+                reason: "after drain".into(),
+            })
+            .unwrap();
+        for index in 1..MAX_OUTGOING_COMMANDS {
+            assert!(matches!(
+                outgoing.try_recv(),
+                Ok(NetOutbound::ReconnectAllForSnapshot { reason }) if reason == index.to_string()
+            ));
+        }
+        assert!(matches!(
+            outgoing.try_recv(),
+            Ok(NetOutbound::ReconnectAllForSnapshot { reason }) if reason == "after drain"
         ));
     }
 

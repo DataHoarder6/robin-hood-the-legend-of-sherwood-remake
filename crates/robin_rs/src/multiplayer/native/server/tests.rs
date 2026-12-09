@@ -11,7 +11,7 @@ use robin_engine::multiplayer::{NetEvent, NetMsg, NetOutbound};
 use robin_engine::player_command::PlayerId;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU32;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, channel, sync_channel};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::unbounded_channel;
@@ -26,8 +26,14 @@ fn writer_pair() -> (
 }
 
 fn dispatch_test_context() -> (super::ServerContext, Receiver<NetEvent>) {
+    dispatch_test_context_with_incoming(robin_engine::multiplayer::MAX_INCOMING_EVENTS)
+}
+
+fn dispatch_test_context_with_incoming(
+    incoming_capacity: usize,
+) -> (super::ServerContext, Receiver<NetEvent>) {
     let campaign = super::MultiplayerCampaignSession::default();
-    let (incoming_tx, incoming_rx) = channel();
+    let (incoming_tx, incoming_rx) = sync_channel(incoming_capacity);
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let context = super::ServerContext {
         host_left: super::AtomicBool::new(false),
@@ -1649,7 +1655,7 @@ fn authenticated_owner_reclaims_and_replaces_only_its_original_seat() {
 
 #[test]
 fn real_iroh_seat_connects_and_ready_begins_gameplay() {
-    let (server_in_tx, server_in_rx) = channel();
+    let (server_in_tx, server_in_rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
     let (server_out_tx, server_out_rx) = channel();
     let mut server = start_server_with_key(
         iroh::SecretKey::generate(),
@@ -1673,7 +1679,7 @@ fn real_iroh_seat_connects_and_ready_begins_gameplay() {
         None,
     )
     .expect("start real iroh host");
-    let (client_in_tx, client_in_rx) = channel();
+    let (client_in_tx, client_in_rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
     let (client_out_tx, client_out_rx) = channel();
     let mut client = connect_client_with_key(
         iroh::SecretKey::generate(),
@@ -1722,7 +1728,7 @@ fn real_iroh_seat_connects_and_ready_begins_gameplay() {
 
 #[test]
 fn five_player_coop_routes_chat_and_peer_latency() {
-    let (server_in_tx, server_in_rx) = channel();
+    let (server_in_tx, server_in_rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
     let (_server_out_tx, server_out_rx) = channel();
     let mut config = robin_engine::engine::SimConfig::default();
     config.coop.players = 5;
@@ -1749,7 +1755,7 @@ fn five_player_coop_routes_chat_and_peer_latency() {
     .expect("start five player host");
     let mut clients = Vec::new();
     for seat in 1..5 {
-        let (incoming, rx) = channel();
+        let (incoming, rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
         let (tx, outgoing) = channel();
         let client = connect_client_with_key(
             iroh::SecretKey::generate(),
@@ -2232,7 +2238,7 @@ fn campaign_endpoint_survives_mission_rotation_and_frozen_addr_reconnects() {
     let campaign = super::MultiplayerCampaignSession::default();
     let key = iroh::SecretKey::from_bytes(&[9; 32]);
 
-    let (first_in_tx, _first_in_rx) = channel();
+    let (first_in_tx, _first_in_rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
     let (_first_out_tx, first_out_rx) = channel();
     let mut first = super::start_server_inner(
         &campaign,
@@ -2265,7 +2271,8 @@ fn campaign_endpoint_survives_mission_rotation_and_frozen_addr_reconnects() {
     first.shutdown();
     drop(first);
 
-    let (_second_in_tx, _second_in_rx) = channel();
+    let (_second_in_tx, _second_in_rx) =
+        sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
     let (second_out_tx, second_out_rx) = channel();
     let mut second = super::start_server_inner(
         &campaign,
@@ -2294,7 +2301,7 @@ fn campaign_endpoint_survives_mission_rotation_and_frozen_addr_reconnects() {
 
     // The joiner dials the address it froze at mission 1 and is admitted to
     // mission 2's dispatch under its durable owner key.
-    let (client_in_tx, client_in_rx) = channel();
+    let (client_in_tx, client_in_rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
     let (_client_out_tx, client_out_rx) = channel();
     let mut client = connect_client_with_key(
         iroh::SecretKey::from_bytes(&[5; 32]),
@@ -2577,6 +2584,7 @@ fn recoverable_overflow_forces_that_peer_to_reconnect() {
     let (slow, _slow_wire) = ready_seat(&context, 1);
     let (fast, mut fast_wire) = ready_seat(&context, 2);
     let input = || super::PlayerInput::new(PlayerId::HOST, super::PlayerCommand::Noop);
+    let mut seen = 0;
     for _ in 0..=PEER_WRITER_QUEUE_FRAMES {
         super::server_dispatch::broadcast_input(
             &context,
@@ -2584,9 +2592,16 @@ fn recoverable_overflow_forces_that_peer_to_reconnect() {
             10,
             10 + super::INPUT_DELAY_FRAMES,
             input(),
-        );
-        while fast_wire.try_recv().is_ok() {}
+        )
+        .unwrap();
+        while fast_wire.try_recv().is_ok() {
+            seen += 1;
+        }
+        // The host echo shares the bounded event queue; keep it drained so the
+        // test measures the peer writer bound, not the event bound.
+        while events.try_recv().is_ok() {}
     }
+    assert_eq!(seen, PEER_WRITER_QUEUE_FRAMES + 1);
     assert!(
         context.peers.lock().sessions.sender(&slow.seat).is_none(),
         "a full recoverable queue forces that peer to reconnect"
@@ -2598,6 +2613,53 @@ fn recoverable_overflow_forces_that_peer_to_reconnect() {
             .try_iter()
             .all(|event| !matches!(event, NetEvent::Fatal(_)))
     );
+}
+
+#[test]
+fn incoming_overflow_ends_the_peer_that_caused_it() {
+    let (context, events) = dispatch_test_context_with_incoming(1);
+    let (claim, _wire) = ready_seat(&context, 1);
+    super::publish_host_event(&context, NetEvent::Note("host".into()));
+    let error = dispatch(
+        &context,
+        claim.seat,
+        claim.generation,
+        NetMsg::ModalProposal(robin_engine::multiplayer::ModalProposal {
+            instance: robin_engine::multiplayer::ModalInstanceId {
+                session_id: context.session_id,
+                opened_frame: 0,
+                occurrence: 1,
+            },
+            kind: robin_engine::player_command::ModalKind::PopupText { text_id: 1 },
+            result: robin_engine::player_command::DialogResult::Completed,
+            requested_frame: 0,
+        }),
+        0,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        super::PeerDispatchFailure::Protocol(MultiplayerError::EventQueueFull { .. })
+    ));
+    assert!(!context.cancellation.load(super::Ordering::Acquire));
+    // The host's own event was not displaced by the peer's refused one.
+    assert!(matches!(
+        events.try_recv(),
+        Ok(NetEvent::Note(note)) if note == "host"
+    ));
+}
+
+#[test]
+fn host_event_overflow_is_a_named_fatal() {
+    let (context, _events) = dispatch_test_context_with_incoming(1);
+    let mut shutdown = context.shutdown_tx.subscribe();
+    context
+        .incoming_tx
+        .try_send(NetEvent::Note("fill".into()))
+        .unwrap();
+    super::server_dispatch::announce_begin_sim(&context, Some((10, 0, Vec::new())));
+    assert!(context.cancellation.load(super::Ordering::Acquire));
+    assert!(*shutdown.borrow_and_update());
 }
 
 #[test]

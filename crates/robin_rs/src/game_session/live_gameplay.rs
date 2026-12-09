@@ -154,7 +154,7 @@ fn toggle_coop_pause(context: &mut LiveGameplayContext<'_>) {
         }
         if let Err(error) =
             net.outgoing
-                .send(robin_engine::multiplayer::NetOutbound::CoopPauseDecision(
+                .try_send(robin_engine::multiplayer::NetOutbound::CoopPauseDecision(
                     decision,
                 ))
         {

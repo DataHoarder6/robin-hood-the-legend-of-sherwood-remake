@@ -40,7 +40,7 @@ use super::identity::{
 };
 use super::{
     FrameCursor, INPUT_DELAY_FRAMES, InboundFramePolicy, InitialSnapshot, MultiplayerError,
-    MultiplayerSessionId, NET_PROTOCOL_VERSION, NetEvent, NetMsg, NetOutbound,
+    MultiplayerSessionId, NET_PROTOCOL_VERSION, NetEvent, NetEventSender, NetMsg, NetOutbound,
 };
 use crate::distributed_mod::{
     DistributedModPackage, ValidatedDistributedMod, make_distributed_mod_offer,
@@ -58,7 +58,7 @@ use robin_engine::player_command::{PlayerCommand, PlayerId, PlayerInput};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};

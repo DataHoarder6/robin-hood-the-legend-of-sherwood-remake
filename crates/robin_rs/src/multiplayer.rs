@@ -14,10 +14,10 @@ pub use clock::{ClockError, current_epoch_ms};
 pub use error::{MessageError, MultiplayerError, PeerLimit, SharedError};
 use robin_engine::multiplayer::NetChannels as EngineNetChannels;
 pub(crate) use robin_engine::multiplayer::{
-    FrameCursor, InitialSnapshot, NetEvent, NetOutbound, STATE_HASH_INTERVAL,
+    FrameCursor, InitialSnapshot, NetEvent, NetEventSender, NetOutbound, STATE_HASH_INTERVAL,
 };
 use std::ops::Deref;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 
 pub mod content_identity;
 
@@ -55,7 +55,7 @@ impl NetChannels {
     /// bundle to the game loop.
     pub fn new() -> (
         Self,
-        Sender<NetEvent>,
+        NetEventSender,
         Receiver<NetOutbound>,
         FrameCursor,
         InitialSnapshot,
@@ -138,7 +138,7 @@ mod tests {
     };
     use robin_engine::multiplayer::new_frame_cursor;
     use robin_engine::player_command::{PlayerCommand, PlayerId, PlayerInput};
-    use std::sync::mpsc::channel;
+    use std::sync::mpsc::{channel, sync_channel};
     use std::time::Duration;
 
     fn start_owned_server() -> (NetChannels, String) {
@@ -216,7 +216,8 @@ mod tests {
     #[test]
     fn server_client_input_roundtrip() {
         // Server side.
-        let (server_in_tx, server_in_rx) = channel::<NetEvent>();
+        let (server_in_tx, server_in_rx) =
+            sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
         let (server_out_tx, server_out_rx) = channel::<NetOutbound>();
         let server_cursor = new_frame_cursor();
         let server_snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -248,7 +249,8 @@ mod tests {
         let addr = _server.connect_string();
 
         // Client side.
-        let (client_in_tx, client_in_rx) = channel::<NetEvent>();
+        let (client_in_tx, client_in_rx) =
+            sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
         let (client_out_tx, client_out_rx) = channel::<NetOutbound>();
         let _client = connect_client(&addr, "alice".into(), client_in_tx, client_out_rx)
             .expect("connect_client");
@@ -350,7 +352,8 @@ mod tests {
         let expected_hash = package.package.manifest.full_mod_sha256;
         let hosted = HostedModContent::from_encoded(encoded.clone()).expect("hosted content");
 
-        let (server_in_tx, server_in_rx) = channel::<NetEvent>();
+        let (server_in_tx, server_in_rx) =
+            sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
         let (_server_out_tx, server_out_rx) = channel::<NetOutbound>();
         let server_key = iroh::SecretKey::generate();
         let server_cursor = new_frame_cursor();
@@ -378,7 +381,8 @@ mod tests {
         .expect("start content server");
 
         let client_key = iroh::SecretKey::generate();
-        let (client_in_tx, client_in_rx) = channel::<NetEvent>();
+        let (client_in_tx, client_in_rx) =
+            sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
         let (client_out_tx, client_out_rx) = channel::<NetOutbound>();
         let mut client = connect_client_with_key(
             client_key.clone(),
@@ -450,7 +454,7 @@ mod tests {
             "content preflight must not allocate or announce a gameplay seat"
         );
 
-        let (join_in_tx, join_in_rx) = channel::<NetEvent>();
+        let (join_in_tx, join_in_rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
         let (join_out_tx, join_out_rx) = channel::<NetOutbound>();
         let join = connect_client_with_key(
             client_key,
@@ -543,7 +547,8 @@ mod tests {
 
     #[test]
     fn server_releases_begin_only_after_snapshot_and_both_ready_messages() {
-        let (server_in_tx, server_in_rx) = channel::<NetEvent>();
+        let (server_in_tx, server_in_rx) =
+            sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
         let (server_out_tx, server_out_rx) = channel::<NetOutbound>();
         let server_cursor = new_frame_cursor();
         let server_snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -568,7 +573,8 @@ mod tests {
             None,
         )
         .expect("start_server");
-        let (client_in_tx, client_in_rx) = channel::<NetEvent>();
+        let (client_in_tx, client_in_rx) =
+            sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
         let (client_out_tx, client_out_rx) = channel::<NetOutbound>();
         let _client = connect_client(
             _server.connect_string(),

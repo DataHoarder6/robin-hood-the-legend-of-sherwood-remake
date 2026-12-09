@@ -4,6 +4,7 @@
 
 use super::runtime::TimelineFrame;
 use crate::host::Host;
+use crate::multiplayer::NetEventSender;
 use crate::rewind::RewindBuffer;
 use robin_engine::engine::{Engine, LevelAssets};
 use robin_engine::engine_manager as engine_manager_api;
@@ -543,7 +544,7 @@ impl NetDrain<'_> {
                 } else if let Some(net) = self.host.transport.net()
                     && let Err(error) =
                         net.outgoing
-                            .send(robin_engine::multiplayer::NetOutbound::Latency {
+                            .try_send(robin_engine::multiplayer::NetOutbound::Latency {
                                 to: from,
                                 nonce,
                                 reply: true,
@@ -888,7 +889,7 @@ impl NetDrain<'_> {
                         .expect("admitted session retains its channels");
                     if let Err(error) =
                         net.outgoing
-                            .send(robin_engine::multiplayer::NetOutbound::CoopPauseAck(
+                            .try_send(robin_engine::multiplayer::NetOutbound::CoopPauseAck(
                                 robin_engine::multiplayer::CoopPauseAck {
                                     decision_id: decision.decision_id,
                                     frame: decision.frame,
@@ -1600,7 +1601,7 @@ pub(super) fn drain_mission_network(
                 "multiplayer: coop-pause barrier expired; evicting and auto-resuming"
             );
             for seat in &evicted {
-                let _ = net.outgoing.send(
+                let _ = net.outgoing.try_send(
                     robin_engine::multiplayer::NetOutbound::ReconnectForSnapshot {
                         player_id: *seat,
                         reason: "cooperative pause barrier expired".into(),
@@ -1611,11 +1612,11 @@ pub(super) fn drain_mission_network(
             // its own gate at this exact frame and broadcasts the same
             // decision to peers, which adopt it via the command stream.
             manager.engine.commit_coop_pause(resume);
-            let _ = net
-                .outgoing
-                .send(robin_engine::multiplayer::NetOutbound::CoopPauseDecision(
-                    resume,
-                ));
+            let _ =
+                net.outgoing
+                    .try_send(robin_engine::multiplayer::NetOutbound::CoopPauseDecision(
+                        resume,
+                    ));
         }
         net.service_modal_session(
             host.transport.local_seat() == robin_engine::player_command::PlayerId::HOST,
@@ -1997,7 +1998,7 @@ mod tests {
         Host,
         EngineManager,
         std::sync::Arc<LevelAssets>,
-        std::sync::mpsc::Sender<NetEvent>,
+        NetEventSender,
         std::sync::mpsc::Receiver<NetOutbound>,
     ) {
         let (engine, assets) = robin_engine::test_support::fresh_engine_sized(1024.0, 768.0);
