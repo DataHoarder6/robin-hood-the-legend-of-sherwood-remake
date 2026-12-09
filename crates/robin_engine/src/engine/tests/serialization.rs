@@ -394,7 +394,7 @@ fn save_roundtrip_drops_display_flags() {
         .get("ai")
         .and_then(|ai| ai.get("global"))
         .expect("engine document has ai.global");
-    for key in ["attribute_display", "speech_display"] {
+    for key in ["attribute_display", "speech_display", "door_rally_points"] {
         assert!(global.get(key).is_none(), "{key} must not be persisted");
     }
     let golden = global
