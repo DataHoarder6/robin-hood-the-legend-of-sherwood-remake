@@ -100,12 +100,65 @@ export async function fetchRuntimeWasm(
   return gzip;
 }
 
+// A network-layer failure (offline, DNS, reset) arrives as a bare TypeError
+// with no HTTP status. One short retry rides out a transient blip; a second
+// failure is named so boot reports the unreachable server, not "Failed to fetch".
+const JSON_RETRY_DELAY_MS = 250;
+
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function buildServerOrigin(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return url;
+  }
+}
+
+async function fetchJsonResponse(
+  url: string,
+  signal: AbortSignal,
+  fetcher: typeof fetch,
+): Promise<Response> {
+  const request = (): Promise<Response> =>
+    withAbort(signal, () => fetcher(url, { cache: "no-cache", signal }));
+  try {
+    return await request();
+  } catch (error) {
+    if (!(error instanceof TypeError) || signal.aborted) throw error;
+  }
+  await delay(JSON_RETRY_DELAY_MS, signal);
+  try {
+    return await request();
+  } catch (error) {
+    if (error instanceof TypeError && !signal.aborted) {
+      throw new Error(`cannot reach the build server at ${buildServerOrigin(url)}`, {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+}
+
 export async function fetchJson<T>(
   url: string,
   signal: AbortSignal,
   fetcher: typeof fetch = fetch,
 ): Promise<T> {
-  const resp = await withAbort(signal, () => fetcher(url, { cache: "no-cache", signal }));
+  const resp = await fetchJsonResponse(url, signal, fetcher);
   requireSuccessfulResponse(resp, url);
   return (await withAbort(signal, () => resp.json())) as T;
 }

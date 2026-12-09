@@ -374,3 +374,40 @@ test("a gzip-only host remains usable and cancellation stops a stalled fallback"
   await assert.rejects(pending, { name: "AbortError" });
   assert.ok(cancelled);
 });
+
+test("a transient network failure retries the JSON request once and then proceeds", async () => {
+  const signal = new AbortController().signal;
+  const calls: string[] = [];
+  const fetcher = async (url: string | URL | Request) => {
+    calls.push(String(url));
+    if (calls.length === 1) throw new TypeError("Failed to fetch");
+    return Response.json({ short: "95ab7b9dbdf2" });
+  };
+  const manifest = await fetchJson<{ short: string }>(
+    "https://builds.example/wasm/latest.json",
+    signal,
+    fetcher,
+  );
+  assert.deepEqual(manifest, { short: "95ab7b9dbdf2" });
+  assert.equal(calls.length, 2);
+});
+
+test("a persistent network failure names the unreachable build server instead of a bare TypeError", async () => {
+  const signal = new AbortController().signal;
+  const failure = new TypeError("Failed to fetch");
+  let calls = 0;
+  const fetcher = async () => {
+    calls += 1;
+    throw failure;
+  };
+  await assert.rejects(
+    fetchJson("https://builds.example/wasm/latest.json", signal, fetcher),
+    (error: Error) => {
+      assert.equal(error instanceof TypeError, false);
+      assert.match(error.message, /cannot reach the build server at https:\/\/builds\.example/u);
+      assert.equal(error.cause, failure);
+      return true;
+    },
+  );
+  assert.equal(calls, 2);
+});
