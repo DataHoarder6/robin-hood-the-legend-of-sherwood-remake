@@ -29,6 +29,29 @@ const REGION_HEAP: u16 = 0x4000;
 const REGION_VOLATILE: u16 = 0x8000;
 const REGION_TEMP: u16 = 0xC000;
 
+/// Bytes in one script primitive (int32 / float32).
+const PRIMITIVE_BYTES: usize = 4;
+
+/// Width of the shared static memory area, in bytes.
+pub(crate) const STATIC_AREA_BYTES: usize = 4096;
+
+/// Maximum activation frames one VM may hold. Frames are heap-allocated and
+/// the interpreter loop is not recursive, so this bounds guest memory rather
+/// than host stack: a runaway recursive script stops with a typed fault
+/// instead of growing the frame stack without limit.
+pub(crate) const MAX_CALL_DEPTH: usize = 1024;
+
+/// Human name of a symbol's memory region, for faults and diagnostics.
+fn region_name(region: u16) -> &'static str {
+    match region {
+        REGION_STATIC => "static",
+        REGION_HEAP => "heap",
+        REGION_VOLATILE => "volatile",
+        REGION_TEMP => "temporary",
+        _ => unreachable!("two high bits only have four values"),
+    }
+}
+
 /// One activation-record's locals + incoming parameters + saved
 /// return address and return value.
 #[derive(
@@ -65,6 +88,32 @@ fn valid_param_offset(offset: i32, parameter_bytes: usize) -> Option<usize> {
     (end <= parameter_bytes).then_some(offset)
 }
 
+/// A guest-input fault detected while executing bytecode.
+///
+/// Every variant stops the VM with [`StopReason::Fault`]; none of them may
+/// panic the host. The fault is part of the VM state contract, so callers can
+/// match it instead of parsing a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VmFault {
+    /// A symbol's 4-byte primitive reaches past the end of its memory region.
+    #[error(
+        "{region} symbol {symbol:#06x} at offset {offset} needs 4 bytes, \
+         but the region is {region_len} bytes"
+    )]
+    SymbolOutOfRange {
+        symbol: Symbol,
+        region: &'static str,
+        offset: usize,
+        region_len: usize,
+    },
+    /// Integer division by zero has no defined result.
+    #[error("integer division by zero")]
+    DivisionByZero,
+    /// The script call stack reached [`MAX_CALL_DEPTH`].
+    #[error("script call depth limit ({limit}) exceeded")]
+    CallDepthExceeded { limit: usize },
+}
+
 /// Execution result when the interpreter stops.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StopReason {
@@ -78,6 +127,10 @@ pub enum StopReason {
     Unimplemented(&'static str),
     /// `Empty` opcode — treated as fatal.
     HitEmpty,
+    /// Guest bytecode faulted: a symbol left its region, an integer
+    /// division had a zero divisor, or calls exceeded the depth cap.
+    /// The frame cannot continue; the driver must stop dispatching it.
+    Fault(VmFault),
     /// Hit the step-limit guard.
     StepLimit,
     /// A native called by `NativeCall` requested a nested-script call
@@ -448,7 +501,7 @@ pub(crate) fn shared_zero_static_area() -> std::sync::Arc<Vec<u8>> {
     static EMPTY_STATIC_AREA: std::sync::OnceLock<std::sync::Arc<Vec<u8>>> =
         std::sync::OnceLock::new();
     EMPTY_STATIC_AREA
-        .get_or_init(|| std::sync::Arc::new(vec![0; 4096]))
+        .get_or_init(|| std::sync::Arc::new(vec![0; STATIC_AREA_BYTES]))
         .clone()
 }
 
@@ -531,28 +584,62 @@ impl Vm {
         }
     }
 
-    fn read_i32(&self, sym: Symbol) -> i32 {
+    /// Reject a symbol whose 4-byte primitive would leave its region.
+    fn require_primitive(
+        sym: Symbol,
+        region: u16,
+        offset: usize,
+        region_len: usize,
+    ) -> Result<(), VmFault> {
+        if offset + PRIMITIVE_BYTES > region_len {
+            return Err(VmFault::SymbolOutOfRange {
+                symbol: sym,
+                region: region_name(region),
+                offset,
+                region_len,
+            });
+        }
+        Ok(())
+    }
+
+    fn read_i32(&self, sym: Symbol) -> Result<i32, VmFault> {
         let (region, off) = Self::region_offset(sym);
         let b = self.bytes(region);
-        i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+        Self::require_primitive(sym, region, off, b.len())?;
+        Ok(i32::from_le_bytes([
+            b[off],
+            b[off + 1],
+            b[off + 2],
+            b[off + 3],
+        ]))
     }
 
-    fn read_f32(&self, sym: Symbol) -> f32 {
+    fn read_f32(&self, sym: Symbol) -> Result<f32, VmFault> {
         let (region, off) = Self::region_offset(sym);
         let b = self.bytes(region);
-        f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+        Self::require_primitive(sym, region, off, b.len())?;
+        Ok(f32::from_le_bytes([
+            b[off],
+            b[off + 1],
+            b[off + 2],
+            b[off + 3],
+        ]))
     }
 
-    fn write_i32(&mut self, sym: Symbol, v: i32) {
+    fn write_i32(&mut self, sym: Symbol, v: i32) -> Result<(), VmFault> {
         let (region, off) = Self::region_offset(sym);
-        let bytes = self.bytes_mut(region);
-        bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let region_len = self.bytes(region).len();
+        Self::require_primitive(sym, region, off, region_len)?;
+        self.bytes_mut(region)[off..off + PRIMITIVE_BYTES].copy_from_slice(&v.to_le_bytes());
+        Ok(())
     }
 
-    fn write_f32(&mut self, sym: Symbol, v: f32) {
+    fn write_f32(&mut self, sym: Symbol, v: f32) -> Result<(), VmFault> {
         let (region, off) = Self::region_offset(sym);
-        let bytes = self.bytes_mut(region);
-        bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let region_len = self.bytes(region).len();
+        Self::require_primitive(sym, region, off, region_len)?;
+        self.bytes_mut(region)[off..off + PRIMITIVE_BYTES].copy_from_slice(&v.to_le_bytes());
+        Ok(())
     }
 
     /// Execute instructions starting at `self.ip` until a Return, Empty,
@@ -619,14 +706,28 @@ impl Vm {
 
     /// Execute one instruction, optionally dispatching native calls to
     /// the supplied host.
+    ///
+    /// Guest-input faults stop the frame as [`StopReason::Fault`]; the host
+    /// is never asked to continue a frame the VM has already rejected.
     pub fn step_with_host(
         &mut self,
         ins: Instruction,
         host: Option<&mut dyn HostFunctions>,
     ) -> Option<StopReason> {
+        match self.step_checked(ins, host) {
+            Ok(stop) => stop,
+            Err(fault) => Some(StopReason::Fault(fault)),
+        }
+    }
+
+    fn step_checked(
+        &mut self,
+        ins: Instruction,
+        host: Option<&mut dyn HostFunctions>,
+    ) -> Result<Option<StopReason>, VmFault> {
         use Instruction::*;
         match ins {
-            Empty => return Some(StopReason::HitEmpty),
+            Empty => return Ok(Some(StopReason::HitEmpty)),
             Nop => self.ip += 1,
             EndFunction => {
                 // EndFunction logs an error but still increments IP;
@@ -636,17 +737,17 @@ impl Vm {
             Return => {
                 if self.frames.len() == 1 {
                     // Bottom frame: control returns to the host.
-                    return Some(StopReason::Returned);
+                    return Ok(Some(StopReason::Returned));
                 }
                 let ret_addr = self.current_frame().return_address;
                 self.frames.pop();
                 self.ip = ret_addr;
             }
             ReturnVal { sym } => {
-                let value = self.read_i32(sym);
+                let value = self.read_i32(sym)?;
                 if self.frames.len() == 1 {
                     self.return_value = value;
-                    return Some(StopReason::ReturnedValue(value));
+                    return Ok(Some(StopReason::ReturnedValue(value)));
                 }
                 // Write the return value onto the caller's frame
                 // (the one below us) before popping.
@@ -685,14 +786,14 @@ impl Vm {
             // --- control flow ---
             Goto { addr } => self.ip = addr,
             IfZeroGoto { sym, addr } => {
-                if self.read_i32(sym) == 0 {
+                if self.read_i32(sym)? == 0 {
                     self.ip = addr
                 } else {
                     self.ip += 1
                 };
             }
             IfNotZeroGoto { sym, addr } => {
-                if self.read_i32(sym) != 0 {
+                if self.read_i32(sym)? != 0 {
                     self.ip = addr
                 } else {
                     self.ip += 1
@@ -701,56 +802,61 @@ impl Vm {
 
             // --- moves / constants ---
             Aff0Integer { dst, src } => {
-                let v = self.read_i32(src);
-                self.write_i32(dst, v);
+                let v = self.read_i32(src)?;
+                self.write_i32(dst, v)?;
                 self.ip += 1;
             }
             Aff0Float { dst, src } => {
-                let v = self.read_f32(src);
-                self.write_f32(dst, v);
+                let v = self.read_f32(src)?;
+                self.write_f32(dst, v)?;
                 self.ip += 1;
             }
             Aff0IConstant { dst, constant } => {
-                self.write_i32(dst, constant);
+                self.write_i32(dst, constant)?;
                 self.ip += 1;
             }
             Aff0FConstant { dst, constant } => {
-                self.write_f32(dst, constant);
+                self.write_f32(dst, constant)?;
                 self.ip += 1;
             }
 
             // --- unary ---
             Aff1CastToInt { dst, src } => {
-                let v = self.read_f32(src) as i32;
-                self.write_i32(dst, v);
+                let v = self.read_f32(src)? as i32;
+                self.write_i32(dst, v)?;
                 self.ip += 1;
             }
             Aff1CastToFloat { dst, src } => {
-                let v = self.read_i32(src) as f32;
-                self.write_f32(dst, v);
+                let v = self.read_i32(src)? as f32;
+                self.write_f32(dst, v)?;
                 self.ip += 1;
             }
             Aff1IMinus { dst, src } => {
-                let v = self.read_i32(src).wrapping_neg();
-                self.write_i32(dst, v);
+                let v = self.read_i32(src)?.wrapping_neg();
+                self.write_i32(dst, v)?;
                 self.ip += 1;
             }
             Aff1FMinus { dst, src } => {
-                let v = -self.read_f32(src);
-                self.write_f32(dst, v);
+                let v = -self.read_f32(src)?;
+                self.write_f32(dst, v)?;
                 self.ip += 1;
             }
 
             // --- binary ops ---
-            Binary { op, dst, a, b } => self.step_binary(op, dst, a, b),
+            Binary { op, dst, a, b } => self.step_binary(op, dst, a, b)?,
 
             // --- script-to-script calls ---
             Param { sym } => {
-                let v = self.read_i32(sym);
+                let v = self.read_i32(sym)?;
                 self.outgoing_params.extend_from_slice(&v.to_le_bytes());
                 self.ip += 1;
             }
             Call { addr } => {
+                if self.frames.len() >= MAX_CALL_DEPTH {
+                    return Err(VmFault::CallDepthExceeded {
+                        limit: MAX_CALL_DEPTH,
+                    });
+                }
                 // Transfer outgoing staging into the new frame's incoming
                 // params; start a fresh empty staging for the callee's
                 // own outgoing calls.
@@ -766,38 +872,38 @@ impl Vm {
                 let Some(off) =
                     valid_param_offset(param_offset, self.current_frame().parameters.len())
                 else {
-                    return Some(StopReason::HitEmpty);
+                    return Ok(Some(StopReason::HitEmpty));
                 };
                 let bytes = &self.current_frame().parameters[off..off + 4];
                 let v = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                self.write_i32(dst, v);
+                self.write_i32(dst, v)?;
                 self.ip += 1;
             }
             Aff1SetParam { dst_offset, src } => {
-                let v = self.read_i32(src);
+                let v = self.read_i32(src)?;
                 let Some(off) =
                     valid_param_offset(dst_offset, self.current_frame().parameters.len())
                 else {
-                    return Some(StopReason::HitEmpty);
+                    return Ok(Some(StopReason::HitEmpty));
                 };
                 self.current_frame_mut().parameters[off..off + 4].copy_from_slice(&v.to_le_bytes());
                 self.ip += 1;
             }
             Aff1GetReturn { sym } => {
                 let v = self.current_frame().return_value;
-                self.write_i32(sym, v);
+                self.write_i32(sym, v)?;
                 self.ip += 1;
             }
 
             // --- native calls ---
             NativeParam { sym } => {
-                let v = self.read_i32(sym);
+                let v = self.read_i32(sym)?;
                 self.native_stack.push_i32(v);
                 self.ip += 1;
             }
             NativeCall { index } => {
                 let Some(host) = host else {
-                    return Some(StopReason::Unimplemented("NativeCall"));
+                    return Ok(Some(StopReason::Unimplemented("NativeCall")));
                 };
                 let outcome = host.call(index, &mut self.native_stack);
                 // Always advance IP past the NativeCall before yielding —
@@ -808,136 +914,200 @@ impl Vm {
                 self.ip += 1;
                 match outcome {
                     NativeCallOutcome::Return(value) => self.native_return_value = value,
-                    NativeCallOutcome::Yield(request) => return Some(StopReason::Yield(request)),
+                    NativeCallOutcome::Yield(request) => {
+                        return Ok(Some(StopReason::Yield(request)));
+                    }
                 }
             }
             Aff1NativeGetReturn { sym } => {
                 let v = self.native_return_value;
-                self.write_i32(sym, v);
+                self.write_i32(sym, v)?;
                 self.ip += 1;
             }
         }
-        None
+        Ok(None)
     }
 
-    fn step_binary(&mut self, op: BinaryOp, dst: Symbol, a: Symbol, b: Symbol) {
+    fn step_binary(
+        &mut self,
+        op: BinaryOp,
+        dst: Symbol,
+        a: Symbol,
+        b: Symbol,
+    ) -> Result<(), VmFault> {
         use BinaryOp::*;
         match op {
             // Integer arithmetic. Wrapping semantics
             // (no overflow checks on plain int).
             IAdd => {
-                let r = self.read_i32(a).wrapping_add(self.read_i32(b));
-                self.write_i32(dst, r);
+                let r = self.read_i32(a)?.wrapping_add(self.read_i32(b)?);
+                self.write_i32(dst, r)?;
             }
             ISub => {
-                let r = self.read_i32(a).wrapping_sub(self.read_i32(b));
-                self.write_i32(dst, r);
+                let r = self.read_i32(a)?.wrapping_sub(self.read_i32(b)?);
+                self.write_i32(dst, r)?;
             }
             IMult => {
-                let r = self.read_i32(a).wrapping_mul(self.read_i32(b));
-                self.write_i32(dst, r);
+                let r = self.read_i32(a)?.wrapping_mul(self.read_i32(b)?);
+                self.write_i32(dst, r)?;
             }
             IDiv => {
-                let divisor = self.read_i32(b);
-                assert!(divisor != 0, "VM IDiv attempted division by zero");
+                let divisor = self.read_i32(b)?;
+                if divisor == 0 {
+                    return Err(VmFault::DivisionByZero);
+                }
                 // Trap on invalid integer division; `wrapping_div`
                 // covers MIN / -1.
-                let r = self.read_i32(a).wrapping_div(divisor);
-                self.write_i32(dst, r);
+                let r = self.read_i32(a)?.wrapping_div(divisor);
+                self.write_i32(dst, r)?;
             }
             IAor => {
-                let r = self.read_i32(a) | self.read_i32(b);
-                self.write_i32(dst, r);
+                let r = self.read_i32(a)? | self.read_i32(b)?;
+                self.write_i32(dst, r)?;
             }
             IAand => {
-                let r = self.read_i32(a) & self.read_i32(b);
-                self.write_i32(dst, r);
+                let r = self.read_i32(a)? & self.read_i32(b)?;
+                self.write_i32(dst, r)?;
             }
             IAxor => {
-                let r = self.read_i32(a) ^ self.read_i32(b);
-                self.write_i32(dst, r);
+                let r = self.read_i32(a)? ^ self.read_i32(b)?;
+                self.write_i32(dst, r)?;
             }
 
             // Float arithmetic.
             FAdd => {
-                let r = self.read_f32(a) + self.read_f32(b);
-                self.write_f32(dst, r);
+                let r = self.read_f32(a)? + self.read_f32(b)?;
+                self.write_f32(dst, r)?;
             }
             FSub => {
-                let r = self.read_f32(a) - self.read_f32(b);
-                self.write_f32(dst, r);
+                let r = self.read_f32(a)? - self.read_f32(b)?;
+                self.write_f32(dst, r)?;
             }
             FMult => {
-                let r = self.read_f32(a) * self.read_f32(b);
-                self.write_f32(dst, r);
+                let r = self.read_f32(a)? * self.read_f32(b)?;
+                self.write_f32(dst, r)?;
             }
             FDiv => {
-                let r = self.read_f32(a) / self.read_f32(b);
-                self.write_f32(dst, r);
+                let r = self.read_f32(a)? / self.read_f32(b)?;
+                self.write_f32(dst, r)?;
             }
 
             // Integer comparisons. Result is 0/1 stored as i32.
-            IInfEq => self.write_i32(dst, (self.read_i32(a) <= self.read_i32(b)) as i32),
-            IInf => self.write_i32(dst, (self.read_i32(a) < self.read_i32(b)) as i32),
-            ISupEq => self.write_i32(dst, (self.read_i32(a) >= self.read_i32(b)) as i32),
-            ISup => self.write_i32(dst, (self.read_i32(a) > self.read_i32(b)) as i32),
-            INeq => self.write_i32(dst, (self.read_i32(a) != self.read_i32(b)) as i32),
-            IEq => self.write_i32(dst, (self.read_i32(a) == self.read_i32(b)) as i32),
+            IInfEq => self.write_i32(dst, (self.read_i32(a)? <= self.read_i32(b)?) as i32)?,
+            IInf => self.write_i32(dst, (self.read_i32(a)? < self.read_i32(b)?) as i32)?,
+            ISupEq => self.write_i32(dst, (self.read_i32(a)? >= self.read_i32(b)?) as i32)?,
+            ISup => self.write_i32(dst, (self.read_i32(a)? > self.read_i32(b)?) as i32)?,
+            INeq => self.write_i32(dst, (self.read_i32(a)? != self.read_i32(b)?) as i32)?,
+            IEq => self.write_i32(dst, (self.read_i32(a)? == self.read_i32(b)?) as i32)?,
 
             // Float comparisons. The bool result is written into a
             // float slot, so the destination holds 1.0f / 0.0f
             // (not 1 / 0 as int). Rust PartialOrd matches IEEE
             // semantics for the non-NaN case, which is all we need.
             FInfEq => {
-                let r = if self.read_f32(a) <= self.read_f32(b) {
+                let r = if self.read_f32(a)? <= self.read_f32(b)? {
                     1.0
                 } else {
                     0.0
                 };
-                self.write_f32(dst, r);
+                self.write_f32(dst, r)?;
             }
             FInf => {
-                let r = if self.read_f32(a) < self.read_f32(b) {
+                let r = if self.read_f32(a)? < self.read_f32(b)? {
                     1.0
                 } else {
                     0.0
                 };
-                self.write_f32(dst, r);
+                self.write_f32(dst, r)?;
             }
             FSupEq => {
-                let r = if self.read_f32(a) >= self.read_f32(b) {
+                let r = if self.read_f32(a)? >= self.read_f32(b)? {
                     1.0
                 } else {
                     0.0
                 };
-                self.write_f32(dst, r);
+                self.write_f32(dst, r)?;
             }
             FSup => {
-                let r = if self.read_f32(a) > self.read_f32(b) {
+                let r = if self.read_f32(a)? > self.read_f32(b)? {
                     1.0
                 } else {
                     0.0
                 };
-                self.write_f32(dst, r);
+                self.write_f32(dst, r)?;
             }
             FNeq => {
-                let r = if self.read_f32(a) != self.read_f32(b) {
+                let r = if self.read_f32(a)? != self.read_f32(b)? {
                     1.0
                 } else {
                     0.0
                 };
-                self.write_f32(dst, r);
+                self.write_f32(dst, r)?;
             }
             FEq => {
-                let r = if self.read_f32(a) == self.read_f32(b) {
+                let r = if self.read_f32(a)? == self.read_f32(b)? {
                     1.0
                 } else {
                     0.0
                 };
-                self.write_f32(dst, r);
+                self.write_f32(dst, r)?;
             }
         }
         self.ip += 1;
+        Ok(())
+    }
+}
+
+/// Validate one decoded instruction's symbol operands against the region
+/// sizes known before execution: the shared static area and the class heap.
+///
+/// Volatile and temporary storage is sized per activation frame at run time
+/// by `BeginFunction`, so the interpreter guards those accesses instead.
+pub(crate) fn validate_prepared_instruction(
+    ins: Instruction,
+    heap_bytes: usize,
+) -> Result<(), VmFault> {
+    let check = |sym: Symbol| {
+        let (region, offset) = Vm::region_offset(sym);
+        let region_len = match region {
+            REGION_STATIC => STATIC_AREA_BYTES,
+            REGION_HEAP => heap_bytes,
+            REGION_VOLATILE | REGION_TEMP => return Ok(()),
+            _ => unreachable!("two high bits only have four values"),
+        };
+        Vm::require_primitive(sym, region, offset, region_len)
+    };
+    use Instruction::*;
+    match ins {
+        Empty | Nop | EndFunction | Return | Goto { .. } | Call { .. } | NativeCall { .. } => {
+            Ok(())
+        }
+        // The counts size a frame; they are not symbol offsets.
+        BeginFunction { .. } => Ok(()),
+        Param { sym }
+        | ReturnVal { sym }
+        | NativeParam { sym }
+        | Aff1NativeGetReturn { sym }
+        | Aff1GetReturn { sym }
+        | Aff0IConstant { dst: sym, .. }
+        | Aff0FConstant { dst: sym, .. }
+        | Aff1GetParam { dst: sym, .. } => check(sym),
+        Aff1CastToInt { dst, src }
+        | Aff1CastToFloat { dst, src }
+        | Aff1IMinus { dst, src }
+        | Aff1FMinus { dst, src }
+        | Aff0Integer { dst, src }
+        | Aff0Float { dst, src } => {
+            check(dst)?;
+            check(src)
+        }
+        Aff1SetParam { src, .. } => check(src),
+        IfZeroGoto { sym, .. } | IfNotZeroGoto { sym, .. } => check(sym),
+        Binary { dst, a, b, .. } => {
+            check(dst)?;
+            check(a)?;
+            check(b)
+        }
     }
 }
 
@@ -992,9 +1162,9 @@ mod tests {
         vm.static_area.state_hash(&mut shared_hash);
         assert_eq!(old_hash.finish(), shared_hash.finish());
 
-        vm.write_i32(0, 0x12345678);
+        vm.write_i32(0, 0x12345678).unwrap();
         assert_eq!(&snapshot.static_area[..], &bytes);
-        assert_eq!(vm.read_i32(0), 0x12345678);
+        assert_eq!(vm.read_i32(0).unwrap(), 0x12345678);
         assert!(!Arc::ptr_eq(&vm.static_area, &snapshot.static_area));
         let decoded: super::Vm = bitcode::decode(&bitcode::encode(&vm)).unwrap();
         assert_eq!(decoded.static_area, vm.static_area);
@@ -1044,8 +1214,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "VM IDiv attempted division by zero")]
-    fn integer_division_by_zero_traps() {
+    fn integer_division_by_zero_returns_a_typed_fault() {
         let program = vec![
             Aff0IConstant {
                 dst: tmp(0),
@@ -1063,7 +1232,58 @@ mod tests {
             },
         ];
         let mut vm = vm_with_temp(3);
-        vm.run(&program);
+        assert_eq!(vm.run(&program), StopReason::Fault(VmFault::DivisionByZero));
+    }
+
+    #[test]
+    fn symbol_past_the_end_of_its_region_returns_a_typed_fault() {
+        // One temp slot holds 4 bytes; reading the next slot leaves it.
+        let program = [Aff0Integer {
+            dst: tmp(0),
+            src: tmp(4),
+        }];
+        let mut vm = vm_with_temp(1);
+        assert_eq!(
+            vm.run(&program),
+            StopReason::Fault(VmFault::SymbolOutOfRange {
+                symbol: tmp(4),
+                region: "temporary",
+                offset: 4,
+                region_len: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn write_past_the_end_of_its_region_returns_a_typed_fault() {
+        let program = [Aff0IConstant {
+            dst: tmp(4),
+            constant: 7,
+        }];
+        let mut vm = vm_with_temp(1);
+        assert_eq!(
+            vm.run(&program),
+            StopReason::Fault(VmFault::SymbolOutOfRange {
+                symbol: tmp(4),
+                region: "temporary",
+                offset: 4,
+                region_len: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn runaway_recursion_stops_at_the_call_depth_limit() {
+        // @0 calls itself, pushing one frame per iteration.
+        let program = [Call { addr: 0 }];
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run(&program),
+            StopReason::Fault(VmFault::CallDepthExceeded {
+                limit: MAX_CALL_DEPTH
+            })
+        );
+        assert_eq!(vm.frames.len(), MAX_CALL_DEPTH);
     }
 
     #[test]
