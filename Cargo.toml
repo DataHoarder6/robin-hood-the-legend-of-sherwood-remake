@@ -99,7 +99,7 @@ robin_util = { path = "crates/robin_util" }
 anyhow = "1"
 axum = "0.8"
 base64 = "0.23"
-bitcode = { git = "https://github.com/SoftbearStudios/bitcode.git", rev = "7ae88076943b74151e99713f33635ac5a5d4f4bf" }
+bitcode = { git = "https://github.com/phiresky/bitcode.git", rev = "59051e886ff8cd24bfc63ef0cef6321372829604" }
 bitflags = "2"
 bytemuck = "1"
 clap = "4"
@@ -367,7 +367,9 @@ inherits = "release"
 codegen-backend = "llvm"
 panic = "abort"
 
-# Keep the pinned bitcode wire format while bounding untrusted sprite decode.
+# The bitcode fork adds `decode_with_limit` (LOCAL_CHANGES.md, branch
+# robin-decode-limit); the workspace pins the fork itself. Its manifest still
+# names the base repository for the derive macro, so patch that dependency to
+# the same rev: runtime and derive must compile from one source tree.
 [patch."https://github.com/SoftbearStudios/bitcode.git"]
-# Fork adds `decode_with_limit`; see LOCAL_CHANGES.md on branch robin-decode-limit.
-bitcode = { git = "https://github.com/phiresky/bitcode.git", rev = "59051e886ff8cd24bfc63ef0cef6321372829604" }
+bitcode_derive = { git = "https://github.com/phiresky/bitcode.git", rev = "59051e886ff8cd24bfc63ef0cef6321372829604" }

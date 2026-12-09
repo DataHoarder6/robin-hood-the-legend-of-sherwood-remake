@@ -596,7 +596,7 @@ version = "0.6.9"
 source = "git+https://github.com/phiresky/bitcode.git?rev=59051e886ff8cd24bfc63ef0cef6321372829604#59051e886ff8cd24bfc63ef0cef6321372829604"
 dependencies = [
  "arrayvec",
- "bitcode_derive 0.6.9 (git+https://github.com/SoftbearStudios/bitcode.git?rev=7ae88076943b74151e99713f33635ac5a5d4f4bf)",
+ "bitcode_derive 0.6.9 (git+https://github.com/phiresky/bitcode.git?rev=59051e886ff8cd24bfc63ef0cef6321372829604)",
  "bytemuck",
  "glam 0.34.1",
  "serde",
@@ -616,7 +616,7 @@ dependencies = [
 [[package]]
 name = "bitcode_derive"
 version = "0.6.9"
-source = "git+https://github.com/SoftbearStudios/bitcode.git?rev=7ae88076943b74151e99713f33635ac5a5d4f4bf#7ae88076943b74151e99713f33635ac5a5d4f4bf"
+source = "git+https://github.com/phiresky/bitcode.git?rev=59051e886ff8cd24bfc63ef0cef6321372829604#59051e886ff8cd24bfc63ef0cef6321372829604"
 dependencies = [
  "proc-macro2",
  "quote",

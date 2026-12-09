@@ -90,6 +90,21 @@ class WorkspaceHygieneTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, name)
             self.assertIn("Usage:", result.stdout)
 
+    def test_git_bitcode_and_derive_resolve_from_one_source(self):
+        # The shipping codec is the phiresky bitcode fork; its derive macro must
+        # resolve from the same revision, or encode and decode are compiled from
+        # different source trees. robin_parity's crates.io bitcode 0.6.9 pair is
+        # a separate, intentional freeze (docs/TESTING.md, "Wire format freezes").
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+        git_sources = {
+            package["name"]: package["source"]
+            for package in lock["package"]
+            if package.get("source", "").startswith("git+")
+            and package["name"] in ("bitcode", "bitcode_derive")
+        }
+        self.assertEqual(set(git_sources), {"bitcode", "bitcode_derive"})
+        self.assertEqual(len(set(git_sources.values())), 1, git_sources)
+
     def test_retired_one_campaign_validators_are_absent(self):
         for name in ["validate_motionstate.sh", "validate_schema15_replacements.sh"]:
             self.assertFalse((ROOT / "scripts" / name).exists())
