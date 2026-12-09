@@ -150,6 +150,8 @@ pub use define_index_newtype;
 #[macro_export]
 macro_rules! impl_native_bitcode_flags {
     ($type:ty, $wire:ty) => {
+        // Exempt from the exhaustive-destructure rule for manual `StateHash`
+        // impls: `bits()` is the complete representation of a bitflags value.
         impl robin_util::state_hash::StateHash for $type {
             #[inline]
             fn state_hash<H: std::hash::Hasher>(&self, state: &mut H) {

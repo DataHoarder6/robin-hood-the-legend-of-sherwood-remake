@@ -237,7 +237,15 @@ impl serde::Serialize for Engine {
 // every replay hash despite this process-local flag not being simulation state.
 impl robin_util::state_hash::StateHash for Engine {
     fn state_hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        robin_util::state_hash::StateHash::state_hash(&self.inner, state);
+        // Exhaustive destructure: a new field on `Engine` fails to compile
+        // until it is classified here.
+        let Self {
+            inner,
+            // Process-local construction authority, absent from snapshots
+            // and the simulation hash.
+            bootstrap_open: _,
+        } = self;
+        robin_util::state_hash::StateHash::state_hash(inner, state);
     }
 }
 

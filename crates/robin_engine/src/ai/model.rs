@@ -779,8 +779,15 @@ impl<T> std::fmt::Debug for StoredEnumWord<T> {
 
 impl<T> robin_util::state_hash::StateHash for StoredEnumWord<T> {
     fn state_hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Exhaustive destructure: a new field on `StoredEnumWord` fails to
+        // compile until it is classified here.
+        let Self {
+            raw,
+            // `PhantomData` carries no state.
+            _enum: _,
+        } = self;
         // Byte-identical to the former bare `i32` field (`write_i32`).
-        robin_util::state_hash::StateHash::state_hash(&self.raw, state);
+        robin_util::state_hash::StateHash::state_hash(raw, state);
     }
 }
 
@@ -1933,10 +1940,18 @@ pub struct Stimulus {
 
 impl robin_util::state_hash::StateHash for Stimulus {
     fn state_hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        robin_util::state_hash::StateHash::state_hash(&self.stimulus_type, state);
-        robin_util::state_hash::StateHash::state_hash(&self.info, state);
-        robin_util::state_hash::StateHash::state_hash(&self.owner, state);
-        robin_util::state_hash::StateHash::state_hash(&self.to_whole_patrol, state);
+        // Exhaustive destructure: a new field on `Stimulus` fails to compile
+        // until it is classified here.
+        let Self {
+            stimulus_type,
+            info,
+            owner,
+            to_whole_patrol,
+        } = self;
+        robin_util::state_hash::StateHash::state_hash(stimulus_type, state);
+        robin_util::state_hash::StateHash::state_hash(info, state);
+        robin_util::state_hash::StateHash::state_hash(owner, state);
+        robin_util::state_hash::StateHash::state_hash(to_whole_patrol, state);
     }
 }
 

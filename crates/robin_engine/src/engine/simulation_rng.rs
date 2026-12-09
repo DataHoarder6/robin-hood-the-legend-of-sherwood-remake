@@ -191,11 +191,17 @@ crate::bitcode_adapters::impl_native_bitcode!(SimulationRng);
 
 impl robin_util::state_hash::StateHash for SimulationRng {
     fn state_hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
+        // Exhaustive destructure: a new field on `SimulationRng` fails to
+        // compile until it is classified here.
+        let Self {
+            state,
+            original_replay,
+        } = self;
         robin_util::state_hash::StateHash::state_hash(
-            &*self.state.lock().expect("simulation RNG mutex poisoned"),
+            &*state.lock().expect("simulation RNG mutex poisoned"),
             hasher,
         );
-        if let Some(replay) = &self.original_replay {
+        if let Some(replay) = original_replay {
             replay
                 .lock()
                 .expect("original RNG replay mutex poisoned")

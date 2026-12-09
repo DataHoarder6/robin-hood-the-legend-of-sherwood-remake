@@ -198,7 +198,14 @@ impl ScriptManager {
 
 impl robin_util::state_hash::StateHash for ScriptManager {
     fn state_hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        robin_util::state_hash::StateHash::state_hash(&self.static_area, state);
+        // Exhaustive destructure: a new field on `ScriptManager` fails to
+        // compile until it is classified here.
+        let Self {
+            // Immutable bytecode, reattached after decode.
+            program: _,
+            static_area,
+        } = self;
+        robin_util::state_hash::StateHash::state_hash(static_area, state);
     }
 }
 

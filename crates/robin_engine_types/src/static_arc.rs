@@ -142,6 +142,12 @@ impl<'de, T> Deserialize<'de> for StaticArc<T> {
 impl<T> StateHash for StaticArc<T> {
     #[inline]
     fn state_hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Exhaustive destructure: a new field on `StaticArc` fails to
+        // compile until it is classified here.
+        let Self(
+            // Immutable attachment, absent from snapshot and hash.
+            _payload,
+        ) = self;
         hash_skipped_field(state);
     }
 }

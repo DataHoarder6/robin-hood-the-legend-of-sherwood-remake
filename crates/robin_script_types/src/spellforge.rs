@@ -233,7 +233,19 @@ impl SpellforgePackage {
 /// instead of walking up to 16 MiB of source every second.
 impl StateHash for SpellforgePackage {
     fn state_hash<H: Hasher>(&self, state: &mut H) {
-        self.sha256.state_hash(state);
+        // Exhaustive destructure: a new field on `SpellforgePackage` fails
+        // to compile until it is classified here.
+        let Self {
+            // All dropped fields are covered by the validated `sha256`
+            // identity hashed below.
+            contract_version: _,
+            vm_abi: _,
+            script_mode: _,
+            entrypoint: _,
+            files: _,
+            sha256,
+        } = self;
+        sha256.state_hash(state);
     }
 }
 
@@ -766,12 +778,29 @@ crate::bitcode_adapters::impl_native_bitcode!(SpellforgeJournal);
 
 impl StateHash for SpellforgeJournal {
     fn state_hash<H: Hasher>(&self, state: &mut H) {
-        self.usage.events.state_hash(state);
-        self.usage.native_calls.state_hash(state);
-        self.usage.transcript_entries.state_hash(state);
-        self.usage.retained_bytes.state_hash(state);
-        self.digest.state_hash(state);
-        self.validation_error.state_hash(state);
+        // Exhaustive destructure: a new field on `SpellforgeJournal` fails
+        // to compile until it is classified here.
+        let Self {
+            // Event chain summarized by the rolling digest and usage
+            // counters hashed below.
+            tail: _,
+            usage,
+            digest,
+            validation_error,
+        } = self;
+        // Same exhaustive classification for the usage counters.
+        let SpellforgeTapeUsage {
+            events,
+            native_calls,
+            transcript_entries,
+            retained_bytes,
+        } = usage;
+        events.state_hash(state);
+        native_calls.state_hash(state);
+        transcript_entries.state_hash(state);
+        retained_bytes.state_hash(state);
+        digest.state_hash(state);
+        validation_error.state_hash(state);
     }
 }
 

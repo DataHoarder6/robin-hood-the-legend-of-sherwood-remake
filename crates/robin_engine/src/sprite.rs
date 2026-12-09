@@ -636,34 +636,70 @@ impl Sprite {
 }
 
 /// Hand-written rather than derived: `#[derive(StateHash)]` writes a
-/// skipped-field marker for every `#[serde(skip)]` field, while the persisted
-/// hash schema contributes no bytes for the resource attachments.
+/// skipped-field marker for every formerly excluded field, while the
+/// persisted hash schema contributes no bytes for the resource attachments.
+/// Every field is named by the exhaustive destructure below, so adding a
+/// field to `Sprite` fails to compile until it is classified here.
 impl robin_util::state_hash::StateHash for Sprite {
     fn state_hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.position_iface.state_hash(state);
-        self.current_row.state_hash(state);
-        self.current_frame.state_hash(state);
-        self.frame_count.state_hash(state);
-        self.flight_frame_countdown.state_hash(state);
-        self.current_width.state_hash(state);
-        self.current_height.state_hash(state);
-        self.last_action.state_hash(state);
-        self.last_processed_order_id.state_hash(state);
-        self.masked.state_hash(state);
-        self.use_alternate_profile.state_hash(state);
-        self.action_done_frame.state_hash(state);
-        self.action_done_counter.state_hash(state);
-        self.last_sound_id.state_hash(state);
-        self.splitch_count.state_hash(state);
-        self.behind_display_order_ref.state_hash(state);
-        self.display_depth.state_hash(state);
-        self.display_order_ref.state_hash(state);
-        self.anims_to_be_replaced.state_hash(state);
-        self.replacing_anims.state_hash(state);
-        self.frame_profile_name.state_hash(state);
-        self.profile_cache_key.state_hash(state);
-        self.alternate_profile_cache_key.state_hash(state);
-        self.center.state_hash(state);
+        let Self {
+            position_iface,
+            current_row,
+            current_frame,
+            frame_count,
+            flight_frame_countdown,
+            current_width,
+            current_height,
+            last_action,
+            last_processed_order_id,
+            masked,
+            use_alternate_profile,
+            action_done_frame,
+            action_done_counter,
+            last_sound_id,
+            splitch_count,
+            behind_display_order_ref,
+            display_depth,
+            display_order_ref,
+            anims_to_be_replaced,
+            replacing_anims,
+            // Level assets, rebound after load.
+            scripts: _,
+            alternate_scripts: _,
+            conversion: _,
+            alternate_conversion: _,
+            frame_profile_name,
+            profile_cache_key,
+            alternate_profile_cache_key,
+            center,
+            // Per-tick derived transient.
+            last_motion_state: _,
+        } = self;
+        use robin_util::state_hash::StateHash as _StateHash;
+        position_iface.state_hash(state);
+        current_row.state_hash(state);
+        current_frame.state_hash(state);
+        frame_count.state_hash(state);
+        flight_frame_countdown.state_hash(state);
+        current_width.state_hash(state);
+        current_height.state_hash(state);
+        last_action.state_hash(state);
+        last_processed_order_id.state_hash(state);
+        masked.state_hash(state);
+        use_alternate_profile.state_hash(state);
+        action_done_frame.state_hash(state);
+        action_done_counter.state_hash(state);
+        last_sound_id.state_hash(state);
+        splitch_count.state_hash(state);
+        behind_display_order_ref.state_hash(state);
+        display_depth.state_hash(state);
+        display_order_ref.state_hash(state);
+        anims_to_be_replaced.state_hash(state);
+        replacing_anims.state_hash(state);
+        frame_profile_name.state_hash(state);
+        profile_cache_key.state_hash(state);
+        alternate_profile_cache_key.state_hash(state);
+        center.state_hash(state);
     }
 }
 
