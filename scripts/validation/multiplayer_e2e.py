@@ -1765,8 +1765,14 @@ class ScenarioRun:
             return
         frame = (self.latest.get(0) or {}).get("frame")
         if frame != self.last_frame:
+            # A press that moved the frame proved the held surface answers to
+            # Return, so the dismissal budget belongs to this stall, not to
+            # the whole run: a campaign revisits the HQ and shows several
+            # scrolls, and a per-run budget would leave the later ones held.
             self.last_frame = frame
             self.last_presented = time.monotonic()
+            self.dismissals = 0
+            self.hq_dismissals = 0
             return
         if time.monotonic() - self.last_presented < SURFACE_RETRY_S:
             return
@@ -2398,7 +2404,30 @@ class ScenarioRun:
         """
         hq_map = state.get("map")
         deadline = time.monotonic() + DEPLOYMENT_READBACK_S
+        last_frame = None
+        last_press = time.monotonic()
         while time.monotonic() < deadline:
+            # Keep the normal sampling and surface-dismissal loop running: a
+            # synchronized HQ story popup holds frame 0 until every seat
+            # answers it, and the flushed deploy commands cannot execute while
+            # the frame is held. This blocking readback must not be the one
+            # place the driver stops pressing surfaces.
+            self.poll()
+            # The mission-long dismissal budget may already be spent by an
+            # earlier HQ visit, so this start window drives the held surface
+            # itself, bounded by its own readback deadline.
+            frame = (self.latest.get(host.seat) or {}).get("frame")
+            if frame != last_frame:
+                last_frame = frame
+                last_press = time.monotonic()
+            elif time.monotonic() - last_press >= SURFACE_RETRY_S:
+                last_press = time.monotonic()
+                pressed = []
+                for peer in self.peers:
+                    if peer.alive():
+                        pressed += input_worker.dismiss_briefings(peer.display, self.run)
+                self.events.event("deployment_surface_dismissed", frame=frame,
+                                  windows=pressed)
             sample = self.answer(host, "/state", None, "campaign deployment readback")
             if isinstance(sample, dict):
                 facts = sample.get("campaign") or {}

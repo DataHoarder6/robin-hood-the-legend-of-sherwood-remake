@@ -1919,8 +1919,10 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         run.peers = [host]
         run.trace = []
         run.choices = []
+        run.latest = {0: {"frame": 101}}
         run.events_cursor = 0
         run.events = types.SimpleNamespace(event=mock.Mock())
+        run.poll = mock.Mock()
         run.wait_for_cursors = mock.Mock()
         posts = []
         run.post = mock.Mock(side_effect=lambda peer, name, path, body, description:
@@ -2001,8 +2003,10 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         run.peers = [host]
         run.trace = []
         run.choices = []
+        run.latest = {0: {"frame": 0}}
         run.events_cursor = 0
         run.events = types.SimpleNamespace(event=mock.Mock())
+        run.poll = mock.Mock()
         run.wait_for_cursors = mock.Mock()
         run.post = mock.Mock(return_value={"ok": True})
         run.answer = mock.Mock(return_value=sample)
@@ -2020,6 +2024,72 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         names = [call.args[0] for call in run.events.event.call_args_list]
         self.assertNotIn("campaign_deployment_admitted", names)
         self.assertEqual(run.choices, [])
+
+    def test_deployment_readback_keeps_the_session_polling_while_it_waits(self):
+        """The blocking readback must keep dismissing held surfaces.
+
+        A synchronized HQ story popup holds frame 0 until every seat answers
+        it, so the flushed deploy commands cannot execute while the readback
+        only queries `/state`. The readback therefore runs the normal poll (and
+        with it `keep_moving`) on every bounded iteration.
+        """
+        facts = campaign_facts(current_mission=0, awaiting_choice=True,
+                               suggested_choice=20, accessible_mission_indices=[20])
+        sample = state(facts, map="sherwood")
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
+        run.peers = [host]
+        run.latest = {0: {"frame": 3}}
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.poll = mock.Mock()
+        admitted = campaign_facts(current_mission=0, awaiting_choice=True,
+                                  suggested_choice=20, accessible_mission_indices=[],
+                                  next_mission_idx=20)
+        run.answer = mock.Mock(return_value=state(admitted, map="sherwood", frame=3))
+
+        with mock.patch.object(suite.time, "sleep"):
+            got = run.await_deployment_admission(sample, 20, host)
+
+        self.assertEqual(got["frame"], 3)
+        run.poll.assert_called()
+
+    def test_deployment_readback_presses_a_surface_that_holds_the_frame(self):
+        """A held popup gets Return from this window even if the run's budget is spent.
+
+        The readback waits for the HQ's campaign facts, and a synchronized
+        story popup holds the frame until every seat answers it. The
+        mission-long dismissal budget can already be spent by an earlier HQ
+        visit, so the readback presses the real windows itself, bounded by its
+        own deadline.
+        """
+        facts = campaign_facts(current_mission=0, awaiting_choice=True,
+                               suggested_choice=20, accessible_mission_indices=[20])
+        sample = state(facts, map="sherwood")
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", display=":100",
+                                     alive=lambda: True)
+        run.run = Path("run")
+        run.peers = [host]
+        run.latest = {0: {"frame": 0}}
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.poll = mock.Mock()
+        pending = state(facts, map="sherwood", frame=0)
+        admitted = campaign_facts(current_mission=0, awaiting_choice=True,
+                                  suggested_choice=20, accessible_mission_indices=[],
+                                  next_mission_idx=20)
+        run.answer = mock.Mock(side_effect=[pending,
+                                           state(admitted, map="sherwood", frame=3)])
+
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.time, "monotonic",
+                                  side_effect=itertools.count(0, 1)), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings",
+                                  return_value=[7]) as dismiss:
+            got = run.await_deployment_admission(sample, 20, host)
+
+        self.assertEqual(got["frame"], 3)
+        dismiss.assert_called_once_with(":100", run.run)
 
 
 class KeepMovingCampaignHandoffTest(unittest.TestCase):
@@ -2110,6 +2180,21 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
                 mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
             run.keep_moving()
         dismiss.assert_not_called()
+
+    def test_a_frame_advance_resets_the_dismissal_budgets(self):
+        """The budget bounds one stalled surface, not the whole run.
+
+        A campaign revisits the HQ and shows several story scrolls; once a
+        press has moved the frame, the surface answered and the next stall
+        deserves its own bounded budget instead of inheriting an exhausted one.
+        """
+        run = self.make_run(campaign=True)
+        run.dismissals = suite.MAX_DISMISSALS
+        run.hq_dismissals = suite.HQ_DISMISSAL_BUDGET
+        run.latest[0]["frame"] = 19
+        run.keep_moving()
+        self.assertEqual(run.dismissals, 0)
+        self.assertEqual(run.hq_dismissals, 0)
 
 
 class H36DesyncBindingTest(unittest.TestCase):
