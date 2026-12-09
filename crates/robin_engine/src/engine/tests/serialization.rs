@@ -359,6 +359,84 @@ fn host_only_minimap_position_output_is_not_serialized_or_hashed() {
 }
 
 #[test]
+fn display_toggle_leaves_engine_state_hash_unchanged() {
+    let baseline = EngineInner::new();
+    let mut changed = baseline.clone();
+    changed.ai.global.attribute_display = true;
+    changed.ai.global.speech_display = true;
+
+    assert_eq!(
+        crate::replay::state_hash(&baseline),
+        crate::replay::state_hash(&changed),
+        "presentation-only display toggles must not enter the state hash"
+    );
+
+    // Negative control: `golden_eye_mode` is gameplay state (it blinds NPC
+    // perception of PCs), so it must still change the hash.
+    changed.ai.global.golden_eye_mode = true;
+    assert_ne!(
+        crate::replay::state_hash(&baseline),
+        crate::replay::state_hash(&changed),
+        "golden_eye_mode steers AI detection and must stay hashed"
+    );
+}
+
+#[test]
+fn save_roundtrip_drops_display_flags() {
+    let mut engine = EngineInner::new();
+    engine.ai.global.attribute_display = true;
+    engine.ai.global.speech_display = true;
+    engine.ai.global.golden_eye_mode = true;
+
+    let json = serde_json::to_string(&engine).expect("serialize engine");
+    let document: serde_json::Value = serde_json::from_str(&json).expect("engine document");
+    let global = document
+        .get("ai")
+        .and_then(|ai| ai.get("global"))
+        .expect("engine document has ai.global");
+    for key in ["attribute_display", "speech_display"] {
+        assert!(global.get(key).is_none(), "{key} must not be persisted");
+    }
+    let golden = global
+        .get("golden_eye_mode")
+        .expect("golden_eye_mode must survive a save roundtrip");
+    assert_eq!(*golden, serde_json::Value::Bool(true));
+
+    let restored: EngineInner = serde_json::from_str(&json).expect("deserialize engine");
+    assert!(!restored.ai.global.attribute_display);
+    assert!(!restored.ai.global.speech_display);
+    assert!(restored.ai.global.golden_eye_mode);
+    assert_eq!(
+        crate::replay::state_hash(&restored),
+        crate::replay::state_hash(&engine),
+        "restoring a save must not change the state hash"
+    );
+}
+
+#[test]
+fn legacy_save_keys_for_removed_ai_global_fields_still_load() {
+    // Saves written before RH-026 carry `attribute_display`,
+    // `speech_display` and `door_rally_points` under `ai.global`. The
+    // fields are gone from the schema, so the keys must be ignored on
+    // load rather than rejected.
+    let mut document: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(EngineInner::new()).unwrap()).unwrap();
+    let global = document
+        .get_mut("ai")
+        .and_then(|ai| ai.get_mut("global"))
+        .expect("engine document has ai.global");
+    let object = global.as_object_mut().expect("ai.global object");
+    object.insert("attribute_display".into(), serde_json::Value::Bool(true));
+    object.insert("speech_display".into(), serde_json::Value::Bool(true));
+    object.insert("door_rally_points".into(), serde_json::Value::Array(vec![]));
+
+    let restored: EngineInner =
+        serde_json::from_value(document).expect("legacy save keys must be ignored");
+    assert!(!restored.ai.global.attribute_display);
+    assert!(!restored.ai.global.speech_display);
+}
+
+#[test]
 fn host_display_scroll_does_not_mutate_script_camera() {
     let mut display = HostDisplayState::default();
     let mut dev = DevState::default();

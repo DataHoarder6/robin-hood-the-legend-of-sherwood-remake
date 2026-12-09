@@ -497,9 +497,22 @@ pub struct AiGlobalState {
     /// Screen remarks to display.
     pub screen_remarks: Vec<ScreenRemark>,
 
-    // Display toggles (not serialized, debug only)
+    // Debug display toggles. `attribute_display` gates the AI-log overlay and
+    // `speech_display` the Babylon console banner: presentation only, so
+    // neither enters a save or the state hash (RH-026).
+    #[serde(skip)]
+    #[state_hash(skip)]
     pub attribute_display: bool,
+    /// `BABYLON` console toggle. No engine consumer yet: the speech overlay
+    /// it names is not ported (TODO).
+    #[serde(skip)]
+    #[state_hash(skip)]
     pub speech_display: bool,
+    /// `GOLDENEYE` cheat. Gameplay state, not presentation: while set,
+    /// `ai_vision::compute_visibility` returns zero for PC targets, so NPC
+    /// detection changes. A ranked simulation field set from
+    /// `SimConfig::golden_eye` and `SetGoldenEyeMode`, so it stays serialized
+    /// and hashed.
     pub golden_eye_mode: bool,
     /// `DIES IRAE` cheat — "thunder of God" toggle. While active the
     /// vengeance path (Ezekiel 25:17 reference) is applied, killing

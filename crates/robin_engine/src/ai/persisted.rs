@@ -2,7 +2,9 @@
 //!
 //! The runtime AI owners (`AiController`, `AiGlobalState`,
 //! `Stimulus`, `EnemyAi`, `FriendlyAi`) derive `Serialize` /
-//! `Deserialize` directly. Runtime-only scratch fields carry `#[serde(skip)]`
+//! `Deserialize` directly. Runtime-only scratch fields and the
+//! display-only `attribute_display` / `speech_display` toggles carry
+//! `#[serde(skip)]`
 //! and decode to their type default; each of them is also
 //! `#[state_hash(skip)]` (or excluded by a manual `StateHash` impl), so the
 //! derived hash byte stream is unaffected.
@@ -42,6 +44,8 @@ pub(crate) trait PersistedProjection: Clone {
 
 impl PersistedProjection for AiGlobalState {
     fn clear_runtime_only_state(&mut self) {
+        self.attribute_display = Default::default();
+        self.speech_display = Default::default();
         self.primary_target_multiplicity_scratch = Default::default();
         self.primary_target_multiplicity_initialized = Default::default();
     }

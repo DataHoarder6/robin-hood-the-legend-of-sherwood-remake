@@ -1695,6 +1695,53 @@ mod tests {
     }
 
     #[test]
+    fn display_console_toggles_leave_ai_global_state_hash_unchanged() {
+        let sim_context = crate::sim_rng::test_context();
+        let sim = &sim_context;
+        let mut dev = DevState::default();
+        let mut engine = EngineInner::new();
+
+        // Hash only `ai.global`: the console commands also set
+        // `cheat_used_flags`, which is gameplay state and would change a
+        // whole-engine hash for reasons unrelated to the toggles.
+        let baseline = robin_util::state_hash::compute(&engine.ai.global);
+
+        let resp =
+            engine.run_console_command(TickCtx::new(sim, &assets()), &mut dev, &mut None, "AI");
+        assert!(matches!(resp, ConsoleResponse::Ok(_)));
+        assert!(engine.ai.global.attribute_display);
+        let resp = engine.run_console_command(
+            TickCtx::new(sim, &assets()),
+            &mut dev,
+            &mut None,
+            "BABYLON",
+        );
+        assert!(matches!(resp, ConsoleResponse::Ok(_)));
+        assert!(engine.ai.global.speech_display);
+        assert_eq!(
+            robin_util::state_hash::compute(&engine.ai.global),
+            baseline,
+            "presentation-only console toggles must not enter the state hash"
+        );
+
+        // Negative control: `GOLDENEYE` steers NPC perception of PCs, so it
+        // is gameplay state and must change the hash.
+        let resp = engine.run_console_command(
+            TickCtx::new(sim, &assets()),
+            &mut dev,
+            &mut None,
+            "GOLDENEYE",
+        );
+        assert!(matches!(resp, ConsoleResponse::Ok(_)));
+        assert!(engine.ai.global.golden_eye_mode);
+        assert_ne!(
+            robin_util::state_hash::compute(&engine.ai.global),
+            baseline,
+            "golden_eye_mode steers AI detection and must stay hashed"
+        );
+    }
+
+    #[test]
     fn ubiquity_reveals_all_blipped_npcs() {
         let sim_context = crate::sim_rng::test_context();
         let sim = &sim_context;

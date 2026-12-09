@@ -193,8 +193,6 @@ fn ai_global_state_scalar_projection_matrix() {
             freeze: seed & (1 << 3) != 0,
             saved_random_seed: (14u32 + seed) as i64,
             remarks_forbidden_till_frame: vec![(15u32 + seed), seed],
-            attribute_display: seed & (1 << 1) != 0,
-            speech_display: seed & (1 << 2) != 0,
             golden_eye_mode: seed & (1 << 3) != 0,
             ezekiel_2517: seed & (1 << 0) != 0,
             current_speech_variant: (22u32 + seed) as u16,
@@ -383,6 +381,32 @@ fn enemy_and_friendly_projection_recurse_into_base_and_last_patrol_stimulus() {
     };
     let restored = assert_projection_matches_wire!(friendly, FriendlyAi);
     assert_eq!(restored.last_talk_partner, Some(AiEntityHandle::new(0)));
+}
+
+#[test]
+fn display_flags_are_reset_by_the_save_projection() {
+    let mut raw = AiGlobalState {
+        golden_eye_mode: true,
+        ..Default::default()
+    };
+    raw.attribute_display = true;
+    raw.speech_display = true;
+
+    // The save projection clears both display toggles but keeps the
+    // gameplay flag: `golden_eye_mode` steers NPC visibility of PCs, so it
+    // round-trips through serde and stays hashed.
+    let projected = raw.persisted_clone();
+    assert!(!projected.attribute_display);
+    assert!(!projected.speech_display);
+    assert!(projected.golden_eye_mode);
+    assert_eq!(compute(&projected), compute(&raw));
+
+    let restored: AiGlobalState =
+        serde_json::from_str(&serde_json::to_string(&raw).unwrap()).unwrap();
+    assert!(!restored.attribute_display);
+    assert!(!restored.speech_display);
+    assert!(restored.golden_eye_mode);
+    assert_eq!(compute(&restored), compute(&raw));
 }
 
 #[test]
