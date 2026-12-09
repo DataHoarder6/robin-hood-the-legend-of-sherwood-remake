@@ -84,6 +84,12 @@ pub enum ValidationError {
     InvalidInputProvenanceRejection,
     #[error("{field} exceeds its related count")]
     CountOutOfRange { field: &'static str },
+    #[error("{field} must be in {minimum}..={maximum}")]
+    OutOfRange {
+        field: &'static str,
+        minimum: usize,
+        maximum: usize,
+    },
     #[error("{field} must agree with the selected metric")]
     MetricValueMismatch { field: &'static str },
     #[error("verified original score must fit the canonical unsigned 32-bit mission score")]

@@ -12,6 +12,7 @@ pub mod artifact;
 pub mod canonical;
 pub mod content;
 pub mod digest;
+pub mod replay_limits;
 pub mod ruleset;
 pub mod session;
 pub mod validation;
@@ -206,6 +207,10 @@ pub use canonical::{
 pub use content::OfficialContentEditionV1;
 pub use digest::{
     Digest32, HexError, OpaqueId, PublicKey32, Signature64, SimulationSeed64, SimulationSeedError,
+};
+pub use replay_limits::{
+    DEFAULT_REPLAY_ADMISSION_LIMITS, LOCAL_CUSTOM_REPLAY_ADMISSION_LIMITS, ReplayAdmissionLimits,
+    VERSION_HASH_BYTES,
 };
 pub use ruleset::{
     BoardSimulationPolicyV1, RANKED_SIMULATION_POLICY_VERSION_V1, RankedSimulationDifficultyV1,
