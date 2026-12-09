@@ -20,7 +20,7 @@ use crate::campaign_history::{
     CampaignHistoryTotals, MissionAchievementAttestationError, MissionAttempt, MissionAttemptKey,
     MissionAttemptKind, MissionAttemptOutcome,
 };
-use crate::mission::{Mission, MissionStatus};
+use crate::mission::{Mission, MissionEligibilityFailure, MissionStatus};
 use crate::pc_status::{LIFEPOINTS_PC, PcStatus, Perk, SkillName};
 use crate::player_profile::DifficultyLevel;
 use crate::profiles::{CharacterProfileIdx, MissionType, ProfileManager};
@@ -3153,6 +3153,31 @@ impl Campaign {
         sim: &crate::sim_rng::SimulationContext,
         profiles: &ProfileManager,
     ) {
+        self.collect_accessible_missions(profiles, false);
+
+        // An empty purse must never strand the campaign. When nothing at all
+        // is affordable, retry with the minimum ransom waived so the next
+        // story mission stays reachable; story state, prerequisites, gang
+        // size and the maximum ransom still gate the retry.
+        if self.accessible_mission_indices.is_empty() && !self.is_complete(profiles) {
+            tracing::warn!(
+                "Campaign: no affordable mission; waiving the minimum ransom for the next one"
+            );
+            self.collect_accessible_missions(profiles, true);
+        }
+
+        self.select_missions(sim, false, profiles);
+        self.select_missions(sim, true, profiles);
+    }
+
+    /// Append every mission that may be offered right now.
+    ///
+    /// `allow_unaffordable` accepts a mission whose only unmet condition is
+    /// its minimum ransom. It exists for the last-resort pass in
+    /// [`Self::determine_accessible_missions`]; every other gate is checked
+    /// in full, so a mission that is also blocked by story state, a
+    /// prerequisite, the gang size or its maximum ransom is still refused.
+    fn collect_accessible_missions(&mut self, profiles: &ProfileManager, allow_unaffordable: bool) {
         // First mission is always Sherwood -- skip it (index 0)
         for i in 1..self.missions.len() {
             // A won mission is campaign progress, not a candidate: re-offering
@@ -3162,26 +3187,36 @@ impl Campaign {
             if self.missions[i].status == MissionStatus::Won {
                 continue;
             }
-            if self.missions[i].is_accessible(self, profiles)
-                && !self.accessible_mission_indices.contains(&i)
-            {
-                self.accessible_mission_indices.push(i);
-                self.missions[i].status = MissionStatus::Available;
-
-                if let Some(idx) = self.missions[i].profile_idx
-                    && let Some(p) = profiles.missions.get(idx as usize)
-                {
-                    tracing::info!(
-                        "New accessible mission: {} ({})",
-                        p.mission_name,
-                        p.mission_filename
-                    );
+            if self.accessible_mission_indices.contains(&i) {
+                continue;
+            }
+            let eligible = {
+                let mut failures = self.missions[i].eligibility_failures(self, profiles);
+                if allow_unaffordable {
+                    failures.all(|failure| {
+                        matches!(failure, MissionEligibilityFailure::MinimumRansom { .. })
+                    })
+                } else {
+                    failures.next().is_none()
                 }
+            };
+            if !eligible {
+                continue;
+            }
+
+            self.accessible_mission_indices.push(i);
+            self.missions[i].status = MissionStatus::Available;
+
+            if let Some(idx) = self.missions[i].profile_idx
+                && let Some(p) = profiles.missions.get(idx as usize)
+            {
+                tracing::info!(
+                    "New accessible mission: {} ({})",
+                    p.mission_name,
+                    p.mission_filename
+                );
             }
         }
-
-        self.select_missions(sim, false, profiles);
-        self.select_missions(sim, true, profiles);
     }
 
     /// Run the multi-pass mission selection pipeline.
@@ -3240,8 +3275,7 @@ impl Campaign {
         }
 
         // Failed after 10 attempts -- force a random pick.
-        tracing::warn!("Campaign: unable to determine accessible mission, forcing");
-
+        //
         // Re-seed fallback from the current accessible/pending list
         // and, for the non-pending path, run the blazon filter on it
         // so the random pick can't land on a mission whose blazon
@@ -3253,7 +3287,21 @@ impl Campaign {
         };
         if !pending {
             self.filter_by_blazons(&mut fallback, profiles);
+            // A pool made only of blazon producers has nobody to serve, so
+            // the filter drops all of it. Discarding the last mission would
+            // leave the HQ with nothing to offer; keep the unfiltered pool
+            // instead and let the mission play.
+            if fallback.is_empty() {
+                fallback = self.accessible_mission_indices.clone();
+            }
         }
+
+        if fallback.is_empty() {
+            tracing::warn!("Campaign: no accessible mission to select");
+            return;
+        }
+
+        tracing::warn!("Campaign: unable to determine accessible mission, forcing");
 
         if fallback.len() > 1 {
             let pick = fallback[crate::sim_rng::usize(
@@ -3787,6 +3835,119 @@ mod tests {
         // which lost the win and looped the campaign on the same mission.
         assert!(!campaign.accessible_mission_indices.contains(&1));
         assert_eq!(campaign.missions[1].status, MissionStatus::Won);
+    }
+
+    /// A three-mission chain plus two deliberately locked siblings:
+    /// `[0]` is the HQ, `[1]` is a won prologue, `[2]` needs the prologue and
+    /// more ransom than the purse holds, `[3]` is unaffordable *and* above its
+    /// maximum ransom, `[4]` is unaffordable and needs an unwon mission.
+    fn progression_test_profiles() -> ProfileManager {
+        let mut profiles = ProfileManager::new();
+        let mission = |id: u32,
+                       name: &str,
+                       location: crate::profiles::MissionLocation,
+                       priority: u16,
+                       min_ransom: u32,
+                       max_ransom: u32,
+                       required: Vec<u32>| crate::profiles::MissionProfile {
+            id,
+            mission_name: name.into(),
+            mission_type: MissionType::Historical,
+            location,
+            priority,
+            min_ransom,
+            max_ransom,
+            max_gang_size: 10_000,
+            life_time: 10,
+            access_probability: 100,
+            missions_required_to_be_done: required,
+            ..Default::default()
+        };
+        use crate::profiles::MissionLocation;
+        profiles.missions.push(crate::profiles::MissionProfile {
+            id: 1,
+            mission_name: "Sherwood".into(),
+            mission_type: MissionType::Hq,
+            ..Default::default()
+        });
+        profiles.missions.push(mission(
+            2,
+            "Prologue",
+            MissionLocation::Sherwood,
+            1,
+            0,
+            200_000,
+            vec![],
+        ));
+        profiles.missions.push(mission(
+            3,
+            "Next",
+            MissionLocation::Nottingham,
+            2,
+            5_000,
+            200_000,
+            vec![2],
+        ));
+        profiles.missions.push(mission(
+            4,
+            "Too Rich",
+            MissionLocation::Lincoln,
+            3,
+            5_000,
+            0,
+            vec![],
+        ));
+        profiles.missions.push(mission(
+            5,
+            "Needs Unwon",
+            MissionLocation::York,
+            4,
+            5_000,
+            200_000,
+            vec![4],
+        ));
+        profiles
+    }
+
+    #[test]
+    fn a_won_mission_never_strands_the_campaign_on_an_empty_purse() {
+        let profiles = progression_test_profiles();
+        let mut campaign = achievement_test_campaign(&profiles);
+        campaign.missions[1].status = MissionStatus::Won;
+        campaign.set_value(CampaignValue::Ransom, 100);
+        let sim = crate::sim_rng::SimulationContext::with_seed(1);
+
+        campaign.determine_accessible_missions(&sim, &profiles);
+
+        // The only remaining candidate costs more than the purse holds. A
+        // campaign that can never afford it would launch the HQ with nothing
+        // to choose and strand the player, so the minimum ransom is the one
+        // gate the selection may waive when the pool would otherwise be empty.
+        assert!(
+            campaign.accessible_mission_indices.contains(&2),
+            "the next story mission must stay reachable: {:?}",
+            campaign.accessible_mission_indices
+        );
+        // Every other gate still holds: an over-budget mission and one whose
+        // prerequisite is not won stay out.
+        assert!(!campaign.accessible_mission_indices.contains(&3));
+        assert!(!campaign.accessible_mission_indices.contains(&4));
+    }
+
+    #[test]
+    fn the_ransom_fallback_does_not_reopen_a_won_mission() {
+        let profiles = progression_test_profiles();
+        let mut campaign = achievement_test_campaign(&profiles);
+        campaign.missions[1].status = MissionStatus::Won;
+        campaign.missions[2].status = MissionStatus::Won;
+        campaign.set_value(CampaignValue::Ransom, 100);
+        let sim = crate::sim_rng::SimulationContext::with_seed(1);
+
+        campaign.determine_accessible_missions(&sim, &profiles);
+
+        assert!(!campaign.accessible_mission_indices.contains(&1));
+        assert_eq!(campaign.missions[1].status, MissionStatus::Won);
+        assert_eq!(campaign.missions[2].status, MissionStatus::Won);
     }
 
     #[test]
