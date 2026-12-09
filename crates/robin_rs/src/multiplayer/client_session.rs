@@ -54,6 +54,10 @@ const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
 /// on a frozen frame instead of returning to the menu.
 pub(super) const RECONNECT_BUDGET: Duration = Duration::from_secs(60);
 
+/// One whole reconnect attempt: connect, Hello and Welcome. The reconnect
+/// loop retries within [`RECONNECT_BUDGET`].
+pub(super) const RECONNECT_ATTEMPT: Duration = Duration::from_secs(15);
+
 // ─── Handle ──────────────────────────────────────────────────────
 
 /// State published by the client worker and read by the game through its

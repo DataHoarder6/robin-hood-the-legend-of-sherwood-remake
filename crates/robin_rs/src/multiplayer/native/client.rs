@@ -232,7 +232,7 @@ impl ClientTransport for NativeClientTransport<'_> {
     const TIMINGS: ClientTimings = ClientTimings {
         handshake_frame: Some(HANDSHAKE_FRAME_TIMEOUT),
         initial_attempt: HANDSHAKE_FRAME_TIMEOUT,
-        reconnect_attempt: HANDSHAKE_FRAME_TIMEOUT,
+        reconnect_attempt: client_session::RECONNECT_ATTEMPT,
         reconnect_budget: client_session::RECONNECT_BUDGET,
         post_content_welcome: HANDSHAKE_FRAME_TIMEOUT,
         content_write: Some(CONTENT_TRANSFER_IDLE_TIMEOUT),

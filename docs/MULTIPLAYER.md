@@ -279,7 +279,10 @@ must not be repaired by silently adopting a new default Engine.
   owner generation. Browser clients reconnect with the same ephemeral iroh
   endpoint and durable session/host/transport proof. Reconnection is bounded:
   after a drop the client retries for 60 s, then publishes a fatal timeout that
-  returns the game to the menu instead of leaving it on a frozen frame.
+  returns the game to the menu instead of leaving it on a frozen frame. The
+  host holds a released seat for a bounded window tied to that same reconnect
+  budget, then returns the seat to the pool for any owner; a continuation
+  opens a fresh window against the replacement transport.
   Disconnect immediately
   returns admission to the snapshot-wait
   state; simulation and headless HTTP timeline steps remain held until the
