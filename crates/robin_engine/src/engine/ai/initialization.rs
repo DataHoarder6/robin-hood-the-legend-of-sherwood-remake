@@ -27,12 +27,10 @@ impl EngineInner {
 
         // golden_eye_mode is set from CliArgs after initialize() returns
 
-        // Build the houses list and door rally points.  Collects every
-        // building sector, attaches its doors, records occupants, and
-        // anchors a rally point outside each door at
-        // `AI_DOOR_RALLY_POINT_DISTANCE`.  Must run before the NPC init
-        // loop below, because per-NPC initialization reads `leave_house_number`
-        // off the AI controller which is assigned here.
+        // Build the houses list.  Collects every building sector,
+        // attaches its doors, and records occupants.  Must run before
+        // the NPC init loop below, because per-NPC initialization reads
+        // `leave_house_number` off the AI controller assigned here.
         self.initialize_buildings();
 
         // Beam hiking-path waypoints that sit just outside a building
@@ -707,21 +705,18 @@ impl EngineInner {
         false
     }
 
-    /// Populate `AiGlobalState::houses` and `door_rally_points` from
-    /// the currently-loaded level, and assign `leave_house_number` to
-    /// each NPC occupant.
+    /// Populate `AiGlobalState::houses` from the currently-loaded
+    /// level, and assign `leave_house_number` to each NPC occupant.
     ///
     /// The building-loop portion of AI init.  Each building sector
     /// becomes one [`House`]: its doors are looked up via the door
-    /// table (doors whose `sector_in` matches the building), its
+    /// table (doors whose `sector_in` matches the building) and its
     /// occupants are found by scanning entities currently in that
-    /// sector, and one [`DoorRallyPoint`] is anchored at every door's
-    /// `point_out`.
+    /// sector.
     pub(super) fn initialize_buildings(&mut self) {
-        use crate::ai::{AI_DOOR_RALLY_POINT_DISTANCE, DoorRallyPoint, House, Position};
+        use crate::ai::House;
 
         self.ai.global.houses.clear();
-        self.ai.global.door_rally_points.clear();
 
         // Index canonical doors by their `sector_in` (building interior side).
         // BTreeMap (not HashMap) so the `for (sector_in, …) in
@@ -732,12 +727,9 @@ impl EngineInner {
             crate::sector::SectorNumber,
             Vec<u32>,
         > = std::collections::BTreeMap::new();
-        let mut rally_points: Vec<DoorRallyPoint> = Vec::new();
-
         // Include every building's doors, including initially empty houses.
-        // AI initialization walks every gate owned by
-        // each building when it builds rally points, and
-        // Door-battle initialization walks that same gate list. This includes a
+        // Door-battle initialization walks the same gate list AI house
+        // initialization builds. This includes a
         // `DOOR_BUILDING_TRAP` whose inside sector is the building; excluding
         // it can select a farther ordinary door and changes the observable
         // door-fight RNG consumption.
@@ -749,21 +741,6 @@ impl EngineInner {
                 .entry(door.sector_in)
                 .or_default()
                 .push(idx as u32);
-
-            // Rally point: use the door's `point_out` directly
-            // (the sectorised "outside" position).
-            rally_points.push(DoorRallyPoint {
-                position: Position {
-                    x: door.point_out.x,
-                    y: door.point_out.y,
-                    sector: crate::position_interface::SectorHandle::new(u16::from(
-                        door.sector_out,
-                    )),
-                    level: door.layer_out,
-                },
-                door_index: crate::gate::DoorIndex::new(idx as u32).expect("valid door index"),
-                radius: AI_DOOR_RALLY_POINT_DISTANCE,
-            });
         }
 
         // Collect occupants per building from the current entity set.
@@ -842,11 +819,8 @@ impl EngineInner {
             });
         }
 
-        self.ai.global.door_rally_points = rally_points;
-
         tracing::info!(
             houses = self.ai.global.houses.len(),
-            rally_points = self.ai.global.door_rally_points.len(),
             "Initialized AI building data"
         );
     }

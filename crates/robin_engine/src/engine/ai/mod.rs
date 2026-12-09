@@ -309,8 +309,8 @@ mod doorway_battle_side_tests {
 
 /// Original attaches both ordinary building doors and building-trap doors to
 /// the building gate list. AI house initialization must preserve that
-/// ownership because both rally-point creation and door-fight placement walk
-/// the complete building gate list.
+/// ownership because door-fight placement walks the complete building gate
+/// list.
 fn door_belongs_to_ai_house(door_type: crate::gate::DoorType) -> bool {
     matches!(
         door_type,

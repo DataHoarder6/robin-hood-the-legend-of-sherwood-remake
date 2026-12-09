@@ -322,7 +322,6 @@ fn compiled_buildings_keep_ai_door_lists_without_a_mission_script() {
     assert!(engine.scripts.mission.is_none());
     engine.init_ai(&crate::sim_rng::test_context(), &mut assets);
     assert!(!engine.ai.global.houses.is_empty());
-    assert!(!engine.ai.global.door_rally_points.is_empty());
     assert!(
         engine
             .ai

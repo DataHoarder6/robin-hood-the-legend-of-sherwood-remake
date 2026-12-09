@@ -424,35 +424,6 @@ pub struct House {
     pub arrow_reserve: bool,
 }
 
-/// A rally point positioned just outside a building door.
-///
-/// Where NPCs regroup after exiting a building before resuming patrol.
-/// Built during AI initialization at a fixed `AI_DOOR_RALLY_POINT_DISTANCE` from
-/// each building door's exit point.
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    Serialize,
-    Deserialize,
-    robin_state_hash_derive::StateHash,
-    bitcode::Encode,
-    bitcode::Decode,
-)]
-pub struct DoorRallyPoint {
-    /// World position (outside the door).
-    pub position: Position,
-    /// Door index in the canonical interactable door table.
-    pub door_index: crate::gate::DoorIndex,
-    /// Radius around `position` within which NPCs are "at" the rally
-    /// point.
-    pub radius: f32,
-}
-
-/// Distance offset (from the exit point) at which door rally points are
-/// anchored.
-pub const AI_DOOR_RALLY_POINT_DISTANCE: f32 = 100.0;
-
 /// Global / shared AI state, conceptually module-static.
 #[derive(
     Debug,
@@ -552,10 +523,6 @@ pub struct AiGlobalState {
     /// every sector whose `sector_type.is_building()` is true, with
     /// each house's occupant list and doors filled in.
     pub houses: Vec<House>,
-
-    /// Rally points anchored just outside each building door, created in
-    /// AI initialization per house gate.
-    pub door_rally_points: Vec<DoorRallyPoint>,
 
     /// Owner-ordered mirror of human primary-target multiplicity.
     /// Original-game AI resets and increments these 16-bit counters directly
