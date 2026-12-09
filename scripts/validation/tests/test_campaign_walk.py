@@ -2105,6 +2105,9 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         run.dismissals = 0
         run.post_terminal_dismissals = 2
         run.hq_dismissals = 0
+        run.modal_announcements = 0
+        run.dismissed_modal_announcements = 0
+        run.modal_events_cursor = 0
         run.terminal_page_seen = True
         run.events = types.SimpleNamespace(event=mock.Mock())
         run.poll = mock.Mock(side_effect=lambda: suite.ScenarioRun.keep_moving(run))
@@ -2129,7 +2132,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         Return. Exactly one dismissal per peer per iteration now.
         """
         run = self.make_readback_run(peers=2)
-        dismiss = mock.Mock(return_value=[1])
+        dismiss = mock.Mock(return_value={"windows": [1], "refused": [], "destroyed": []})
         reads = []
 
         def read(*args):
@@ -2151,7 +2154,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         """A popup that never clears is pressed a bounded number of times."""
         run = self.make_readback_run()
         run.answer = mock.Mock(return_value=self.pending_deployment())
-        dismiss = mock.Mock(return_value=[1])
+        dismiss = mock.Mock(return_value={"windows": [1], "refused": [], "destroyed": []})
         with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
                 mock.patch.object(suite.time, "sleep"), \
                 mock.patch.object(suite, "DEPLOYMENT_READBACK_S", 100), \
@@ -2171,7 +2174,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         run = self.make_readback_run(peers=2)
         run.dismissals = suite.MAX_DISMISSALS
         run.hq_dismissals = suite.HQ_DISMISSAL_BUDGET
-        dismiss = mock.Mock(return_value=[1])
+        dismiss = mock.Mock(return_value={"windows": [1], "refused": [], "destroyed": []})
         presses_at_first_read = []
 
         def read(*args):
@@ -2248,6 +2251,9 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
             run.last_presented = 0.0
             run.dismissals, run.post_terminal_dismissals = 6, 1
             run.hq_dismissals = 0
+            run.modal_announcements = 0
+            run.dismissed_modal_announcements = 0
+            run.modal_events_cursor = 0
             run.terminal_page_seen = True
             run.events = types.SimpleNamespace(event=mock.Mock())
             return run
@@ -2268,7 +2274,7 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
         run.latest[0]["campaign"] = campaign_facts(current_mission=0)
         run.post_terminal_dismissals = 2
         with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
-                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value={"windows": [1], "refused": [], "destroyed": []}) as dismiss:
             run.keep_moving()
         self.assertEqual(dismiss.call_count, 2)
         self.assertEqual(run.hq_dismissals, 1)
@@ -2285,7 +2291,7 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
         run.post_terminal_dismissals = 2
         run.last_presented = suite.time.monotonic()
         with mock.patch.object(suite, "SURFACE_RETRY_S", 60), \
-                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value={"windows": [1], "refused": [], "destroyed": []}) as dismiss:
             run.keep_moving()
             run.keep_moving()
         dismiss.assert_not_called()
@@ -2304,7 +2310,7 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
         run.hq_dismissals = suite.HQ_DISMISSAL_BUDGET
         run.last_frame = run.latest[0]["frame"] - 1
         with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
-                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value={"windows": [1], "refused": [], "destroyed": []}) as dismiss:
             run.keep_moving()
         self.assertEqual(run.hq_dismissals, 0)
         dismiss.assert_not_called()
@@ -2322,10 +2328,61 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
         run.dismissals = suite.MAX_DISMISSALS
         run.last_frame = run.latest[0]["frame"] - 1
         with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
-                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value={"windows": [1], "refused": [], "destroyed": []}) as dismiss:
             run.keep_moving()
         self.assertEqual(run.dismissals, 0)
         dismiss.assert_not_called()
+
+    def test_a_new_popup_in_one_held_frame_gets_its_own_dismissal_budget(self):
+        """A chained popup re-arms the budget without the frame moving.
+
+        Two synchronized PopupText pages can open back to back while the frame
+        stays held. The second page is a new announced modal, so it gets its own
+        bounded presses instead of inheriting the first page's spent budget.
+        """
+        run = self.make_run(campaign=True)
+        run.latest[0]["campaign"] = campaign_facts(current_mission=0)
+        run.post_terminal_dismissals = 2
+        run.modal_announcements = 1
+        outcome = {"windows": [1], "refused": [], "destroyed": []}
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=outcome) as dismiss:
+            for _ in range(suite.HQ_DISMISSAL_BUDGET):
+                run.keep_moving()
+            spent = dismiss.call_count
+            run.keep_moving()
+            self.assertEqual(dismiss.call_count, spent)
+            run.modal_announcements = 2
+            run.keep_moving()
+        self.assertGreater(dismiss.call_count, spent)
+        self.assertEqual(run.hq_dismissals, 1)
+
+    def test_a_single_popup_that_never_closes_still_hits_the_cap(self):
+        """Re-arming per announcement must not make one stuck page unbounded."""
+        run = self.make_run(campaign=True)
+        run.latest[0]["campaign"] = campaign_facts(current_mission=0)
+        run.post_terminal_dismissals = 2
+        run.modal_announcements = 1
+        outcome = {"windows": [1], "refused": [], "destroyed": []}
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=outcome) as dismiss:
+            for _ in range(suite.HQ_DISMISSAL_BUDGET + 3):
+                run.keep_moving()
+        self.assertEqual(run.hq_dismissals, suite.HQ_DISMISSAL_BUDGET)
+        self.assertEqual(dismiss.call_count, 2 * suite.HQ_DISMISSAL_BUDGET)
+
+    def test_modal_announcements_are_counted_from_the_host_event_ring(self):
+        run = self.make_run(campaign=True)
+        run.peers[0].port = 1234
+        page = {"next_seq": 7, "events": [
+            {"seq": 5, "kind": "modal_announced", "detail": {"modal": "PopupText { text_id: 1 }"}},
+            {"seq": 6, "kind": "modal_acked", "detail": {"modal": "PopupText { text_id: 1 }"}},
+        ]}
+        with mock.patch.object(suite, "request", return_value=page) as request:
+            run.refresh_modal_announcements()
+        self.assertEqual(run.modal_announcements, 1)
+        self.assertEqual(run.modal_events_cursor, 7)
+        request.assert_called_once()
 
     def test_a_campaign_hq_stops_after_its_dismissal_budget(self):
         run = self.make_run(campaign=True)
@@ -2333,7 +2390,7 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
         run.post_terminal_dismissals = 2
         run.hq_dismissals = suite.HQ_DISMISSAL_BUDGET
         with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
-                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value={"windows": [1], "refused": [], "destroyed": []}) as dismiss:
             run.keep_moving()
         dismiss.assert_not_called()
 

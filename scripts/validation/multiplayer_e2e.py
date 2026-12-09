@@ -1652,6 +1652,13 @@ class ScenarioRun:
         self.dismissals = 0
         self.post_terminal_dismissals = 0
         self.hq_dismissals = 0
+        # Story-modal announcements read from the host's `/events` ring. A new
+        # announcement is a new page, so the dismissal budget re-arms per page
+        # even when the page chain never moves the frame; one page that never
+        # closes is announced once and still spends its cap.
+        self.modal_announcements = 0
+        self.dismissed_modal_announcements = 0
+        self.modal_events_cursor = 0
         self.terminal_page_seen = False
         self.pages_seen = set()
         self.debriefing_pages_seen = set()
@@ -1734,6 +1741,40 @@ class ScenarioRun:
         self.resolve()
         self.settle_terminals()
 
+    def refresh_modal_announcements(self):
+        """Count the host's story-modal announcements since the last read.
+
+        A synchronized story popup holds the frame until every seat
+        acknowledges it, and a chain of popups opens one after another without
+        moving the frame. `ModalAnnounced` is the observable that says a new
+        page is on screen, so the dismissal budget can re-arm per page without
+        becoming unbounded: one page that never closes is announced once.
+        """
+        host = next((peer for peer in self.peers if peer.seat == 0), None)
+        port = getattr(host, "port", None)
+        if port is None or not host.alive():
+            return
+        try:
+            page = request(port, f"/events?since={self.modal_events_cursor}&limit=200",
+                           timeout=2)
+        except (OSError, ValueError, RuntimeError, urllib.error.URLError):
+            return
+        if not isinstance(page, dict):
+            return
+        next_seq = page.get("next_seq")
+        if isinstance(next_seq, int) and next_seq < self.modal_events_cursor:
+            # The ring belongs to a new process run: its sequence restarted,
+            # so a cursor from the old run would page past everything.
+            self.modal_events_cursor = 0
+            self.modal_announcements = 0
+            self.dismissed_modal_announcements = 0
+            return
+        for item in page.get("events") or []:
+            if isinstance(item, dict) and item.get("kind") == "modal_announced":
+                self.modal_announcements += 1
+        if isinstance(next_seq, int):
+            self.modal_events_cursor = next_seq
+
     def keep_moving(self):
         """Dismiss the in-game surface so the session's frame can advance.
 
@@ -1783,9 +1824,19 @@ class ScenarioRun:
             # their frame forever.
             self.dismissals = 0
             self.hq_dismissals = 0
+            self.dismissed_modal_announcements = self.modal_announcements
             return
         if time.monotonic() - self.last_presented < SURFACE_RETRY_S:
             return
+        self.refresh_modal_announcements()
+        if self.modal_announcements != self.dismissed_modal_announcements:
+            # A new page was announced while the frame stayed held: the budget
+            # belongs to the page, not to the frame it holds. A single stuck
+            # page is announced once, so this re-arms per page without making
+            # the cap unbounded.
+            self.dismissed_modal_announcements = self.modal_announcements
+            self.dismissals = 0
+            self.hq_dismissals = 0
         if at_hq:
             # The HQ is not only a map: entering a mission can leave a
             # synchronized story popup holding frame 0 until every seat
