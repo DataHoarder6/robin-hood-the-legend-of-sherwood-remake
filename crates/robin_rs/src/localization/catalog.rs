@@ -299,6 +299,7 @@ mod tests {
         "HallExitHint",
         "HallNoExhibits",
         "SaveRecoveryGuidance",
+        "SaveRecoveryOpenReadOnly",
     ];
 
     #[test]
@@ -400,6 +401,7 @@ mod tests {
             "HallExitHint" => PortTextKey::HallExitHint,
             "HallNoExhibits" => PortTextKey::HallNoExhibits,
             "SaveRecoveryGuidance" => PortTextKey::SaveRecoveryGuidance,
+            "SaveRecoveryOpenReadOnly" => PortTextKey::SaveRecoveryOpenReadOnly,
             other => panic!("no PortTextKey for campaign catalogue row {other}"),
         }
     }
@@ -437,7 +439,7 @@ mod tests {
     fn recovery_guidance_keeps_its_named_placeholders() {
         for locale in [None, Some("de-DE")] {
             let guidance = text(locale, PortTextKey::SaveRecoveryGuidance);
-            for placeholder in ["{retry}", "{quit}", "{error}"] {
+            for placeholder in ["{retry}", "{read_only}", "{quit}", "{error}"] {
                 assert!(guidance.contains(placeholder), "{locale:?} {placeholder}");
             }
             assert!(!guidance.contains("{unknown}"));

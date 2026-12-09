@@ -6,9 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::host::ApplicationContext;
 use crate::ingame_menu::layout::{self, MenuRect, MenuTransform};
-use crate::ingame_menu::resources::{
-    IngameMenuResources, MT_BTN_CANCEL, MT_BTN_OK, MT_BTN_QUIT_GAME,
-};
+use crate::ingame_menu::resources::{IngameMenuResources, MT_BTN_OK, MT_BTN_QUIT_GAME};
 use crate::ingame_menu::widget_bridge::{self, ModalCursor, ModalInputState};
 use crate::localization::PortTextKey;
 use crate::renderer::Renderer;
@@ -24,6 +22,7 @@ pub struct SaveStoreOpenError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecoveryChoice {
     Retry,
+    OpenReadOnly,
     Cancel,
     Exit,
 }
@@ -103,7 +102,7 @@ impl RecoveryDialog {
         {
             choice = Some(match id {
                 0 => RecoveryChoice::Retry,
-                1 => RecoveryChoice::Cancel,
+                1 => RecoveryChoice::OpenReadOnly,
                 2 => RecoveryChoice::Exit,
                 _ => unreachable!("recovery button id"),
             });
@@ -154,7 +153,8 @@ async fn choose_recovery(
                 PortTextKey::SaveRecoveryGuidance,
                 &[
                     ("retry", dialog.labels[0].as_str()),
-                    ("quit", dialog.labels[1].as_str()),
+                    ("read_only", dialog.labels[1].as_str()),
+                    ("quit", dialog.labels[2].as_str()),
                     ("error", detail.as_str()),
                 ],
             )
@@ -342,12 +342,15 @@ async fn recover_attempt(
                 tracing::error!("{error}");
                 let dialog = dialog.get_or_insert_with(|| {
                     let (width, height) = resources.button_dimensions();
+                    let read_only = context
+                        .format_port_text(PortTextKey::SaveRecoveryOpenReadOnly, &[])
+                        .expect("save recovery read-only label is in the port catalogue");
                     let mut dialog = RecoveryDialog::new(
                         [
                             // No Retry token exists in the original menu table.
                             // TODO(i18n): add a translated recovery Retry action.
                             "Retry".to_string(),
-                            resources.menu_text.get(MT_BTN_CANCEL),
+                            read_only,
                             resources.menu_text.get(MT_BTN_QUIT_GAME),
                         ],
                         width,
@@ -367,6 +370,11 @@ async fn recover_attempt(
                 {
                     RecoveryChoice::Retry => {
                         attempt = retry(|| SaveGameManager::open_for_context(context));
+                    }
+                    RecoveryChoice::OpenReadOnly => {
+                        attempt = retry(|| {
+                            SaveGameManager::open_read_only_for_context(context, &error.detail)
+                        });
                     }
                     RecoveryChoice::Cancel => return OpenedSaveStore::Cancelled,
                     RecoveryChoice::Exit => return OpenedSaveStore::ExitRequested,
@@ -536,13 +544,18 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn stationary_pointer_can_retry_repeated_errors_then_external_repair() {
+    fn stationary_pointer_retries_after_unreadable_index_until_external_repair() {
         use crate::gfx_types::GameEvent;
         let directory = tempfile::tempdir().unwrap();
         let index = directory.path().join("saves.json");
-        std::fs::write(&index, b"broken").unwrap();
-        let mut dialog =
-            RecoveryDialog::new(["Retry".into(), "Cancel".into(), "Quit".into()], 100, 40);
+        // A directory at the index path is a deterministic read error even
+        // when tests run as a privileged user.
+        std::fs::create_dir(&index).unwrap();
+        let mut dialog = RecoveryDialog::new(
+            ["Retry".into(), "Open read-only".into(), "Quit".into()],
+            100,
+            40,
+        );
         let transform = MenuTransform::centered(640, 480);
         assert_eq!(
             dialog.handle_events(
@@ -568,12 +581,12 @@ mod tests {
             assert!(
                 retry(|| SaveGameManager::load_index(directory.path().to_str().unwrap())).is_err()
             );
-            assert_eq!(std::fs::read(&index).unwrap(), b"broken");
+            assert!(index.is_dir());
             // The returned error starts another render frame in the SAME
             // dialog; neither real nor synthetic mouse motion is required.
             assert_eq!(dialog.handle_events(&[], transform), None);
         }
-        std::fs::write(&index, br#"{"saves":[],"next_id":0}"#).unwrap();
+        std::fs::remove_dir(&index).unwrap();
         assert_eq!(
             dialog.handle_events(&[GameEvent::MouseDown(80, 370, 1, 1)], transform),
             None
@@ -587,17 +600,87 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn retry_requires_repaired_index_and_does_not_create_writable_fallback() {
+    fn retry_rebuilds_a_corrupt_index_instead_of_demanding_external_repair() {
         let directory = tempfile::tempdir().unwrap();
         let index = directory.path().join("saves.json");
         std::fs::write(&index, b"broken").unwrap();
-        let attempt = || SaveGameManager::load_index(directory.path().to_str().unwrap());
-        assert!(retry(attempt).is_err());
-        assert!(retry(attempt).is_err());
-        assert_eq!(std::fs::read(&index).unwrap(), b"broken");
-        // External repair is a test action, not something the recovery UI does.
-        std::fs::write(&index, br#"{"saves":[],"next_id":0}"#).unwrap();
-        assert_eq!(retry(attempt).unwrap().count(), 0);
+        let manager =
+            retry(|| SaveGameManager::load_index(directory.path().to_str().unwrap())).unwrap();
+        assert_eq!(manager.count(), 0);
+        let quarantined: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(".quarantined-saves.json-"))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(
+            std::fs::read(directory.path().join(&quarantined[0])).unwrap(),
+            b"broken"
+        );
+        let live: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+        assert_eq!(live["version"], crate::savegame::SAVE_INDEX_VERSION);
+        assert_eq!(live["saves"].as_array().unwrap().len(), 0);
+        assert_eq!(live["next_id"], 0);
+        // Reopening the rebuilt index succeeds without another quarantine.
+        assert_eq!(
+            retry(|| SaveGameManager::load_index(directory.path().to_str().unwrap()))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn recovery_dialog_offers_retry_and_read_only() {
+        use crate::gfx_types::{GameEvent, Keycode};
+        let transform = MenuTransform::centered(640, 480);
+        for (x, expected) in [
+            (80, RecoveryChoice::Retry),
+            (270, RecoveryChoice::OpenReadOnly),
+            (460, RecoveryChoice::Exit),
+        ] {
+            let mut dialog = RecoveryDialog::new(
+                ["Retry".into(), "Open read-only".into(), "Quit".into()],
+                100,
+                40,
+            );
+            assert_eq!(
+                dialog.handle_events(
+                    &[GameEvent::MouseMove {
+                        x,
+                        y: 370,
+                        xrel: 0,
+                        yrel: 0
+                    }],
+                    transform
+                ),
+                None
+            );
+            assert_eq!(
+                dialog.handle_events(&[GameEvent::MouseDown(x, 370, 1, 1)], transform),
+                None
+            );
+            assert_eq!(
+                dialog.handle_events(&[GameEvent::MouseUp(x, 370, 1)], transform),
+                Some(expected)
+            );
+        }
+        let mut dialog = RecoveryDialog::new(
+            ["Retry".into(), "Open read-only".into(), "Quit".into()],
+            100,
+            40,
+        );
+        assert_eq!(
+            dialog.handle_events(
+                &[GameEvent::KeyDown {
+                    keycode: Keycode::Escape,
+                    physical_key: None
+                }],
+                transform
+            ),
+            Some(RecoveryChoice::Cancel)
+        );
     }
 
     #[test]

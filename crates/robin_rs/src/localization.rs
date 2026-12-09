@@ -994,6 +994,7 @@ pub enum PortTextKey {
     HallExitHint,
     HallNoExhibits,
     SaveRecoveryGuidance,
+    SaveRecoveryOpenReadOnly,
     SpellforgeGameplayAllowLabel,
     SpellforgeGameplayAllowTooltip,
     SpellforgeManageContent,

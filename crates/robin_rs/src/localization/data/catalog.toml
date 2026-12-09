@@ -756,5 +756,9 @@ en = "No mission exhibits are available in this campaign."
 de = "In dieser Kampagne sind keine Missionsexponate verfügbar."
 
 [basic.SaveRecoveryGuidance]
-en = "Saves are unavailable. Repair the reported problem, then select {retry}. {quit} leaves this launch without saving. No files will be reset. Scroll with Up/Down or mouse wheel.\n\n{error}"
-de = "Speichern ist nicht möglich. Behebe das gemeldete Problem und wähle dann {retry}. {quit} beendet diesen Start ohne Speichern. Es werden keine Dateien zurückgesetzt. Mit Pfeiltasten oder Mausrad scrollen.\n\n{error}"
+en = "Saves are unavailable. Repair the reported problem, then select {retry}. Select {read_only} to continue without saving. {quit} leaves this launch. No files will be reset. Scroll with Up/Down or mouse wheel.\n\n{error}"
+de = "Speichern ist nicht möglich. Behebe das gemeldete Problem und wähle dann {retry}. Wähle {read_only}, um ohne Speichern fortzufahren. {quit} beendet diesen Start. Es werden keine Dateien zurückgesetzt. Mit Pfeiltasten oder Mausrad scrollen.\n\n{error}"
+
+[basic.SaveRecoveryOpenReadOnly]
+en = "Open read-only"
+de = "Schreibgeschützt öffnen"
