@@ -930,9 +930,12 @@ fn migrate_to_current(
 ///
 /// The current graph reproduces that behaviour through `CoopRules::default`
 /// (`team = [0; MAX_PLAYERS]`), so this migration asserts the boundary instead
-/// of rewriting the payload: a v96 document must not carry v97 data, and the
-/// decoded owners must hold exactly the v96 semantics. A future bump that
-/// makes a v96 field required needs a real migration arm here.
+/// of rewriting the payload: a v96 document must not carry a selected team or
+/// cooperative campaign data, and the decoded owners must hold exactly the
+/// v96 semantics. A re-serialized v96 save writes the decoded automatic party
+/// back as an explicit all-zero team, which is the same v96 behaviour and is
+/// therefore accepted. A future bump that makes a v96 field required needs a
+/// real migration arm here.
 fn migrate_96_to_97(document: &serde_json::Value, save: &GameSaveFile) -> Result<()> {
     use robin_engine::coop::{CoopRules, MAX_PLAYERS};
 
@@ -942,13 +945,9 @@ fn migrate_96_to_97(document: &serde_json::Value, save: &GameSaveFile) -> Result
                 bail!("version 96 save is missing the required CoopRules owner at {pointer}")
             }
             None | Some(serde_json::Value::Null) => {}
-            Some(owner) => {
-                let owner = owner.as_object().ok_or_else(|| {
-                    anyhow::anyhow!("version 96 save has a non-object CoopRules owner at {pointer}")
-                })?;
-                if owner.contains_key("team") {
-                    bail!("version 96 save carries the version 97 team field at {pointer}");
-                }
+            Some(owner) if owner.is_object() => {}
+            Some(_) => {
+                bail!("version 96 save has a non-object CoopRules owner at {pointer}")
             }
         }
     }
@@ -985,7 +984,7 @@ fn migrate_96_to_97(document: &serde_json::Value, save: &GameSaveFile) -> Result
     for (owner, rules) in owners {
         if rules.team != automatic_party {
             bail!(
-                "version 96 save decoded a non-automatic team at {owner}: {:?}",
+                "version 96 save decoded a selected team at {owner}: {:?}; v96 has no team field",
                 rules.team
             );
         }
@@ -1153,8 +1152,18 @@ impl GameSaveFile {
     }
 
     /// Write the save file to disk as JSON.
+    ///
+    /// Only the current schema is written. A loaded save from an older
+    /// supported version keeps its source version for catalog identity, so it
+    /// is refused here instead of being re-written under a stale label.
     pub fn write_to(&self, path: &Path) -> Result<()> {
         self.validate_current_schema()?;
+        if self.header.version != SAVE_FORMAT_VERSION {
+            bail!(
+                "save payload is not the current schema: expected version {SAVE_FORMAT_VERSION}, got {}",
+                self.header.version
+            );
+        }
         let json = serde_json::to_string_pretty(self).context("serializing save file")?;
         atomic_write(path, json.as_bytes())
             .with_context(|| format!("writing save file {}", path.display()))
@@ -1220,29 +1229,16 @@ impl GameSaveFile {
             .validate_history_schema()
             .map_err(anyhow::Error::msg)
             .context("validating campaign history")?;
-        save.validate_decoded_schema()?;
+        save.validate_current_schema()?;
         Ok(save)
     }
 
-    /// Validate a freshly decoded payload. The header keeps its source version
-    /// here: the catalog and autosave manifest still hold that version, and
-    /// identity checks compare against it.
-    fn validate_decoded_schema(&self) -> Result<()> {
-        self.header.validate()?;
-        self.validate_payload_integrity()
-    }
-
     /// Validate cross-field invariants that require both the header and the
-    /// authoritative engine snapshot, for a save that is about to be written.
-    /// Only the current schema may be written.
+    /// authoritative engine snapshot. The header may carry any supported
+    /// source version: a loaded save keeps its version for catalog identity,
+    /// while [`write_to`](Self::write_to) refuses to write a non-current one.
     pub fn validate_current_schema(&self) -> Result<()> {
         self.header.validate()?;
-        if self.header.version != SAVE_FORMAT_VERSION {
-            bail!(
-                "save payload is not the current schema: expected version {SAVE_FORMAT_VERSION}, got {}",
-                self.header.version
-            );
-        }
         self.validate_payload_integrity()
     }
 
@@ -1768,7 +1764,7 @@ mod tests {
     }
 
     #[test]
-    fn version_96_document_with_v97_team_field_is_rejected() {
+    fn version_96_document_with_selected_team_is_rejected() {
         let (engine, _) = fresh_engine();
         let host = Host::scratch(800.0, 600.0);
         let mut document = serde_json::to_value(GameSaveFile::capture(
@@ -1779,15 +1775,43 @@ mod tests {
         ))
         .unwrap();
         document["header"]["version"] = serde_json::json!(96);
+        document["engine"]["control"]["sim_config"]["coop"]["team"] =
+            serde_json::json!([b'R', 0, 0, 0, 0]);
         let directory = tempdir().unwrap();
         let path = directory.path().join("mislabelled.json");
         fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
         let error = GameSaveFile::read_from(&path)
             .err()
-            .expect("a v96-labelled document carrying v97 data is rejected");
+            .expect("a v96-labelled document carrying a selected team is rejected");
         assert!(
-            format!("{error:#}").contains("version 96 save carries the version 97 team field"),
+            format!("{error:#}").contains("version 96 save decoded a selected team"),
             "{error:#}"
+        );
+    }
+
+    #[test]
+    fn version_96_document_with_explicit_automatic_team_still_loads() {
+        // Re-serializing a loaded v96 save writes its decoded automatic party
+        // back as an explicit all-zero team; that is still v96 behaviour.
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let mut document = version_96_document(GameSaveFile::capture(
+            &engine,
+            &host,
+            7,
+            "round-tripped v96".into(),
+        ));
+        document["engine"]["control"]["sim_config"]["coop"]["team"] =
+            serde_json::json!([0, 0, 0, 0, 0]);
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("round-tripped.json");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let loaded = GameSaveFile::read_from(&path)
+            .expect("the automatic party is the v96 semantics even when explicit");
+        assert_eq!(loaded.header.version, 96);
+        assert_eq!(
+            loaded.engine.sim_config().coop.team,
+            [0; robin_engine::coop::MAX_PLAYERS]
         );
     }
 
