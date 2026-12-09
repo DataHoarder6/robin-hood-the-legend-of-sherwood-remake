@@ -1466,8 +1466,19 @@ pub(super) fn prepare_peer_session(
     // Claim/reclaim a seat by authenticated owner, never by editable nickname.
     let (seat_claim, write_rx) = {
         let mut p = context.peers.lock();
+<<<<<<< HEAD
         // The transition gate and the seat claim must see one reservation set.
         p.expire_seat_reservations(web_time::Instant::now());
+=======
+        // A commit detached this generation's writers: the mission is leaving.
+        // A seat admitted now would be welcomed into a mission that can never
+        // run, and the replacement mission is the one it must join instead.
+        if p.transitions.departing() {
+            return Err(MultiplayerError::Handshake(
+                "host is changing missions; this generation has committed its exit".into(),
+            ));
+        }
+>>>>>>> 36d5d92 (fix(multiplayer): refuse seats into a mission that committed its exit)
         let returning_seat = p.sessions.owner_seat(owner);
         if let Some(transition) = p.transitions.pending()
             && !returning_seat.is_some_and(|seat| transition.awaiting.contains(&seat))

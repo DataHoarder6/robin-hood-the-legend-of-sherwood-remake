@@ -175,6 +175,12 @@ pub(super) struct ExpiredTransition {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct SnapshotTransitions {
     pending: Option<PendingSnapshotTransition>,
+    /// The transition commit has detached this generation's writers: the
+    /// mission is leaving and must admit no new seat. A late connection would
+    /// otherwise claim a seat in a mission that can never run again and be
+    /// welcomed with the departing mission's identity.
+    #[serde(default)]
+    departing: bool,
 }
 
 impl SnapshotTransitions {
@@ -254,6 +260,13 @@ impl SnapshotTransitions {
         if !self.pending.as_ref()?.awaiting.is_empty() {
             return None;
         }
+        self.departing = true;
         Some(self.pending.take().expect("checked pending transition").id)
+    }
+
+    /// Whether a committed transition has already detached this generation's
+    /// writers, so no new seat may be admitted into it.
+    pub(super) fn departing(&self) -> bool {
+        self.departing
     }
 }
