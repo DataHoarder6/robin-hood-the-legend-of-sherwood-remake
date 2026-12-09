@@ -9,8 +9,8 @@ now newer than this build. Loading runs the explicit migration chain:
 
 - **96 → 97** (`migrate_96_to_97`): `CoopRules.team` did not exist; the party
   was automatic, which the current graph reads as `team = [0; MAX_PLAYERS]`.
-  The migration asserts that a v96 document carries no v97 team or campaign
-  data.
+  The migration rejects a selected team or campaign data in a v96 document;
+  an explicit all-zero team is the same automatic party and stays loadable.
 
 Adding a field under an already released version keeps its `#[serde(default)]`
 until a version bump gives it a migration arm; a new version without a
