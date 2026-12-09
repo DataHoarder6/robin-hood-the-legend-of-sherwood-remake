@@ -72,6 +72,11 @@ use super::*;
 // does not decode with this build, and v16 names the layout those additions
 // produce. The datadir layout is unchanged (mission payloads are separate
 // files), so only the mission magic advances.
+// Schema v25: the datadir's `levels` map embeds `LoadedLevel`, so it carries
+// the same drifted mission records as v16's mission payload. v24 was declared
+// before those fields existed and its data no longer decodes; v25 names the
+// layout they produce. Only the datadir magic advances: mission payloads are
+// at v16 (above).
 // Release checklist: a version bump must ship with regenerated datadir.bin and
 // affected mission payloads, not just changed constants. Update the matching
 // magic tags and schema contract fixtures; package and validate the
@@ -81,13 +86,13 @@ use super::*;
 // format, not saves. Only incompatible encoded layouts or codec changes require
 // a bump; gameplay-only changes do not. Supporting an older layout requires an
 // explicit decoder/migration, since bitcode does not infer missing fields.
-pub(super) const SHIPPING_DATADIR_MAGIC: [u8; 8] = *b"RHDDNA24";
+pub(super) const SHIPPING_DATADIR_MAGIC: [u8; 8] = *b"RHDDNA25";
 pub(super) const SHIPPING_MISSION_MAGIC: [u8; 8] = *b"RHMISN16";
 /// The mission magic's version-independent prefix: a payload carrying it is a
 /// mission payload of some version, so a mismatch can name that version
 /// instead of reporting an opaque magic or bitcode failure.
 const SHIPPING_MISSION_MAGIC_FAMILY: &[u8] = b"RHMISN";
-pub const SHIPPING_DATADIR_VERSION: u32 = 24;
+pub const SHIPPING_DATADIR_VERSION: u32 = 25;
 pub const SHIPPING_MISSION_VERSION: u32 = 16;
 
 /// Encode the versioned native-bitcode payload stored inside `datadir.bin`.

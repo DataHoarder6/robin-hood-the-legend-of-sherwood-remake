@@ -2229,7 +2229,7 @@ A list of which additional features we have added, which ones we might still wan
   install materializes the exact tile grids, and variant chunks declare their
   family-hub chunks as explicit dependencies. Shipped since datadir/mission
   schema v9/v10 (star-2), with the match-gated bitstream in v17; today's wire
-  is datadir v24 / mission v16. Measures the full character corpus at roughly
+  is datadir v25 / mission v16. Measures the full character corpus at roughly
   2.3x smaller than zstd-19, and family variants at ~3.9x. Frozen
   blob/wire/pixel/simulation-hash contracts live in
   `crates/robin_assets/src/shipping_v18_contract.rs`; measurements and history

@@ -153,8 +153,8 @@ fn v15_payload_is_rejected_with_its_version_named() {
 /// every live field explicitly: a renamed or removed field fails to compile,
 /// and an added field changes the live encoding while the mirror keeps the
 /// old one, so the equality test below fails.
-#[derive(Debug, bitcode::Encode)]
-struct FrozenRawSoldier {
+#[derive(Debug, Serialize, Deserialize, bitcode::Encode)]
+pub(super) struct FrozenRawSoldier {
     position_x: u16,
     position_y: u16,
     direction: u32,
@@ -212,8 +212,8 @@ impl From<&RawSoldier> for FrozenRawSoldier {
     }
 }
 
-#[derive(Debug, bitcode::Encode)]
-struct FrozenRawDoor {
+#[derive(Debug, Serialize, Deserialize, bitcode::Encode)]
+pub(super) struct FrozenRawDoor {
     approach_prepared: bool,
     passage_states: Vec<PassageStateRequirement>,
     world_endpoints: Option<PhysicalStairDoor>,
@@ -265,8 +265,8 @@ impl From<&RawDoor> for FrozenRawDoor {
     }
 }
 
-#[derive(Debug, bitcode::Encode)]
-struct FrozenRawReinforcementPoint {
+#[derive(Debug, Serialize, Deserialize, bitcode::Encode)]
+pub(super) struct FrozenRawReinforcementPoint {
     kind: ReinforcementEntryKind,
     target: Option<(i16, i16)>,
     x: i16,
@@ -294,8 +294,8 @@ impl From<&RawReinforcementPoint> for FrozenRawReinforcementPoint {
     }
 }
 
-#[derive(Debug, bitcode::Encode)]
-struct FrozenRawTacticData {
+#[derive(Debug, Serialize, Deserialize, bitcode::Encode)]
+pub(super) struct FrozenRawTacticData {
     reinforcement_points: Vec<FrozenRawReinforcementPoint>,
     reinforcement_budget: RawReinforcementBudget,
     ambush_points: Vec<RawAmbushPoint>,
