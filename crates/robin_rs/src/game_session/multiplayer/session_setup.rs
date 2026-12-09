@@ -198,7 +198,7 @@ pub(super) async fn establish(
                 {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while Instant::now() < deadline {
-                        match channels.incoming.recv_timeout(Duration::from_millis(100)) {
+                        match channels.recv_timeout_event(Duration::from_millis(100)) {
                             Ok(NetEvent::AssignedLocalSeat(seat)) => {
                                 assert_eq!(
                                     seat, session.seat,

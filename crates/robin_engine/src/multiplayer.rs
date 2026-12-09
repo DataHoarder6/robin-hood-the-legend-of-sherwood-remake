@@ -23,7 +23,7 @@ pub use coop_pause::{CoopPauseBarrier, PauseBarrierOutcome};
 use crate::engine::Engine;
 use crate::player_command::{DialogResult, ModalKind, PlayerCommand, PlayerId, PlayerInput};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 
@@ -339,15 +339,134 @@ pub const MAX_SNAPSHOT_FRAME_BYTES: usize = 128 * 1024 * 1024;
 /// Events a nested modal loop may defer back to the main drain.
 pub const MAX_DEFERRED_EVENTS: usize = 256;
 /// Events the transport may queue for the game loop before the producer must
-/// apply its policy. Worst-case peer-driven bytes: this x the largest
-/// client-to-server frame class.
+/// apply its policy. Byte-wise, the large payloads are additionally bounded by
+/// [`MAX_QUEUED_EVENT_BYTES`]: the count alone would allow 256 x 128 MiB.
 pub const MAX_INCOMING_EVENTS: usize = 256;
-/// Commands the game loop may queue for the transport bridge.
+/// Commands the game loop may queue for the transport bridge. This side is
+/// produced by the local game loop, not by a peer: its worst case is 128 host
+/// commands, each carrying at most one snapshot payload, which is the host's
+/// own memory. Peer-driven payloads are the incoming side, byte-bounded by
+/// [`MAX_QUEUED_EVENT_BYTES`].
 pub const MAX_OUTGOING_COMMANDS: usize = 128;
 
-/// The transport end of the event channel. Bounded: a producer that finds it
-/// full applies its policy instead of growing the host's memory.
-pub type NetEventSender = SyncSender<NetEvent>;
+/// Largest payload bytes one event channel may hold at once: two snapshot
+/// payloads (an initial snapshot and a pending transition) plus slack for a
+/// content chunk. Small events are covered by the count bound.
+pub const MAX_QUEUED_EVENT_BYTES: usize =
+    2 * MAX_SNAPSHOT_FRAME_BYTES + DISTRIBUTED_MOD_CHUNK_LIMIT;
+
+/// Byte budget shared by the two ends of one event channel.
+#[derive(Debug)]
+pub struct EventByteBudget {
+    queued: AtomicUsize,
+    limit: usize,
+}
+
+impl EventByteBudget {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            queued: AtomicUsize::new(0),
+            limit,
+        })
+    }
+
+    /// Reserve `bytes`; `false` when the channel's byte budget is exhausted.
+    pub fn try_reserve(&self, bytes: usize) -> bool {
+        let mut queued = self.queued.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = queued.checked_add(bytes).filter(|next| *next <= self.limit) else {
+                return false;
+            };
+            match self.queued.compare_exchange_weak(
+                queued,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => queued = actual,
+            }
+        }
+    }
+
+    /// Return a reservation made by [`Self::try_reserve`].
+    pub fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.queued.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Bytes one event occupies in the channel's byte budget. Only payloads that
+/// can be large are charged; everything else is covered by the count bound.
+pub fn net_event_bytes(event: &NetEvent) -> usize {
+    match event {
+        NetEvent::InitialSnapshot { engine_bytes, .. } => engine_bytes.len(),
+        NetEvent::PrepareSnapshotTransition { payload, .. } => {
+            usize::try_from(payload.payload_bytes())
+                .expect("a snapshot payload fits in usize on every supported target")
+        }
+        NetEvent::ContentChunk(chunk) => chunk.bytes.len(),
+        _ => 0,
+    }
+}
+
+/// The transport end of the event channel. Bounded by count and by the bytes
+/// of large payloads: a producer that finds it full applies its policy instead
+/// of growing the host's memory.
+#[derive(Clone)]
+pub struct NetEventSender {
+    tx: SyncSender<NetEvent>,
+    bytes: Arc<EventByteBudget>,
+}
+
+impl NetEventSender {
+    /// Wrap a raw sender with its own byte budget. Only the [`NetChannels`]
+    /// that owns the matching receiver releases that budget; a raw test
+    /// channel should carry only small events.
+    pub fn new(tx: SyncSender<NetEvent>) -> Self {
+        Self {
+            tx,
+            bytes: EventByteBudget::new(MAX_QUEUED_EVENT_BYTES),
+        }
+    }
+
+    fn with_budget(tx: SyncSender<NetEvent>, bytes: Arc<EventByteBudget>) -> Self {
+        Self { tx, bytes }
+    }
+
+    /// Send one event, waiting for both the count and the byte budget.
+    pub fn send(&self, event: NetEvent) -> Result<(), std::sync::mpsc::SendError<NetEvent>> {
+        let mut event = event;
+        loop {
+            match self.try_send(event) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(returned)) => {
+                    event = returned;
+                    std::thread::yield_now();
+                }
+                Err(TrySendError::Disconnected(returned)) => {
+                    return Err(std::sync::mpsc::SendError(returned));
+                }
+            }
+        }
+    }
+
+    pub fn try_send(&self, event: NetEvent) -> Result<(), TrySendError<NetEvent>> {
+        let bytes = net_event_bytes(&event);
+        if !self.bytes.try_reserve(bytes) {
+            return Err(TrySendError::Full(event));
+        }
+        match self.tx.try_send(event) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.bytes.release(bytes);
+                Err(error)
+            }
+        }
+    }
+}
+
 /// The transport end of the command channel.
 pub type NetOutboundSender = SyncSender<NetOutbound>;
 
@@ -920,6 +1039,9 @@ pub fn seat_in_mask(mask: u32, seat: PlayerId) -> bool {
 /// Channel pair + frame cursor held by the [`crate::engine_manager::EngineManager`].
 pub struct NetChannels {
     pub outgoing: NetOutboundSender,
+    /// Events from the transport. Read through [`Self::try_recv_event`] or
+    /// [`Self::recv_timeout_event`]: those release the channel's byte budget,
+    /// which reading the raw receiver directly would leak.
     pub incoming: Receiver<NetEvent>,
     pub deferred_events: Arc<Mutex<std::collections::VecDeque<NetEvent>>>,
     pub frame_cursor: FrameCursor,
@@ -937,6 +1059,9 @@ pub struct NetChannels {
     next_transition_sequence: AtomicU64,
     command_worker_closed: AtomicBool,
     gameplay_input_enabled: AtomicBool,
+    /// Byte budget shared with the event sender; released as events leave the
+    /// transport and deferred queues.
+    event_bytes: Arc<EventByteBudget>,
 }
 
 impl NetChannels {
@@ -950,8 +1075,29 @@ impl NetChannels {
         FrameCursor,
         InitialSnapshot,
     ) {
-        let (out_tx, out_rx) = sync_channel::<NetOutbound>(MAX_OUTGOING_COMMANDS);
-        let (in_tx, in_rx) = sync_channel::<NetEvent>(MAX_INCOMING_EVENTS);
+        Self::with_limits(
+            MAX_INCOMING_EVENTS,
+            MAX_OUTGOING_COMMANDS,
+            MAX_QUEUED_EVENT_BYTES,
+        )
+    }
+
+    /// [`Self::new`] with explicit capacities: the test seam for the byte budget.
+    fn with_limits(
+        incoming_events: usize,
+        outgoing_commands: usize,
+        queued_event_bytes: usize,
+    ) -> (
+        Self,
+        NetEventSender,
+        Receiver<NetOutbound>,
+        FrameCursor,
+        InitialSnapshot,
+    ) {
+        let (out_tx, out_rx) = sync_channel::<NetOutbound>(outgoing_commands);
+        let (in_tx, in_rx) = sync_channel::<NetEvent>(incoming_events);
+        let event_bytes = EventByteBudget::new(queued_event_bytes);
+        let in_tx = NetEventSender::with_budget(in_tx, Arc::clone(&event_bytes));
         let cursor = new_frame_cursor();
         let snapshot = Arc::new(std::sync::Mutex::new(None));
         let deferred_events = Arc::new(Mutex::new(std::collections::VecDeque::new()));
@@ -969,6 +1115,7 @@ impl NetChannels {
                 next_transition_sequence: AtomicU64::new(0),
                 command_worker_closed: AtomicBool::new(false),
                 gameplay_input_enabled: AtomicBool::new(true),
+                event_bytes,
             },
             in_tx,
             out_rx,
@@ -1114,9 +1261,23 @@ impl NetChannels {
             .expect("multiplayer deferred event queue poisoned")
             .pop_front()
         {
+            self.event_bytes.release(net_event_bytes(&event));
             return Ok(event);
         }
-        self.incoming.try_recv()
+        let event = self.incoming.try_recv()?;
+        self.event_bytes.release(net_event_bytes(&event));
+        Ok(event)
+    }
+
+    /// Blocking receive for owners that wait on the game loop's behalf. Use
+    /// this instead of the raw receiver so the byte budget stays exact.
+    pub fn recv_timeout_event(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<NetEvent, std::sync::mpsc::RecvTimeoutError> {
+        let event = self.incoming.recv_timeout(timeout)?;
+        self.event_bytes.release(net_event_bytes(&event));
+        Ok(event)
     }
 
     /// Poll only the transport receiver.  Modal loops use this to
@@ -1125,7 +1286,9 @@ impl NetChannels {
         if self.command_worker_closed.load(Ordering::Acquire) {
             return Err(std::sync::mpsc::TryRecvError::Disconnected);
         }
-        self.incoming.try_recv()
+        let event = self.incoming.try_recv()?;
+        self.event_bytes.release(net_event_bytes(&event));
+        Ok(event)
     }
 
     /// Push events back in front of the main game-loop drain. Refused whole
@@ -1135,11 +1298,14 @@ impl NetChannels {
         if events.is_empty() {
             return Ok(());
         }
+        let bytes = events.iter().map(net_event_bytes).sum::<usize>();
         let mut deferred = self
             .deferred_events
             .lock()
             .expect("multiplayer deferred event queue poisoned");
-        if events.len() > MAX_DEFERRED_EVENTS.saturating_sub(deferred.len()) {
+        if events.len() > MAX_DEFERRED_EVENTS.saturating_sub(deferred.len())
+            || !self.event_bytes.try_reserve(bytes)
+        {
             return Err(DeferredQueueFull {
                 queued: deferred.len(),
                 requested: events.len(),
@@ -1613,6 +1779,36 @@ mod tests {
         assert!(
             matches!(channels.try_recv_event(), Ok(NetEvent::Note(note)) if note == "after drain")
         );
+    }
+
+    #[test]
+    fn event_byte_budget_bounds_large_payloads_and_is_released_on_receive() {
+        use super::*;
+        let (channels, incoming, _outgoing, _, _) = NetChannels::with_limits(8, 8, 8);
+        incoming
+            .try_send(NetEvent::InitialSnapshot {
+                frame: 0,
+                engine_bytes: vec![0; 8],
+            })
+            .unwrap();
+        assert!(matches!(
+            incoming.try_send(NetEvent::InitialSnapshot {
+                frame: 0,
+                engine_bytes: vec![0; 1],
+            }),
+            Err(std::sync::mpsc::TrySendError::Full(_))
+        ));
+        // Receiving releases the payload's budget.
+        assert!(matches!(
+            channels.try_recv_event(),
+            Ok(NetEvent::InitialSnapshot { .. })
+        ));
+        incoming
+            .try_send(NetEvent::InitialSnapshot {
+                frame: 0,
+                engine_bytes: vec![0; 8],
+            })
+            .unwrap();
     }
 
     #[test]

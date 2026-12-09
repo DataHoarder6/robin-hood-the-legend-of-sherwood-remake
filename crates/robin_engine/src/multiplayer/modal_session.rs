@@ -438,7 +438,9 @@ impl NetChannels {
                     }
                 }
                 event @ NetEvent::ModalProposal { .. } => self.defer_modal_event(event)?,
-                event => self.try_defer_events(vec![event])?,
+                event => self
+                    .try_defer_events(vec![event])
+                    .map_err(|error| error.to_string())?,
             }
         }
         if is_host {
@@ -1183,33 +1185,40 @@ impl NetChannels {
             result,
             requested_frame: self.current_frame(),
         };
-        {
+        let inserted = {
             let mut sync = self
                 .modal_sync
                 .lock()
                 .map_err(|_| "modal state lock poisoned")?;
-            let duplicate = sync
+            if sync
                 .local_proposals
                 .iter()
-                .any(|old| old.instance == proposal.instance && old.kind == proposal.kind);
-            if !duplicate {
+                .any(|old| old.instance == proposal.instance && old.kind == proposal.kind)
+            {
+                false
+            } else {
                 if sync.local_proposals.len() >= MAX_LOCAL_MODAL_PROPOSALS {
                     return Err("too many pending modal proposals".to_string());
                 }
                 // Retained before the send so the cap is exact under concurrent
                 // proposers; rolled back if the channel is gone.
                 sync.local_proposals.push(proposal.clone());
+                true
             }
-        }
+        };
         if let Err(error) = self
             .outgoing
             .try_send(NetOutbound::ModalProposal(proposal.clone()))
         {
-            self.modal_sync
-                .lock()
-                .map_err(|_| "modal state lock poisoned")?
-                .local_proposals
-                .retain(|old| old.instance != proposal.instance || old.kind != proposal.kind);
+            // Only a proposal this call retained is rolled back: an already
+            // retained duplicate must stay for the reconnect resend.
+            if inserted {
+                self.modal_sync
+                    .lock()
+                    .map_err(|_| "modal state lock poisoned")?
+                    .local_proposals
+                    .retain(|old| old.instance != proposal.instance || old.kind != proposal.kind);
+            }
             return Err(format!(
                 "multiplayer modal proposal channel is closed: {error}"
             ));
@@ -2069,6 +2078,31 @@ mod tests {
         assert_eq!(
             client.modal_sync.lock().unwrap().local_proposals.len(),
             MAX_LOCAL_MODAL_PROPOSALS
+        );
+    }
+
+    #[test]
+    fn failed_proposal_resend_keeps_the_retained_proposal() {
+        let (client, _input, output) = fixture();
+        let instance = ModalInstanceId {
+            session_id: client.session_id().unwrap(),
+            opened_frame: 0,
+            occurrence: 1,
+        };
+        let kind = story();
+        client
+            .propose_modal_dismiss(instance, kind.clone(), DialogResult::Completed)
+            .unwrap();
+        drop(output);
+        assert!(
+            client
+                .propose_modal_dismiss(instance, kind, DialogResult::Completed)
+                .is_err()
+        );
+        assert_eq!(
+            client.modal_sync.lock().unwrap().local_proposals.len(),
+            1,
+            "a failed duplicate send must not drop the entry the reconnect resend owns"
         );
     }
 }

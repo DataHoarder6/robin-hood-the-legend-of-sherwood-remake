@@ -1071,6 +1071,12 @@ async fn send_client_outgoing(
 pub(super) mod tests {
     use super::*;
 
+    fn event_channel() -> (NetEventSender, std::sync::mpsc::Receiver<NetEvent>) {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+        (NetEventSender::new(tx), rx)
+    }
+
     /// Run the shared session handler.
     pub(in crate::multiplayer) fn handle(
         incoming: &NetEventSender,
@@ -1166,8 +1172,7 @@ pub(super) mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn giving_up_publishes_the_fatal_that_ends_the_session() {
-        let (tx, rx) =
-            std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+        let (tx, rx) = event_channel();
         let ReconnectStep::Spent(error) = reconnect_step(
             Some(web_time::Instant::now()),
             Duration::ZERO,
@@ -1204,8 +1209,7 @@ pub(super) mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn begin_sim_is_released_immediately() {
-        let (tx, rx) =
-            std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+        let (tx, rx) = event_channel();
         handle(&tx, begin_sim()).unwrap();
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -1220,8 +1224,7 @@ pub(super) mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn begin_sim_requires_a_live_local_receiver() {
-        let (tx, rx) =
-            std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+        let (tx, rx) = event_channel();
         drop(rx);
         assert!(
             handle(&tx, begin_sim())
@@ -1234,8 +1237,7 @@ pub(super) mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn wrong_direction_messages_are_client_only_errors() {
-        let (tx, rx) =
-            std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+        let (tx, rx) = event_channel();
         assert!(
             handle(
                 &tx,

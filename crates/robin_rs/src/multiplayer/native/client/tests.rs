@@ -2,10 +2,16 @@
 //! shared session handler, outbound gameplay validation, and reconnect state.
 use super::{ClientTransport, NativeClientTransport};
 use crate::multiplayer::MultiplayerError;
+use crate::multiplayer::NetEventSender;
 use crate::multiplayer::client_protocol::{ReconnectIdentity, validate_reconnect_state};
 use crate::multiplayer::client_session::tests::{begin_sim, handle};
 use robin_engine::multiplayer::{NetEvent, NetMsg, NetOutbound};
 use robin_engine::player_command::PlayerId;
+
+fn event_channel() -> (NetEventSender, std::sync::mpsc::Receiver<NetEvent>) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+    (NetEventSender::new(tx), rx)
+}
 
 /// A host that finishes its stream cleanly at a frame boundary (no `Reject`)
 /// is a transport drop. The client publishes `Disconnected` and reconnects.
@@ -112,8 +118,7 @@ fn host_stream_close(commit_transition: bool) {
         .recv_timeout(Duration::from_secs(30))
         .expect("fake host address");
 
-    let (client_in_tx, client_in_rx) =
-        std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+    let (client_in_tx, client_in_rx) = event_channel();
     let (_client_out_tx, client_out_rx) = std::sync::mpsc::channel();
     let mut client = super::connect_client_with_key(
         iroh::SecretKey::generate(),
@@ -168,7 +173,7 @@ fn client_gameplay_wire_msg(outgoing: NetOutbound) -> Result<NetMsg, Multiplayer
 
 #[test]
 fn begin_sim_requires_a_live_local_receiver() {
-    let (tx, rx) = std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+    let (tx, rx) = event_channel();
     drop(rx);
     assert!(
         handle(&tx, begin_sim())
@@ -199,8 +204,7 @@ fn offer() -> robin_engine::multiplayer::DistributedModOffer {
 
 #[test]
 fn native_gameplay_rejects_late_content_and_opening_messages() {
-    let (incoming_tx, incoming_rx) =
-        std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+    let (incoming_tx, incoming_rx) = event_channel();
     assert!(
         handle(&incoming_tx, NetMsg::ContentOffer { offer: offer() })
             .unwrap_err()
@@ -358,8 +362,7 @@ fn reconnect_rejects_identity_change_and_adopts_host_context() {
 
 #[test]
 fn host_reconnect_directive_ends_the_complete_client_session() {
-    let (incoming_tx, _incoming_rx) =
-        std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+    let (incoming_tx, _incoming_rx) = event_channel();
     let error = handle(
         &incoming_tx,
         NetMsg::ReconnectRequired {
@@ -394,8 +397,7 @@ fn reconnect_discards_commands_queued_for_abandoned_session() {
 
 #[test]
 fn client_transition_events_preserve_exact_prepare_bytes_and_commit_id() {
-    let (incoming_tx, incoming_rx) =
-        std::sync::mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+    let (incoming_tx, incoming_rx) = event_channel();
     let id = robin_engine::multiplayer::SnapshotTransitionId {
         session_id: robin_engine::multiplayer::MultiplayerSessionId([5; 32]),
         sequence: 9,

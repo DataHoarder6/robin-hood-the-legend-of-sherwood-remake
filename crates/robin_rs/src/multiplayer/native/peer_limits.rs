@@ -152,12 +152,13 @@ pub(super) struct PeerBudget {
 }
 
 impl PeerBudget {
-    /// A full bucket anchored at `now_ms`.
-    pub(super) fn new(now_ms: u64) -> Self {
+    /// A full bucket. It starts at capacity, so the refill anchor only matters
+    /// after the first charge, which sets it to the real monotonic clock.
+    pub(super) fn full() -> Self {
         Self {
             messages: PEER_MESSAGE_BUDGET,
             bytes: PEER_BYTE_BUDGET,
-            last_refill_ms: now_ms,
+            last_refill_ms: 0,
             inputs: BTreeMap::new(),
         }
     }
@@ -277,7 +278,7 @@ mod tests {
 
     #[test]
     fn peer_budget_is_a_pure_token_bucket() {
-        let mut budget = PeerBudget::new(0);
+        let mut budget = PeerBudget::full();
         for _ in 0..PEER_MESSAGE_BUDGET {
             budget.charge(0, 0).unwrap();
         }
@@ -299,7 +300,7 @@ mod tests {
             Err(PeerLimit::Messages)
         );
 
-        let mut budget = PeerBudget::new(0);
+        let mut budget = PeerBudget::full();
         let half = PEER_BYTE_BUDGET / 2 + 1;
         budget.charge(0, half).unwrap();
         assert_eq!(budget.charge(0, half), Err(PeerLimit::Bytes));
@@ -308,7 +309,7 @@ mod tests {
 
     #[test]
     fn peer_budget_tracks_inputs_per_target_frame() {
-        let mut budget = PeerBudget::new(0);
+        let mut budget = PeerBudget::full();
         for _ in 0..MAX_INPUTS_PER_SEAT_FRAME {
             budget.charge_input(1000).unwrap();
         }

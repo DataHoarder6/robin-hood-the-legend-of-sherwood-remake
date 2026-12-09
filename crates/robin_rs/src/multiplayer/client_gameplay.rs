@@ -103,10 +103,15 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    fn event_channel() -> (NetEventSender, mpsc::Receiver<NetEvent>) {
+        let (tx, rx) = mpsc::sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+        (NetEventSender::new(tx), rx)
+    }
+
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn lifecycle_delivery_preserves_reconnect_order() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         deliver_lifecycle(
             &tx,
             [
@@ -138,7 +143,7 @@ mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn lost_lifecycle_receiver_stops_before_advancing_to_readiness() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         drop(rx);
         let attempted = std::cell::Cell::new(0);
         let events = [
@@ -209,7 +214,7 @@ mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn begin_sim_is_forwarded_with_its_exact_start_barrier() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         assert!(
             forward(
                 NetMsg::BeginSim {
@@ -233,7 +238,7 @@ mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn local_delivery_preserves_order_and_reports_closed_game_loop() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = event_channel();
         for frame in [7, 8] {
             assert!(
                 forward(

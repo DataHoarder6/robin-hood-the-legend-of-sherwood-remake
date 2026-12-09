@@ -315,9 +315,6 @@ pub(super) struct ServerPeers {
     pub(super) readiness: ReadyBarrier,
     pub(super) transitions: SnapshotTransitions,
     pub(super) modals: robin_engine::multiplayer::ModalRecoveryState,
-    /// Per-seat inbound budgets, created with a seat claim and removed with
-    /// the generation that owns it.
-    pub(super) budgets: HashMap<u8, PeerBudget>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -406,7 +403,6 @@ impl ServerPeers {
             readiness: ReadyBarrier::default(),
             transitions: SnapshotTransitions::default(),
             modals: Default::default(),
-            budgets: HashMap::new(),
         }
     }
 
@@ -416,7 +412,6 @@ impl ServerPeers {
             readiness: ReadyBarrier::default(),
             transitions: SnapshotTransitions::default(),
             modals: Default::default(),
-            budgets: HashMap::new(),
         }
     }
 
@@ -502,15 +497,17 @@ pub(super) fn commit_snapshot_transition(
         written,
     });
     for (seat, writer) in &senders {
-        if writer
-            .try_send(NetMsg::CommitSnapshotTransition { id })
-            .is_err()
-        {
+        if let Err(error) = writer.try_send(NetMsg::CommitSnapshotTransition { id }) {
+            // The peer will never write this commit: evict it (the generation
+            // boundary recovers it from a snapshot) and let the eviction wake
+            // the bounded drain. Never record a frame as written that was not
+            // even queued.
             tracing::warn!(
                 seat,
-                "multiplayer: commit frame could not be queued to a detached writer"
+                cause = ?error.cause,
+                "multiplayer: commit frame could not be queued; evicting the peer"
             );
-            notify_commit_frame_written(context, *seat);
+            evict_peer(context, &error, "commit frame could not be queued");
         }
     }
     publish_host_event(context, NetEvent::CommitSnapshotTransition { id });
@@ -1437,8 +1434,6 @@ pub(super) fn prepare_peer_session(
         let (write_tx, write_rx) =
             tokio::sync::mpsc::channel::<QueuedFrame>(PEER_WRITER_QUEUE_FRAMES);
         let claim = p.sessions.claim_seat(owner, nickname, write_tx)?;
-        p.budgets
-            .insert(claim.seat, PeerBudget::new(elapsed_ms(context)));
         (claim, write_rx)
     };
     let assigned_seat_u8 = seat_claim.seat;
@@ -1563,7 +1558,6 @@ pub(super) fn prepare_peer_session(
         let mut p = context.peers.lock();
         p.sessions
             .release_seat_if_owner(assigned_seat_u8, owner, session_generation);
-        p.budgets.remove(&assigned_seat_u8);
         return Err(error);
     }
 
@@ -1589,7 +1583,6 @@ pub(super) fn release_peer_session(
             .sessions
             .release_seat_if_owner(assigned_seat_u8, owner, session_generation);
         if release.is_some() {
-            p.budgets.remove(&assigned_seat_u8);
             retain_transition_peer_for_reconnect(&mut p, assigned_seat_u8);
         }
         release
@@ -1893,7 +1886,7 @@ pub(super) fn dispatch_server_peer_message(
     {
         let mut peers = context.peers.lock();
         peers.sessions.authorize_session(seat, session_generation)?;
-        let budget = peers.budgets.get_mut(&seat.0).ok_or_else(|| {
+        let budget = peers.sessions.budget_mut(seat.0).ok_or_else(|| {
             PeerDispatchFailure::Protocol(MultiplayerError::LocalState(
                 format!("admitted peer {seat:?} has no inbound budget").into(),
             ))
@@ -1950,7 +1943,7 @@ pub(super) fn apply_authenticated_peer_message(
                 super::server_dispatch::schedule_input(now, origin_frame);
             {
                 let mut peers = context.peers.lock();
-                let budget = peers.budgets.get_mut(&seat.0).ok_or_else(|| {
+                let budget = peers.sessions.budget_mut(seat.0).ok_or_else(|| {
                     MultiplayerError::LocalState(
                         format!("admitted peer {seat:?} has no inbound budget").into(),
                     )

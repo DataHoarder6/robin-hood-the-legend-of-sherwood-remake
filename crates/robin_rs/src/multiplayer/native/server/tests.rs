@@ -25,6 +25,23 @@ fn writer_pair() -> (
     tokio::sync::mpsc::channel(super::super::peer_limits::PEER_WRITER_QUEUE_FRAMES)
 }
 
+fn event_channel() -> (
+    robin_engine::multiplayer::NetEventSender,
+    Receiver<NetEvent>,
+) {
+    event_channel_with_capacity(robin_engine::multiplayer::MAX_INCOMING_EVENTS)
+}
+
+fn event_channel_with_capacity(
+    capacity: usize,
+) -> (
+    robin_engine::multiplayer::NetEventSender,
+    Receiver<NetEvent>,
+) {
+    let (tx, rx) = sync_channel(capacity);
+    (robin_engine::multiplayer::NetEventSender::new(tx), rx)
+}
+
 fn dispatch_test_context() -> (super::ServerContext, Receiver<NetEvent>) {
     dispatch_test_context_with_incoming(robin_engine::multiplayer::MAX_INCOMING_EVENTS)
 }
@@ -33,7 +50,7 @@ fn dispatch_test_context_with_incoming(
     incoming_capacity: usize,
 ) -> (super::ServerContext, Receiver<NetEvent>) {
     let campaign = super::MultiplayerCampaignSession::default();
-    let (incoming_tx, incoming_rx) = sync_channel(incoming_capacity);
+    let (incoming_tx, incoming_rx) = event_channel_with_capacity(incoming_capacity);
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let context = super::ServerContext {
         host_left: super::AtomicBool::new(false),
@@ -1655,7 +1672,7 @@ fn authenticated_owner_reclaims_and_replaces_only_its_original_seat() {
 
 #[test]
 fn real_iroh_seat_connects_and_ready_begins_gameplay() {
-    let (server_in_tx, server_in_rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+    let (server_in_tx, server_in_rx) = event_channel();
     let (server_out_tx, server_out_rx) = channel();
     let mut server = start_server_with_key(
         iroh::SecretKey::generate(),
@@ -1679,7 +1696,7 @@ fn real_iroh_seat_connects_and_ready_begins_gameplay() {
         None,
     )
     .expect("start real iroh host");
-    let (client_in_tx, client_in_rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+    let (client_in_tx, client_in_rx) = event_channel();
     let (client_out_tx, client_out_rx) = channel();
     let mut client = connect_client_with_key(
         iroh::SecretKey::generate(),
@@ -1728,7 +1745,7 @@ fn real_iroh_seat_connects_and_ready_begins_gameplay() {
 
 #[test]
 fn five_player_coop_routes_chat_and_peer_latency() {
-    let (server_in_tx, server_in_rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+    let (server_in_tx, server_in_rx) = event_channel();
     let (_server_out_tx, server_out_rx) = channel();
     let mut config = robin_engine::engine::SimConfig::default();
     config.coop.players = 5;
@@ -1755,7 +1772,7 @@ fn five_player_coop_routes_chat_and_peer_latency() {
     .expect("start five player host");
     let mut clients = Vec::new();
     for seat in 1..5 {
-        let (incoming, rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+        let (incoming, rx) = event_channel();
         let (tx, outgoing) = channel();
         let client = connect_client_with_key(
             iroh::SecretKey::generate(),
@@ -2238,7 +2255,7 @@ fn campaign_endpoint_survives_mission_rotation_and_frozen_addr_reconnects() {
     let campaign = super::MultiplayerCampaignSession::default();
     let key = iroh::SecretKey::from_bytes(&[9; 32]);
 
-    let (first_in_tx, _first_in_rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+    let (first_in_tx, _first_in_rx) = event_channel();
     let (_first_out_tx, first_out_rx) = channel();
     let mut first = super::start_server_inner(
         &campaign,
@@ -2271,8 +2288,7 @@ fn campaign_endpoint_survives_mission_rotation_and_frozen_addr_reconnects() {
     first.shutdown();
     drop(first);
 
-    let (_second_in_tx, _second_in_rx) =
-        sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+    let (_second_in_tx, _second_in_rx) = event_channel();
     let (second_out_tx, second_out_rx) = channel();
     let mut second = super::start_server_inner(
         &campaign,
@@ -2301,7 +2317,7 @@ fn campaign_endpoint_survives_mission_rotation_and_frozen_addr_reconnects() {
 
     // The joiner dials the address it froze at mission 1 and is admitted to
     // mission 2's dispatch under its durable owner key.
-    let (client_in_tx, client_in_rx) = sync_channel(robin_engine::multiplayer::MAX_INCOMING_EVENTS);
+    let (client_in_tx, client_in_rx) = event_channel();
     let (_client_out_tx, client_out_rx) = channel();
     let mut client = connect_client_with_key(
         iroh::SecretKey::from_bytes(&[5; 32]),
@@ -2367,7 +2383,6 @@ fn retired_generation_refuses_stale_admission() {
 
 use super::super::peer_limits::{
     MAX_INPUTS_PER_SEAT_FRAME, PEER_BYTE_BUDGET, PEER_MESSAGE_BUDGET, PEER_WRITER_QUEUE_FRAMES,
-    PeerBudget,
 };
 use crate::multiplayer::{MultiplayerError, PeerLimit};
 
@@ -2385,9 +2400,6 @@ fn ready_seat(
         .sessions
         .claim_seat(PeerOwner::Native([seat; 32]), "peer", sender)
         .unwrap();
-    peers
-        .budgets
-        .insert(claim.seat, PeerBudget::new(super::elapsed_ms(context)));
     peers.readiness.host_frame = Some(10);
     peers.sessions.record_snapshot_sent(claim.seat, 10);
     peers
@@ -2662,6 +2674,31 @@ fn host_event_overflow_is_a_named_fatal() {
     assert!(*shutdown.borrow_and_update());
 }
 
+#[tokio::test]
+async fn commit_queue_overflow_evicts_the_peer_and_wakes_the_drain() {
+    let (context, _events) = dispatch_test_context();
+    // A real peer writer, filled to its frame cap so the commit frame cannot
+    // be queued.
+    let (writer, _wire) =
+        super::super::peer_limits::test_writer(1, 1, PEER_WRITER_QUEUE_FRAMES, 1024 * 1024);
+    for _ in 0..PEER_WRITER_QUEUE_FRAMES {
+        writer.try_send(NetMsg::Note("fill".into())).unwrap();
+    }
+    let id = robin_engine::multiplayer::SnapshotTransitionId {
+        session_id: context.session_id,
+        sequence: 1,
+    };
+    super::commit_snapshot_transition(&context, Some((id, vec![(1, writer)])));
+    // The commit frame could not be queued; eviction - not a recorded success -
+    // wakes the drain, so even an hour-long budget returns promptly.
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        super::await_commit_frame_drains(&context, Duration::from_secs(3600)),
+    )
+    .await
+    .expect("the eviction wakes the bounded drain");
+}
+
 #[test]
 fn peer_budget_is_released_with_its_seat() {
     let (context, _events) = dispatch_test_context();
@@ -2670,8 +2707,13 @@ fn peer_budget_is_released_with_its_seat() {
     while dispatch(&context, claim.seat, claim.generation, note(), 1).is_ok() {}
     super::release_peer_session(&context, PlayerId(claim.seat), owner, claim.generation);
     assert!(
-        context.peers.lock().budgets.get(&claim.seat).is_none(),
-        "the budget goes with the generation that owned it"
+        context
+            .peers
+            .lock()
+            .sessions
+            .budget_mut(claim.seat)
+            .is_none(),
+        "the budget goes with the seat that owned it"
     );
     let (reclaimed, _wire) = super::prepare_peer_session(&context, owner, "again").unwrap();
     assert_eq!(reclaimed.seat, claim.seat);

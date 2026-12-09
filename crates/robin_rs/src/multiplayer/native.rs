@@ -19,7 +19,7 @@ use peer_sessions::PeerSessions;
 mod peer_limits;
 use peer_limits::{
     CLOSE_PEER_BUDGET, CLOSE_PEER_OVERFLOW, MAX_CONCURRENT_PEER_TASKS, PEER_WRITER_QUEUE_FRAMES,
-    PeerBudget, PeerSendError, PeerWriter, QueuedFrame,
+    PeerSendError, PeerWriter, QueuedFrame,
 };
 
 mod server_dispatch;

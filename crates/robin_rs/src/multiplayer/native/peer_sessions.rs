@@ -2,7 +2,7 @@
 //!
 //! A writer may detach while its generation still owns the seat. Only a
 //! matching owner/generation may release that seat into a reconnect reservation.
-use super::peer_limits::PeerWriter;
+use super::peer_limits::{PeerBudget, PeerWriter};
 use super::server_protocol::ReadyFrameError;
 use super::{
     HostSessionContinuation, InactivePeerSession, MultiplayerError, NetMsg, PeerDispatchFailure,
@@ -44,6 +44,10 @@ robin_util::deny_deserialize!(
 struct ServerSeat {
     #[serde(skip)]
     sender: Option<PeerWriter>,
+    /// This generation's inbound budget. One per claimed seat, dropped with
+    /// the seat, so no claim can exist without exactly one budget.
+    #[serde(skip, default = "PeerBudget::full")]
+    budget: PeerBudget,
     nickname: String,
     owner: PeerOwner,
     claim_kind: SeatClaimKind,
@@ -411,6 +415,7 @@ impl PeerSessions {
                     tx,
                     Arc::new(Semaphore::new(super::peer_limits::PEER_WRITER_QUEUE_BYTES)),
                 )),
+                budget: PeerBudget::full(),
                 nickname: nickname.to_owned(),
                 owner,
                 claim_kind: kind,
@@ -466,6 +471,11 @@ impl PeerSessions {
             .expect("readiness requires an authenticated seat")
             .ready_frame
     }
+
+    /// The claimed generation's inbound budget, if that seat is still active.
+    pub(super) fn budget_mut(&mut self, seat: u8) -> Option<&mut PeerBudget> {
+        self.seats.get_mut(&seat).map(|session| &mut session.budget)
+    }
 }
 
 #[cfg(test)]
@@ -484,6 +494,23 @@ mod tests {
             .claim_seat(PeerOwner::Native([seat; 32]), "test peer", sender)
             .unwrap();
         assert_eq!(claim.seat, seat);
+    }
+
+    #[test]
+    fn every_claimed_seat_owns_exactly_one_budget() {
+        let mut sessions = PeerSessions::new(2);
+        let owner = PeerOwner::Native([7; 32]);
+        let (sender, _receiver) = test_writer();
+        let claim = sessions.claim_seat(owner, "peer", sender).unwrap();
+        assert!(sessions.budget_mut(claim.seat).is_some());
+        assert_eq!(
+            sessions.release_seat_if_owner(claim.seat, owner, claim.generation),
+            Some(false)
+        );
+        assert!(
+            sessions.budget_mut(claim.seat).is_none(),
+            "the budget is dropped with the seat it belongs to"
+        );
     }
 
     #[test]
