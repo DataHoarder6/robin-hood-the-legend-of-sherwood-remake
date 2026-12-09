@@ -323,4 +323,119 @@ fn officer_group_path_reassignment_uses_live_waypoints_with_initial_stride() {
         );
         assert_eq!(ai.base.alert_soldiers_point.sector, Some(sector));
     }
+
+    #[test]
+    fn building_alert_selects_the_house_for_the_doors_exact_interior_sector() {
+        use crate::element::Camp;
+        use crate::fast_find_grid::SectorIndex;
+        use crate::gate::{Door, DoorIndex, DoorType};
+        use crate::sector::{BuildingIdx, SectorNumber, SectorType};
+
+        let mut engine = EngineInner::new();
+        let (owner_sector, _) = crate::engine::test_support::extra_engine_combat::square_sector_map(
+            &mut engine,
+            (256, 256),
+            (4000.0, 4000.0),
+        );
+
+        let building_number = SectorNumber::new(95);
+        let mut interiors = Vec::new();
+        for (building, offset) in [(0u16, 0.0f32), (1, 1000.0)] {
+            let mut sector = crate::engine::test_support::square_sector(
+                building_number.get(),
+                0,
+                crate::coordinates::MapPoint::new(100.0 + offset, 100.0),
+                crate::coordinates::MapPoint::new(900.0 + offset, 900.0),
+            );
+            sector.sector_type |= SectorType::BUILDING;
+            sector.building_index = BuildingIdx::new(building);
+            let raw = engine.world.fast_grid_mut().add_sector(sector, 0);
+            interiors.push(SectorIndex::new(raw).expect("building sector index"));
+        }
+
+        for (door_index, interior) in interiors.iter().copied().enumerate() {
+            engine.script_domains.interactables.doors.push(Door {
+                door_type: DoorType::Building,
+                sector_in: building_number,
+                sector_in_index: Some(interior),
+                point_in: crate::coordinates::MapPoint::new(
+                    500.0 + 1000.0 * door_index as f32,
+                    500.0,
+                ),
+                point_out: crate::coordinates::MapPoint::new(
+                    500.0 + 1000.0 * door_index as f32,
+                    950.0,
+                ),
+                ..Door::default()
+            });
+        }
+
+        let owner = engine.add_test_entity(make_test_ai_soldier(Camp::Lacklandists));
+        engine.elem_mut(owner).set_sector(Some(owner_sector));
+        engine
+            .elem_mut(owner)
+            .set_position_map(crate::coordinates::MapPoint::new(2000.0, 2000.0));
+
+        engine.ai.global.houses = vec![
+            crate::ai::House {
+                sector_index: interiors[0],
+                building_index: BuildingIdx::new(0),
+                door_indices: vec![0],
+                arrow_reserve: false,
+            },
+            crate::ai::House {
+                sector_index: interiors[1],
+                building_index: BuildingIdx::new(1),
+                door_indices: vec![1],
+                arrow_reserve: false,
+            },
+        ];
+        engine.script_domains.buildings.occupants = vec![Vec::new(), Vec::new()];
+        engine.script_domains.buildings.arrow_reserves = vec![false, false];
+        // Only the second house's building has reservists, so a match on the
+        // public number (both sectors are 95) would pick the empty first one.
+        for _ in 0..3 {
+            let reservist = engine.add_test_entity(make_test_ai_soldier(Camp::Lacklandists));
+            engine
+                .ent_mut(reservist)
+                .npc_data_mut()
+                .expect("reservist NPC data")
+                .life_points = 100;
+            engine.script_domains.buildings.occupants[1]
+                .push(crate::natives::ScriptHandleCodec::actor_handle(reservist));
+        }
+
+        let mut assets = LevelAssets::new();
+        crate::engine::complete_test_runtime_fixture(&mut engine, &mut assets);
+
+        let sim = crate::sim_rng::test_context();
+        let alerted = {
+            let tcx = TickCtx::new(&sim, &assets);
+            let mut ctx = AiOwnerCtx::new(&mut engine, tcx, owner);
+            ctx.run_and_alert_soldiers(crate::ai::Position {
+                x: 2000.0,
+                y: 2000.0,
+                sector: Some(owner_sector),
+                level: 0,
+            })
+        };
+
+        assert!(
+            alerted,
+            "the door backed by three reservists must be selected"
+        );
+        let ai = engine
+            .world
+            .entities
+            .expect_enemy_ai(owner, format_args!("alert owner"));
+        assert_eq!(
+            ai.base.my_door_index,
+            Some(DoorIndex::new(1).expect("valid door index")),
+            "the alert must follow the door into the second house's building"
+        );
+        assert_eq!(
+            ai.base.current_substate,
+            Substate::FleeingRunToAlertSoldiers
+        );
+    }
 }
