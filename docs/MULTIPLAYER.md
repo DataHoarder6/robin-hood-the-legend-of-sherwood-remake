@@ -28,18 +28,21 @@ constructor is for single-player and explicitly host-owned paths.
 All game-session traffic runs over iroh. Native peers use QUIC with relay
 fallback and hole punching; browsers use iroh's relay-over-WebSocket path and
 only the HTTPS relay disclosed in the signed invitation. Peers are addressed
-by iroh endpoint id — the
-public half of a persistent per-install key stored next to the save data
-(`multiplayer_identity.key`). Because the id is derived from the stored key,
-a host's connect address is known before its endpoint is even bound, which is
-how matchmaking can advertise a game ahead of mission launch. There is no
-bind address, port forwarding, or NAT configuration anywhere. Endpoint ids
-resolve through two layered address-lookup systems: the n0 DNS/pkarr default
-and publish/resolve on the BitTorrent Mainline DHT
-(`iroh-mainline-address-lookup`), so lookups keep working even without any
-hosted discovery infrastructure. Each session uses one bidirectional stream
-per peer carrying class-tagged, length-prefixed frames. The browser applies
-the same directional allocation limits as native before decoding a body.
+by iroh endpoint id. Native installs keep one root Ed25519 seed next to the
+save data (`multiplayer_identity.key`) and derive each trust domain's key
+from it with a frozen domain tag: host transport, joining client, and
+leaderboard each get their own key, so a public key from one domain never
+identifies another. The host endpoint id is the public half of the
+host-transport key. Because it derives from the stored seed, a host's connect
+address is known before its endpoint is even bound, which is how matchmaking
+can advertise a game ahead of mission launch. There is no bind address, port
+forwarding, or NAT configuration anywhere. Endpoint ids resolve through two
+layered address-lookup systems: the n0 DNS/pkarr default and publish/resolve
+on the BitTorrent Mainline DHT (`iroh-mainline-address-lookup`), so lookups
+keep working even without any hosted discovery infrastructure. Each session
+uses one bidirectional stream per peer carrying class-tagged, length-prefixed
+frames. The browser applies the same directional allocation limits as native
+before decoding a body.
 
 `NetMsg::Cursor` is a presentation-only exception to the gameplay flow: a peer
 publishes its world-space cursor position and cursor sprite id, the host stamps
@@ -94,8 +97,9 @@ broadcast their join intent and the host counts them; Start is broadcast with
 the synchronized `start_at_epoch_ms` (and repeated, with the started-state
 announce as a fallback path, since gossip is fire-and-forget). The game id
 doubles as the host's game endpoint id, which joiners then pass to the normal
-`--connect` path. Announcements are currently unauthenticated soft state —
-signing them with the game identity key is a known TODO.
+`--connect` path. Announcements and Start messages are signed by the host
+endpoint key and verified against the advertised endpoint id, so a peer
+cannot publish or redirect a listing under another host's address.
 
 ## Ownership and platform split
 

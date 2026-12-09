@@ -28,8 +28,6 @@ and [issue #47](https://github.com/DataHoarder6/robin-hood-the-legend-of-sherwoo
 
 ## Multiplayer and reporting
 
-- Matchmaking announcements are not signed with the game identity key —
-  [NEW_FEATURES.md, Todo](NEW_FEATURES.md#todo).
 - Linux↔Linux full campaign co-op is the automated target
   ([issue #77](https://github.com/DataHoarder6/robin-hood-the-legend-of-sherwood-remake/issues/77));
   Windows cross-play, the Windows installer and the owner's full-campaign play
