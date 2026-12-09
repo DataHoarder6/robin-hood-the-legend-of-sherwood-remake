@@ -949,6 +949,100 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn manifest_admission_rejects_a_partial_summary_but_accepts_header_only_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path().to_str().unwrap();
+        let mut partial = published_autosave("Autosave_1_0000", 1);
+        partial.campaign_progress = None;
+        let manifest = AutosaveManifest {
+            version: AUTOSAVE_MANIFEST_VERSION,
+            saves: vec![partial],
+        };
+        assert!(persist_manifest(directory, &manifest).is_err());
+
+        // A rebuilt cache row is plainly header-only: every summary field absent.
+        let (engine, _assets) = robin_engine::test_support::fresh_engine_sized(1280.0, 720.0);
+        let host = Host::scratch(1280.0, 720.0);
+        let payload = GameSaveFile::capture(&engine, &host, 1, "Mission".into());
+        let cached = SaveGame::from_header("Autosave_1_0000", &payload.header).unwrap();
+        let manifest = AutosaveManifest {
+            version: AUTOSAVE_MANIFEST_VERSION,
+            saves: vec![cached],
+        };
+        persist_manifest(directory, &manifest).unwrap();
+        match load_manifest(directory).unwrap() {
+            CacheRead::Loaded(loaded) => assert_eq!(loaded.saves.len(), 1),
+            _ => panic!("cached manifest must load"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn enqueue_refuses_a_read_only_store_before_preparing_a_job() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = SaveGameManager::open_read_only(
+            directory.path().to_str().unwrap(),
+            "test read-only reason",
+        )
+        .unwrap();
+        let (engine, _assets) = robin_engine::test_support::fresh_engine_sized(1280.0, 720.0);
+        let host = Host::scratch(1280.0, 720.0);
+        let game = Game::default();
+        let profiles = ProfileManager::default();
+        let mut coordinator = AutosaveCoordinator::default();
+        let error = coordinator
+            .enqueue(
+                &manager,
+                AutosaveRequest {
+                    host: &host,
+                    game: &game,
+                    engine: &engine,
+                    mission_id: 17,
+                    profiles: &profiles,
+                },
+                None,
+                AutosaveReason::Backgrounded,
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("read-only"), "{error:#}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn write_job_refuses_an_unusable_manifest_before_writing_a_payload() {
+        let directory = tempfile::tempdir().unwrap();
+        let save_directory = directory.path().to_string_lossy().into_owned();
+        let (engine, _assets) = robin_engine::test_support::fresh_engine_sized(1280.0, 720.0);
+        let host = Host::scratch(1280.0, 720.0);
+        let payload = GameSaveFile::capture(&engine, &host, 1, "Mission".into());
+        let filename = "Autosave_1788174574_0002".to_owned();
+        let mut metadata = published_autosave(filename.clone(), payload.header.timestamp_unix);
+        metadata.version = payload.header.version;
+        metadata.timestamp = payload.header.timestamp_unix.to_string();
+        std::fs::write(directory.path().join("autosaves.json"), b"junk").unwrap();
+        let error = match write_job(&AutosaveJob {
+            capture_sequence: 0,
+            save_directory,
+            filename: filename.clone(),
+            payload,
+            metadata,
+            thumbnail: None,
+            manifest_seed: AutosaveManifest::default(),
+            reason: AutosaveReason::Backgrounded,
+        }) {
+            Ok(_) => panic!("an unusable manifest must refuse the write"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("unusable"), "{error:#}");
+        assert_eq!(
+            std::fs::read(directory.path().join("autosaves.json")).unwrap(),
+            b"junk"
+        );
+        assert!(!directory.path().join(format!("{filename}.json")).exists());
+    }
+
     #[test]
     fn browser_blob_codec_preserves_u64_unicode_and_rejects_corruption() {
         #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

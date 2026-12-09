@@ -5,6 +5,27 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use super::SaveGame;
+
+/// How much metadata an entry must carry to be admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// A producer that holds the payload: identity plus the display summary.
+    Published,
+    /// A metadata cache rebuilt from payload headers: identity only, because
+    /// the campaign summary is not part of a header.
+    Cached,
+}
+
+impl Admission {
+    pub(super) fn validate(self, save: &SaveGame) -> anyhow::Result<()> {
+        match self {
+            Self::Published => save.validate_published_metadata(),
+            Self::Cached => save.validate_identity(),
+        }
+    }
+}
+
 /// Outcome of reading one metadata cache file.
 pub(crate) enum CacheRead<T> {
     /// No cache exists; callers seed from what the store already knows.

@@ -2,6 +2,7 @@
 //! metadata, lifecycle and generation are inserted/replaced/removed together.
 
 use super::{SaveGame, SlotHandle, SlotName, SlotState, next_store_owner, validate_slot_names};
+use crate::savegame::cache::Admission;
 use anyhow::{Context, Result};
 
 /// Runtime record, deliberately not deserializable. The persisted index stores
@@ -12,6 +13,9 @@ struct SlotEntry {
     metadata: SaveGame,
     state: SlotState,
     generation: u64,
+    /// Admitted from a rebuilt cache: the display summary may be absent until
+    /// the slot is written again with a live payload.
+    cached: bool,
 }
 
 #[derive(Debug)]
@@ -97,6 +101,21 @@ impl SlotCatalog {
     }
 
     pub(super) fn insert(&mut self, metadata: SaveGame, state: SlotState) -> Result<usize> {
+        self.insert_with(metadata, state, Admission::Published)
+    }
+
+    /// Admit one cache entry rebuilt from a payload header. Its campaign
+    /// summary is legitimately absent, so only its identity is required.
+    pub(super) fn insert_cached(&mut self, metadata: SaveGame, state: SlotState) -> Result<usize> {
+        self.insert_with(metadata, state, Admission::Cached)
+    }
+
+    fn insert_with(
+        &mut self,
+        metadata: SaveGame,
+        state: SlotState,
+        admission: Admission,
+    ) -> Result<usize> {
         let name = SlotName::new(metadata.filename.clone()).map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
             !self
@@ -107,9 +126,9 @@ impl SlotCatalog {
             name.as_str()
         );
         if state != SlotState::Draft {
-            metadata.validate_identity()?;
+            admission.validate(&metadata)?;
         }
-        self.insert_validated(name, metadata, state)
+        self.insert_validated(name, metadata, state, admission == Admission::Cached)
     }
 
     fn insert_validated(
@@ -117,6 +136,7 @@ impl SlotCatalog {
         name: SlotName,
         metadata: SaveGame,
         state: SlotState,
+        cached: bool,
     ) -> Result<usize> {
         let generation = self.next_generation;
         self.next_generation = generation
@@ -127,6 +147,7 @@ impl SlotCatalog {
             metadata,
             state,
             generation,
+            cached,
         });
         Ok(self.entries.len() - 1)
     }
@@ -137,18 +158,45 @@ impl SlotCatalog {
         metadata: SaveGame,
         state: SlotState,
     ) -> Result<()> {
+        self.replace_with(index, metadata, state, Admission::Published)
+    }
+
+    /// Replace a slot with cache-derived metadata, keeping the identity-only
+    /// admission of the source entry.
+    pub(super) fn replace_cached(
+        &mut self,
+        index: usize,
+        metadata: SaveGame,
+        state: SlotState,
+    ) -> Result<()> {
+        self.replace_with(index, metadata, state, Admission::Cached)
+    }
+
+    fn replace_with(
+        &mut self,
+        index: usize,
+        metadata: SaveGame,
+        state: SlotState,
+        admission: Admission,
+    ) -> Result<()> {
         let entry = self.entry(index)?;
         anyhow::ensure!(
             entry.name.as_str() == metadata.filename,
             "cannot replace catalog slot identity"
         );
         if state != SlotState::Draft {
-            metadata.validate_identity()?;
+            admission.validate(&metadata)?;
         }
         let entry = &mut self.entries[index];
         entry.metadata = metadata;
         entry.state = state;
+        entry.cached = admission == Admission::Cached;
         Ok(())
+    }
+
+    /// Whether this entry was admitted from a rebuilt cache.
+    pub(super) fn is_cached(&self, index: usize) -> bool {
+        self.entries.get(index).is_some_and(|entry| entry.cached)
     }
 
     pub(super) fn upsert(&mut self, metadata: SaveGame, state: SlotState) -> Result<usize> {
@@ -201,13 +249,20 @@ impl SlotCatalog {
                 "duplicate save slot name"
             );
             if entry.state == SlotState::Published {
-                entry.metadata.validate_identity()?;
+                if entry.cached {
+                    entry.metadata.validate_identity()?;
+                } else {
+                    entry.metadata.validate_published_metadata()?;
+                }
                 published.push(&entry.metadata);
             }
         }
         Ok(published)
     }
 
+    /// Replace the auto-managed slots. A row carrying a display summary is a
+    /// producer entry and is validated strictly; a plainly header-only row is
+    /// a rebuilt cache entry and is admitted by identity.
     pub(super) fn replace_autosaves(&mut self, metadata: Vec<SaveGame>) -> Result<()> {
         validate_slot_names(&metadata)?;
         for slot in &metadata {
@@ -215,7 +270,9 @@ impl SlotCatalog {
                 slot.is_autosave(),
                 "autosave replacement received a manual slot"
             );
-            slot.validate_identity()?;
+            if !slot.has_no_campaign_summary() {
+                slot.validate_published_metadata()?;
+            }
         }
         self.next_generation
             .checked_add(metadata.len() as u64)
@@ -236,7 +293,8 @@ impl SlotCatalog {
         // were validated for the complete replacement, not one row at a time.
         for slot in metadata {
             let name = SlotName::new(slot.filename.clone()).expect("validated replacement name");
-            self.insert_validated(name, slot, SlotState::Published)
+            let cached = slot.has_no_campaign_summary();
+            self.insert_validated(name, slot, SlotState::Published, cached)
                 .expect("prevalidated generation capacity");
         }
         self.sort_by_time();
@@ -246,7 +304,7 @@ impl SlotCatalog {
     #[cfg(test)]
     pub(super) fn insert_fixture(&mut self, metadata: SaveGame, state: SlotState) {
         let name = SlotName::new(metadata.filename.clone()).expect("fixture basename");
-        self.insert_validated(name, metadata, state)
+        self.insert_validated(name, metadata, state, false)
             .expect("fixture generation");
     }
     #[cfg(test)]
@@ -340,6 +398,30 @@ mod tests {
             serde_json::to_vec_pretty(&borrowed).unwrap(),
             serde_json::to_vec_pretty(&owned).unwrap()
         );
+    }
+
+    #[test]
+    fn cache_admission_is_explicit_and_publication_keeps_producer_strictness() {
+        let mut catalog = SlotCatalog::default();
+        let mut summary_less = published("Manual");
+        summary_less.campaign_progress = None;
+        assert!(
+            catalog
+                .insert(summary_less.clone(), SlotState::Published)
+                .is_err()
+        );
+        let cached = catalog
+            .insert_cached(summary_less, SlotState::Published)
+            .unwrap();
+        assert!(catalog.is_cached(cached));
+        // A rebuilt row may be published without its display summary...
+        assert_eq!(catalog.published().unwrap().len(), 1);
+        // ...but an ordinary producer row that loses it is still caught.
+        let strict = catalog
+            .insert(published("Strict"), SlotState::Published)
+            .unwrap();
+        catalog.entries[strict].metadata.ransom = None;
+        assert!(catalog.published().is_err());
     }
 
     #[test]

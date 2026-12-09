@@ -29,9 +29,12 @@ impl Default for AutosaveManifest {
 }
 
 impl AutosaveManifest {
-    /// Admission checks that a rebuilt manifest can satisfy from payload
-    /// headers alone. The display summary is not part of the manifest's
-    /// authority; producers that hold the payload validate it strictly.
+    /// Admission for a manifest that may carry rows rebuilt from payload
+    /// headers. A row is either a complete producer entry or plainly
+    /// header-only; a partial summary is a producer bug, never a rebuild.
+    /// The display summary of a fresh entry is validated where its payload is
+    /// available (`metadata_from_payload`), because a manifest legitimately
+    /// mixes rebuilt rows with new generations.
     pub(crate) fn validate_identity(&self) -> Result<()> {
         if self.version != AUTOSAVE_MANIFEST_VERSION {
             bail!(
@@ -49,6 +52,12 @@ impl AutosaveManifest {
         let mut filenames = std::collections::BTreeSet::new();
         for save in &self.saves {
             save.validate_identity()?;
+            if !save.has_no_campaign_summary() && save.validate_published_metadata().is_err() {
+                bail!(
+                    "autosave manifest entry {:?} has a partial campaign summary",
+                    save.filename
+                );
+            }
             if !crate::savegame::is_generated_autosave_filename(&save.filename) {
                 bail!(
                     "autosave manifest contains non-autosave filename {:?}",
@@ -128,6 +137,9 @@ pub(crate) fn commit_generation(
     mut publish_manifest: impl FnMut(&AutosaveManifest) -> Result<()>,
     mut cleanup_generation: impl FnMut(&str) -> Result<()>,
 ) -> Result<AutosaveManifest> {
+    // The new generation is a live producer entry; rows inherited from an
+    // existing manifest may be cache-derived.
+    metadata.validate_published_metadata()?;
     let (manifest, evicted_filenames) = staged_manifest(existing, metadata);
     manifest.validate_identity()?;
     write_payload().context("committing autosave payload before manifest publication")?;

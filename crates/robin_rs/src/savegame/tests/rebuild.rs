@@ -201,6 +201,9 @@ fn read_only_store_refuses_writes_before_touching_payloads() {
     let root = tempfile::tempdir().unwrap();
     write_payload_header(root.path(), "Savegame_000", &header(1, 100, "First"));
     write_payload_header(root.path(), "Savegame_001", &header(1, 200, "Second"));
+    // A missing index keeps the orphan policy (nothing is adopted), so an
+    // unusable index is what brings the decodable payloads into read-only view.
+    std::fs::write(root.path().join("saves.json"), b"corrupt").unwrap();
     let mut manager =
         SaveGameManager::open_read_only(root.path().to_str().unwrap(), "test read-only reason")
             .unwrap();
@@ -305,6 +308,85 @@ fn newer_autosave_manifest_is_quarantined_and_rebuilt() {
     let quarantine = quarantined(root.path(), AUTOSAVE_MANIFEST_FILE);
     assert_eq!(quarantine.len(), 1);
     assert_eq!(std::fs::read(&quarantine[0]).unwrap(), newer);
+}
+
+#[test]
+fn rebuilt_manual_index_does_not_collect_autosave_payloads() {
+    let root = tempfile::tempdir().unwrap();
+    write_payload_header(root.path(), "Savegame_000", &header(1, 100, "Manual"));
+    write_payload_header(root.path(), "Autosave_100_0000", &header(1, 100, "Auto"));
+    std::fs::write(root.path().join("saves.json"), b"broken").unwrap();
+
+    // The rebuilt manual index holds no autosave rows; a missing autosave
+    // manifest must not turn that into "collect every autosave payload".
+    let mut manager = SaveGameManager::load_index(root.path().to_str().unwrap()).unwrap();
+    manager.load_autosaves().unwrap();
+    assert!(root.path().join("Autosave_100_0000.json").exists());
+    assert!(
+        manager
+            .saves()
+            .any(|save| save.filename == "Autosave_100_0000")
+    );
+}
+
+#[test]
+fn missing_autosave_manifest_adopts_existing_payloads() {
+    let root = tempfile::tempdir().unwrap();
+    write_payload_header(root.path(), "Autosave_100_0000", &header(1, 100, "Auto"));
+
+    let mut manager = SaveGameManager::new(root.path().to_str().unwrap().into());
+    manager.load_autosaves().unwrap();
+    assert!(root.path().join("Autosave_100_0000.json").exists());
+    let manifest: AutosaveManifest =
+        serde_json::from_slice(&std::fs::read(root.path().join(AUTOSAVE_MANIFEST_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(manifest.saves.len(), 1);
+    assert_eq!(manifest.saves[0].filename, "Autosave_100_0000");
+}
+
+#[test]
+fn read_only_applies_receipts_in_memory_without_retiring_them() {
+    let root = tempfile::tempdir().unwrap();
+    write_payload_header(root.path(), "Savegame_000", &header(1, 100, "Manual"));
+    write_payload_header(root.path(), "QuickSave", &header(1, 200, "Quick"));
+    let quick_bytes = std::fs::read(root.path().join("QuickSave.json")).unwrap();
+    let quick = QuickSaveRecovery {
+        slots: vec![(
+            published_slot("QuickSave"),
+            Sha256::digest(&quick_bytes).into(),
+        )],
+    };
+    std::fs::write(
+        root.path().join("quick-save-recovery.json"),
+        serde_json::to_vec(&quick).unwrap(),
+    )
+    .unwrap();
+    let delete = DeleteRecovery {
+        filename: SlotName::new("Savegame_000").unwrap(),
+    };
+    std::fs::write(
+        root.path().join("save-delete-recovery.json"),
+        serde_json::to_vec(&delete).unwrap(),
+    )
+    .unwrap();
+    // Undecodable durable intent is skipped, never fatal and never discarded.
+    std::fs::write(root.path().join("owned-save-recovery.json"), b"broken").unwrap();
+    std::fs::write(root.path().join("saves.json"), b"corrupt").unwrap();
+
+    let manager =
+        SaveGameManager::open_read_only(root.path().to_str().unwrap(), "test read-only reason")
+            .unwrap();
+    assert!(manager.find_by_filename("QuickSave").is_some());
+    assert!(manager.find_by_filename("Savegame_000").is_none());
+    for file in [
+        "quick-save-recovery.json",
+        "save-delete-recovery.json",
+        "owned-save-recovery.json",
+        "Savegame_000.json",
+        "QuickSave.json",
+    ] {
+        assert!(root.path().join(file).exists(), "{file} must be preserved");
+    }
 }
 
 #[test]

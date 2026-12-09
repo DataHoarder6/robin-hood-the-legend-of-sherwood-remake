@@ -44,7 +44,7 @@ impl SaveScan {
         for slot in self.slots {
             manager
                 .catalog
-                .insert(slot, SlotState::Published)
+                .insert_cached(slot, SlotState::Published)
                 .map_err(|error| format!("validate: {error:#}"))?;
         }
         Ok(manager)
@@ -147,7 +147,7 @@ impl SaveGameManager {
         for slot in index.saves {
             manager
                 .catalog
-                .insert(slot, SlotState::Published)
+                .insert_cached(slot, SlotState::Published)
                 .map_err(|error| format!("validate: {error:#}"))?;
         }
         Ok(manager)
@@ -282,9 +282,10 @@ impl SaveGameManager {
 
     /// Open the store without any durable mutation, for the recovery dialog.
     ///
-    /// An unusable index is scanned with partial admission; an unusable
-    /// autosave manifest is rebuilt in memory only. Receipts are applied
-    /// leniently in memory: undecodable intent is logged and its payloads stay.
+    /// An unusable index is scanned with partial admission (a missing index
+    /// keeps the store's deliberate orphan policy); an unusable autosave
+    /// manifest is rebuilt in memory only. Receipts are applied leniently in
+    /// memory: undecodable intent is logged and its payloads stay.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_read_only(save_directory: &str, reason: &str) -> Result<Self, String> {
         let path = Path::new(save_directory).join("saves.json");
@@ -433,49 +434,22 @@ impl SaveGameManager {
         let mut rebuilt = false;
         let manifest = match load_manifest(self.save_directory())? {
             CacheRead::Loaded(manifest) => manifest,
-            CacheRead::Missing => legacy_seed,
-            CacheRead::Invalid { bytes, problem } => {
+            CacheRead::Missing => {
+                // A crash between payload commit and manifest publication, or
+                // an external deletion, must not let orphan collection delete a
+                // complete self-describing recovery point.
                 let scan = rebuild_manifest(self.save_directory())?;
-                if !read_only && !scan.skipped.is_empty() {
-                    let problems = scan
-                        .skipped
-                        .iter()
-                        .map(|(name, error)| format!("{name}: {error}"))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    return Err(anyhow::anyhow!(
-                        "cannot rebuild autosave manifest; undecodable autosave payloads: {problems}"
-                    ));
-                }
-                for (name, error) in &scan.skipped {
-                    tracing::warn!(
-                        filename = %name,
-                        "skipping undecodable autosave payload during rebuild: {error}"
-                    );
-                }
-                rebuilt = true;
-                if read_only {
-                    tracing::warn!(%problem, "using rebuilt autosave manifest read-only");
+                if scan.manifest.saves.is_empty() && scan.skipped.is_empty() {
+                    legacy_seed
                 } else {
-                    match quarantine_manifest(self.save_directory(), &bytes) {
-                        Ok(location) => tracing::warn!(
-                            %problem,
-                            quarantine = %location,
-                            "rebuilt unusable autosave manifest"
-                        ),
-                        Err(error) => {
-                            #[cfg(target_arch = "wasm32")]
-                            tracing::warn!(
-                                %problem,
-                                "could not quarantine browser autosave manifest: {error:#}; replacing it"
-                            );
-                            #[cfg(not(target_arch = "wasm32"))]
-                            return Err(error);
-                        }
-                    }
-                    persist_manifest(self.save_directory(), &scan.manifest)?;
+                    rebuilt = true;
+                    self.adopt_rebuilt_manifest(scan, None, "autosave manifest is missing")?
                 }
-                scan.manifest
+            }
+            CacheRead::Invalid { bytes, problem } => {
+                rebuilt = true;
+                let scan = rebuild_manifest(self.save_directory())?;
+                self.adopt_rebuilt_manifest(scan, Some(&bytes), &problem)?
             }
         };
         manifest.validate_identity()?;
@@ -486,5 +460,59 @@ impl SaveGameManager {
         }
         self.replace_autosaves(manifest.saves)?;
         Ok(())
+    }
+
+    /// Use a manifest rebuilt from payload files. A durable replacement is
+    /// allowed only when every candidate decoded; read-only may use the
+    /// decodable subset and never writes, quarantines or collects.
+    fn adopt_rebuilt_manifest(
+        &mut self,
+        scan: autosave_store::AutosaveScan,
+        bytes: Option<&[u8]>,
+        problem: &str,
+    ) -> Result<autosave_store::AutosaveManifest> {
+        use autosave_store::*;
+        let read_only = self.is_read_only();
+        if !read_only && !scan.skipped.is_empty() {
+            let problems = scan
+                .skipped
+                .iter()
+                .map(|(name, error)| format!("{name}: {error}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(anyhow::anyhow!(
+                "cannot rebuild autosave manifest; undecodable autosave payloads: {problems}"
+            ));
+        }
+        for (name, error) in &scan.skipped {
+            tracing::warn!(
+                filename = %name,
+                "skipping undecodable autosave payload during rebuild: {error}"
+            );
+        }
+        if read_only {
+            tracing::warn!(%problem, "using rebuilt autosave manifest read-only");
+        } else {
+            if let Some(bytes) = bytes {
+                match quarantine_manifest(self.save_directory(), bytes) {
+                    Ok(location) => tracing::warn!(
+                        %problem,
+                        quarantine = %location,
+                        "rebuilt unusable autosave manifest"
+                    ),
+                    Err(error) => {
+                        #[cfg(target_arch = "wasm32")]
+                        tracing::warn!(
+                            %problem,
+                            "could not quarantine browser autosave manifest: {error:#}; replacing it"
+                        );
+                        #[cfg(not(target_arch = "wasm32"))]
+                        return Err(error);
+                    }
+                }
+            }
+            persist_manifest(self.save_directory(), &scan.manifest)?;
+        }
+        Ok(scan.manifest)
     }
 }

@@ -366,17 +366,22 @@ impl SaveGame {
         Ok(())
     }
 
+    /// Whether the display-only campaign summary is entirely absent, as on an
+    /// entry rebuilt from a payload header.
+    pub(crate) fn has_no_campaign_summary(&self) -> bool {
+        self.campaign_progress.is_none()
+            && self.missions_done.is_none()
+            && self.missions_total.is_none()
+            && self.gang_size.is_none()
+            && self.ransom.is_none()
+            && self.blazons.is_none()
+            && self.amulets.is_none()
+    }
+
     /// Campaign summary used only to render picker rows. It is refreshed the
     /// next time the slot is written with a live payload.
     fn validate_campaign_summary(&self) -> Result<()> {
-        if self.campaign_progress.is_none()
-            || self.missions_done.is_none()
-            || self.missions_total.is_none()
-            || self.gang_size.is_none()
-            || self.ransom.is_none()
-            || self.blazons.is_none()
-            || self.amulets.is_none()
-        {
+        if self.has_no_campaign_summary() {
             anyhow::bail!(
                 "save index entry {:?} is missing required campaign summary metadata",
                 self.filename
@@ -635,9 +640,10 @@ impl SaveGameManager {
 
     /// Open the active profile's store without any durable mutation.
     ///
-    /// Used by the recovery dialog: a cache that cannot be read or rebuilt must
-    /// never turn into an empty writable store, and must never hide the slots
-    /// that are still decodable on disk.
+    /// Used by the recovery dialog: a failed open must never turn into an
+    /// empty writable store. An unusable index is scanned so its decodable
+    /// slots stay visible; a missing index keeps the store's deliberate orphan
+    /// policy.
     pub fn open_read_only_for_context(
         application_context: &crate::host::ApplicationContext,
         reason: &str,

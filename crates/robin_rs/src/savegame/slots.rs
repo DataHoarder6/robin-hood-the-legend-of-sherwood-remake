@@ -299,6 +299,7 @@ impl SaveGameManager {
 
     pub(super) fn copy_display_metadata(&mut self, src: usize, dst: usize) -> Result<()> {
         let state = self.catalog.state_at(src)?;
+        let cached = self.catalog.is_cached(src);
         let src = self
             .catalog
             .get(src)
@@ -309,7 +310,13 @@ impl SaveGameManager {
             .get(dst)
             .with_context(|| format!("cannot copy metadata to missing save slot {dst}"))?;
         let metadata = src.cloned_for_slot(dst);
-        self.catalog.replace(destination, metadata, state)
+        // The copy is only as complete as its source: a rebuilt entry stays
+        // identity-admitted instead of pretending to carry a summary.
+        if cached {
+            self.catalog.replace_cached(destination, metadata, state)
+        } else {
+            self.catalog.replace(destination, metadata, state)
+        }
     }
 
     /// Replace only auto-managed slots, preserving manual and Original
