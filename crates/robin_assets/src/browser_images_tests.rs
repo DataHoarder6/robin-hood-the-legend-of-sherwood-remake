@@ -150,8 +150,9 @@ fn tracked_mod_terrain_decodes_natively_from_its_map_name() {
     assert!(!is_decoded(&bytes).unwrap());
 
     // Loose mod files reach the loaders as streams (level_loading_host's
-    // disk fallback), not byte slices: the stream path must sniff AVIF too
-    // and consume the whole remainder, from any starting position.
+    // disk fallback), not byte slices: the stream path must sniff AVIF too,
+    // consume the whole remainder, and refuse the native rav1d decoder until
+    // it is isolated.
     let vfs = std::sync::Arc::new(robin_util::asset_fs::AssetVfs::new());
     let files = robin_data_io::sbfile::SbFileSystem::new(vfs.clone());
     for prefix_len in [0usize, 5] {
@@ -161,9 +162,11 @@ fn tracked_mod_terrain_decodes_natively_from_its_map_name() {
             .unwrap();
         let mut file = files.open("avif-terrain-fixture.map").unwrap();
         file.skip(prefix_len as i64, 0).unwrap();
-        let streamed = Picture::load_terrain_from_stream(&mut file).unwrap();
-        assert_eq!((streamed.width, streamed.height), (2508, 2508));
-        assert_eq!(streamed.data, terrain.data);
+        let error = Picture::load_terrain_from_stream(&mut file).unwrap_err();
+        assert!(
+            error.is::<ModAvifDecodeRefused>(),
+            "mod terrain must be refused before rav1d: {error:#}"
+        );
         assert_eq!(file.tell(), file.get_size());
     }
 
@@ -279,6 +282,65 @@ fn rgba_to_rgb565_budgets_the_decoded_buffer_before_converting() {
     ] {
         assert!(format!("{error:#}").contains("decode budget"), "{error:#}");
     }
+}
+
+/// The mod path refuses the native rav1d decoder with a named error before it
+/// is opened, while predecoded pixels stay served.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn mod_avif_is_refused_natively_before_rav1d_opens() {
+    let _guard = lock();
+    // Valid AVIFs rav1d could decode: the mod loaders must refuse them
+    // instead of producing pixels, and must cache nothing.
+    assert!(
+        decode_avif_rgba8(KEYED_8X4).is_ok(),
+        "rav1d decodes this fixture"
+    );
+    let error = load_avif_rgb565_keyed_mod(KEYED_8X4).unwrap_err();
+    assert!(error.is::<ModAvifDecodeRefused>(), "{error:#}");
+    assert!(!is_decoded(KEYED_8X4).unwrap());
+    let error = load_avif_rgb565_opaque_mod(RGB_2X3).unwrap_err();
+    assert!(error.is::<ModAvifDecodeRefused>(), "{error:#}");
+    assert!(!is_decoded(RGB_2X3).unwrap());
+
+    // Predecoded pixels are still served: only the native decoder is refused.
+    insert_decoded(KEYED_8X4, ImageScope::Mission, keyed_pixels()).unwrap();
+    assert_eq!(load_avif_rgb565_keyed_mod(KEYED_8X4).unwrap().width, 8);
+}
+
+/// Loose terrain streams are mod-sourced: AVIF is refused, legacy Sixteen
+/// keeps decoding.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn mod_terrain_stream_refuses_avif_but_still_reads_sixteen() {
+    let _guard = lock();
+    let vfs = std::sync::Arc::new(robin_util::asset_fs::AssetVfs::new());
+    let files = robin_data_io::sbfile::SbFileSystem::new(vfs.clone());
+
+    vfs.install_preloaded_asset("mod-terrain.map", RGB_2X3.to_vec())
+        .unwrap();
+    let mut file = files.open("mod-terrain.map").unwrap();
+    let error = Picture::load_terrain_from_stream(&mut file).unwrap_err();
+    assert!(error.is::<ModAvifDecodeRefused>(), "{error:#}");
+
+    let sixteen = Picture {
+        width: 2,
+        height: 1,
+        pitch: 4,
+        pixel_format: PixelFormat::Rgb16,
+        data: vec![1, 2, 3, 4],
+        palette: None,
+    };
+    let encoded = sixteen
+        .write_sixteen_to_bytes(crate::picture::SixteenPacking::None)
+        .unwrap();
+    vfs.install_preloaded_asset("mod-terrain.map", encoded)
+        .unwrap();
+    let mut file = files.open("mod-terrain.map").unwrap();
+    assert_eq!(
+        Picture::load_terrain_from_stream(&mut file).unwrap().data,
+        sixteen.data
+    );
 }
 
 #[test]

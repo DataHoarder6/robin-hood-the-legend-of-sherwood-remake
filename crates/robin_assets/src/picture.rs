@@ -368,9 +368,16 @@ impl Picture {
     ///
     /// Always returns the picture in `PixelFormat::Rgb16` so downstream code
     /// (which expects RGB565 pixels for the GPU upload path) is unchanged.
+    ///
+    /// A stream is a loose file (mod or disk data), so an AVIF here is
+    /// mod-sourced: predecoded pixels are served, but native AVIF decode is
+    /// refused until rav1d is isolated.
     pub fn load_terrain_from_stream(file: &mut SbFile) -> Result<Self> {
         match Self::read_image_remainder(file)? {
             // AVIF (web recipe, mod terrain) or JPEG XL (legacy).
+            Some(blob) if crate::browser_images::is_avif(&blob) => {
+                crate::browser_images::load_avif_rgb565_opaque_mod(&blob)
+            }
             Some(blob) => Self::load_terrain_from_bytes(&blob),
             None => Self::load_sixteen_from_stream(file),
         }
@@ -468,9 +475,14 @@ impl Picture {
 
     /// Stream form of [`Self::load_minimap_from_bytes`], with the same
     /// start-position and consumption rules as
-    /// [`Self::load_terrain_from_stream`].
+    /// [`Self::load_terrain_from_stream`]. A stream is a loose file (mod or
+    /// disk data), so an AVIF here is mod-sourced: predecoded pixels are
+    /// served, but native AVIF decode is refused until rav1d is isolated.
     pub fn load_minimap_from_stream(file: &mut SbFile) -> Result<Self> {
         match Self::read_image_remainder(file)? {
+            Some(blob) if crate::browser_images::is_avif(&blob) => {
+                crate::browser_images::load_avif_rgb565_keyed_mod(&blob)
+            }
             Some(blob) => Self::load_minimap_from_bytes(&blob),
             None => Self::load_sixteen_from_stream(file),
         }

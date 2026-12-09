@@ -53,6 +53,26 @@ pub enum ImageScope {
     Mission,
 }
 
+/// Native AVIF decode of mod-supplied bytes is refused until the rav1d
+/// decoder is isolated: corrupt AV1 tile data can abort the process inside
+/// its FFI and the abort cannot be caught. Predecoded pixels are still
+/// served; only the native decoder is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModAvifDecodeRefused;
+
+impl std::fmt::Display for ModAvifDecodeRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "native AVIF decode of mod content is refused until rav1d is isolated: corrupt \
+             tile data can abort the process; reconvert the image on a trusted machine or \
+             run it through the browser decoder"
+        )
+    }
+}
+
+impl std::error::Error for ModAvifDecodeRefused {}
+
 pub type ImageKey = [u8; 32];
 
 type Cache = HashMap<ImageKey, (ImageScope, Arc<DecodedRgba>)>;
@@ -131,11 +151,11 @@ pub fn decode_avif_rgba8(bytes: &[u8]) -> Result<DecodedRgba> {
 /// payload byte). The panic happens inside its `extern "C"` API, so it aborts
 /// the process and cannot be caught with `catch_unwind`. `decode_budget`
 /// bounds what header dimensions can request, but it cannot make the decoder
-/// safe on corrupt tile data. Converter output and sha256-verified datadirs
-/// are unaffected, but a hostile or corrupt AVIF in a native mod could crash
-/// a native client. Isolation (a child process or a non-FFI entry point) is
-/// still open; until it lands, native mod AVIF decode stays enabled, because
-/// refusing it would drop native mod terrain support.
+/// safe on corrupt tile data. Isolation (a child process or a non-FFI entry
+/// point) is still open; until it lands, mod-supplied AVIF read through the
+/// loose-file picture loaders is refused by [`decoded_rgba_mod`], while
+/// first-party shipping content keeps native decode. Converter output and
+/// sha256-verified datadirs are unaffected.
 #[cfg(not(target_arch = "wasm32"))]
 mod native_av1 {
     use std::ffi::c_void;
@@ -539,18 +559,38 @@ pub fn is_decoded(bytes: &[u8]) -> Result<bool> {
         .contains_key(&image_key(bytes)))
 }
 
+/// The decoded pixels recorded under `key`, if any.
+fn cached_rgba(key: &ImageKey) -> Result<Option<Arc<DecodedRgba>>> {
+    Ok(CACHE
+        .read()
+        .map_err(|_| anyhow!("decoded image cache lock poisoned"))?
+        .get(key)
+        .map(|(_, decoded)| Arc::clone(decoded)))
+}
+
+/// The error for an AVIF the web runtime was supposed to predecode first.
+#[cfg(target_arch = "wasm32")]
+fn missing_predecode(bytes: &[u8], key: &ImageKey) -> anyhow::Error {
+    let dims = avif_info(bytes)
+        .map(|info| format!("{}x{}", info.width, info.height))
+        .unwrap_or_else(|error| format!("unparseable: {error:#}"));
+    anyhow!(
+        "AVIF image ({} bytes, {dims}, sha256 {}) was not decoded by the browser before use; \
+         every AVIF blob must go through the async predecode step first",
+        bytes.len(),
+        hex(key)
+    )
+}
+
 /// The decoded pixels of `bytes`: the browser's predecode on the web (a
 /// missing entry is a hard error), or a native rav1d decode elsewhere when
 /// nothing was predecoded (native results are not cached; native only
-/// decodes the occasional mod terrain map, converter gates and tests).
+/// decodes the occasional first-party terrain map, converter gates and
+/// tests). Mod-supplied bytes must use [`decoded_rgba_mod`].
 pub fn decoded_rgba(bytes: &[u8]) -> Result<Arc<DecodedRgba>> {
     let key = image_key(bytes);
-    if let Some((_, decoded)) = CACHE
-        .read()
-        .map_err(|_| anyhow!("decoded image cache lock poisoned"))?
-        .get(&key)
-    {
-        return Ok(Arc::clone(decoded));
+    if let Some(decoded) = cached_rgba(&key)? {
+        return Ok(decoded);
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -565,15 +605,25 @@ pub fn decoded_rgba(bytes: &[u8]) -> Result<Arc<DecodedRgba>> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let dims = avif_info(bytes)
-            .map(|info| format!("{}x{}", info.width, info.height))
-            .unwrap_or_else(|error| format!("unparseable: {error:#}"));
-        bail!(
-            "AVIF image ({} bytes, {dims}, sha256 {}) was not decoded by the browser before use; \
-             every AVIF blob must go through the async predecode step first",
-            bytes.len(),
-            hex(&key)
-        );
+        Err(missing_predecode(bytes, &key))
+    }
+}
+
+/// [`decoded_rgba`] for mod-supplied bytes: predecoded pixels are reused, but
+/// the native rav1d decoder is refused ([`ModAvifDecodeRefused`]) until it is
+/// isolated, because it can abort the process on corrupt tile data.
+pub fn decoded_rgba_mod(bytes: &[u8]) -> Result<Arc<DecodedRgba>> {
+    let key = image_key(bytes);
+    if let Some(decoded) = cached_rgba(&key)? {
+        return Ok(decoded);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ModAvifDecodeRefused.into())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Err(missing_predecode(bytes, &key))
     }
 }
 
@@ -686,6 +736,13 @@ pub fn load_avif_rgb565_keyed(bytes: &[u8]) -> Result<Picture> {
     rgba_to_rgb565_keyed(&decoded)
 }
 
+/// [`load_avif_rgb565_keyed`] for mod-supplied bytes: predecoded pixels are
+/// served, native AVIF decode is refused until rav1d is isolated.
+pub fn load_avif_rgb565_keyed_mod(bytes: &[u8]) -> Result<Picture> {
+    let decoded = decoded_rgba_mod(bytes)?;
+    rgba_to_rgb565_keyed(&decoded)
+}
+
 /// Decode an opaque AVIF terrain map from its predecoded pixels.
 pub fn load_avif_rgb565_opaque(bytes: &[u8]) -> Result<Picture> {
     let info = avif_info(bytes)?;
@@ -693,6 +750,17 @@ pub fn load_avif_rgb565_opaque(bytes: &[u8]) -> Result<Picture> {
         bail!("terrain AVIF carries an alpha item; keyed images must use the keyed decoder");
     }
     let decoded = decoded_rgba(bytes)?;
+    rgba_to_rgb565_opaque(&decoded)
+}
+
+/// [`load_avif_rgb565_opaque`] for mod-supplied bytes: predecoded pixels are
+/// served, native AVIF decode is refused until rav1d is isolated.
+pub fn load_avif_rgb565_opaque_mod(bytes: &[u8]) -> Result<Picture> {
+    let info = avif_info(bytes)?;
+    if info.has_alpha {
+        bail!("terrain AVIF carries an alpha item; keyed images must use the keyed decoder");
+    }
+    let decoded = decoded_rgba_mod(bytes)?;
     rgba_to_rgb565_opaque(&decoded)
 }
 
