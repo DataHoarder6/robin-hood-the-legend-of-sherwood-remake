@@ -376,13 +376,16 @@ impl AiOwnerCtx<'_> {
             if door.door_type != crate::gate::DoorType::Building {
                 continue;
             }
+            let interior = door
+                .sector_in_index
+                .unwrap_or_else(|| panic!("building door {index} has no exact interior sector"));
             let house = self
                 .engine
                 .ai
                 .global
                 .houses
                 .iter()
-                .find(|house| house.sector_index == u32::from(u16::from(door.sector_in)))
+                .find(|house| house.sector_index == interior)
                 .expect("building door has no house");
             let building = house
                 .building_index

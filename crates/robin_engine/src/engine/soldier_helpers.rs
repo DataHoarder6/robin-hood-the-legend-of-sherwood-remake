@@ -992,12 +992,15 @@ impl EngineInner {
         let building_sector = self
             .entity_building_sector(entity.element_data().sector())
             .expect("first fleeing actor must remain in a building after indoor alert callbacks");
+        let building_sector_index = building_sector
+            .arena_index()
+            .expect("first fleeing actor's building has no exact sector identity");
         let door_indices = &self
             .ai
             .global
             .houses
             .iter()
-            .find(|house| house.sector_index == u32::from(building_sector))
+            .find(|house| house.sector_index == building_sector_index)
             .expect("first fleeing actor's building must have its gate list")
             .door_indices;
 

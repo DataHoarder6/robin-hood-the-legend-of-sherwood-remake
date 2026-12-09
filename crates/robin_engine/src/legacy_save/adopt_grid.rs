@@ -1269,8 +1269,11 @@ mod tests {
         engine.script_domains.buildings.occupants.push(Vec::new());
         engine.script_domains.buildings.arrow_reserves.push(false);
         engine.ai.global.houses.push(crate::ai::House {
+            sector_index: crate::fast_find_grid::SectorIndex::new(41)
+                .expect("test house sector index is valid"),
             building_index: crate::sector::BuildingIdx::new(0),
-            ..crate::ai::House::default()
+            door_indices: vec![0],
+            arrow_reserve: false,
         });
 
         let plan = LegacyFastFindGridAdoptionPlan {

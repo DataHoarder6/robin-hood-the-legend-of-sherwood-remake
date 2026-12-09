@@ -495,12 +495,67 @@ fn position_to_point_3d_uses_building_door_outside_projection() {
 // ── House / building-AI tests ─────────────────────────────────
 
 #[test]
-fn house_default_values() {
-    let h = House::default();
-    assert_eq!(h.sector_index, 0);
-    assert_eq!(h.building_index, None);
-    assert!(h.door_indices.is_empty());
-    assert!(!h.arrow_reserve);
+fn exactify_house_sector_indices_prefers_door_endpoints_over_legacy_public_numbers() {
+    use crate::fast_find_grid::{GridSector, LevelGrid, SectorIndex};
+    use crate::gate::{Door, DoorType};
+    use crate::sector::{BuildingIdx, SectorNumber, SectorType};
+
+    let number = SectorNumber::new(95);
+    let mut level = LevelGrid::default();
+    for building in 0..2 {
+        level.sectors.push(GridSector {
+            sector_type: SectorType::MOTION | SectorType::AREA | SectorType::BUILDING,
+            sector_number: number,
+            building_index: BuildingIdx::new(building),
+            ..Default::default()
+        });
+    }
+    let interior = SectorIndex::new(1).unwrap();
+    let doors = vec![Door {
+        door_type: DoorType::Building,
+        sector_in: number,
+        sector_in_index: Some(interior),
+        ..Door::default()
+    }];
+    let mut global = AiGlobalState::default();
+    global.houses.push(House {
+        // A pre-SectorIndex save stored the public number here, and the
+        // building index alone would select the other sector.
+        sector_index: SectorIndex::new(95).unwrap(),
+        building_index: BuildingIdx::new(0),
+        door_indices: vec![0],
+        arrow_reserve: false,
+    });
+
+    global.exactify_house_sector_indices(&level, &doors);
+
+    assert_eq!(global.houses[0].sector_index, interior);
+}
+
+#[test]
+#[should_panic(expected = "house 0 with stored sector 95")]
+fn exactify_house_sector_indices_rejects_an_unresolvable_legacy_house() {
+    use crate::fast_find_grid::{GridSector, LevelGrid, SectorIndex};
+    use crate::sector::{SectorNumber, SectorType};
+
+    let number = SectorNumber::new(95);
+    let mut level = LevelGrid::default();
+    for _ in 0..2 {
+        level.sectors.push(GridSector {
+            sector_type: SectorType::MOTION | SectorType::AREA,
+            sector_number: number,
+            ..Default::default()
+        });
+    }
+    let mut global = AiGlobalState::default();
+    global.houses.push(House {
+        sector_index: SectorIndex::new(95).unwrap(),
+        building_index: None,
+        door_indices: Vec::new(),
+        arrow_reserve: false,
+    });
+
+    global.exactify_house_sector_indices(&level, &[]);
 }
 
 #[test]

@@ -708,24 +708,25 @@ impl EngineInner {
     /// Populate `AiGlobalState::houses` from the currently-loaded
     /// level, and assign `leave_house_number` to each NPC occupant.
     ///
-    /// The building-loop portion of AI init.  Each building sector
-    /// becomes one [`House`]: its doors are looked up via the door
-    /// table (doors whose `sector_in` matches the building) and its
-    /// occupants are found by scanning entities currently in that
-    /// sector.
+    /// The building-loop portion of AI init.  Each exact building-interior
+    /// sector becomes one [`House`]: its doors are grouped by the door's
+    /// exact `sector_in` arena slot, its occupants are the actors whose exact
+    /// sector is that slot, and (where doors still exist) their rally handling
+    /// is keyed by the same exact identity.
     pub(super) fn initialize_buildings(&mut self) {
         use crate::ai::House;
 
         self.ai.global.houses.clear();
 
-        // Index canonical doors by their `sector_in` (building interior side).
-        // BTreeMap (not HashMap) so the `for (sector_in, …) in
-        // doors_by_building` iteration below assigns `leave_house_number`
-        // in a stable, sector-ordered sequence — replay/lockstep multi-
-        // player need deterministic AI state.
+        // Index canonical doors by their exact `sector_in` arena slot (the
+        // building interior side). The arena slot is the identity: shipped
+        // levels repeat public sector numbers across distinct arena objects.
+        // BTreeMap (not HashMap) so the `for` loop below assigns
+        // `leave_house_number` in a stable, arena-ordered sequence —
+        // replay/lockstep multiplayer need deterministic AI state.
         let mut doors_by_building: std::collections::BTreeMap<
-            crate::sector::SectorNumber,
-            Vec<u32>,
+            crate::fast_find_grid::SectorIndex,
+            (crate::sector::SectorNumber, Vec<u32>),
         > = std::collections::BTreeMap::new();
         // Include every building's doors, including initially empty houses.
         // Door-battle initialization walks the same gate list AI house
@@ -737,41 +738,57 @@ impl EngineInner {
             if !door_belongs_to_ai_house(door.door_type) {
                 continue;
             }
-            doors_by_building
-                .entry(door.sector_in)
-                .or_default()
-                .push(idx as u32);
+            let interior_index = door
+                .sector_in_index
+                .unwrap_or_else(|| panic!("AI-house door {idx} has no exact interior sector"));
+            match doors_by_building.entry(interior_index) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    assert_eq!(
+                        entry.get().0,
+                        door.sector_in,
+                        "AI-house door {idx} exact interior sector {interior_index} disagrees with public sector {}",
+                        door.sector_in
+                    );
+                    entry.get_mut().1.push(idx as u32);
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((door.sector_in, vec![idx as u32]));
+                }
+            }
         }
 
-        // Collect occupants per building from the current entity set.
-        // An entity is "in building X" if its sector is X *and* that
-        // sector is flagged `is_building()`.  We skip entities without
-        // actor data (objects, FX) since only actors can be NPCs.
+        // Collect occupants per building from the current entity set. An
+        // entity is "in building X" when its exact arena sector is X and X
+        // owns at least one AI-house door. Entities without actor data
+        // (objects, FX) are skipped since only actors can be NPCs.
         let mut occupants_by_building: std::collections::HashMap<
-            crate::sector::SectorNumber,
+            crate::fast_find_grid::SectorIndex,
             Vec<EntityId>,
         > = std::collections::HashMap::new();
 
-        for (entity_id, entity) in self.entities().actors() {
-            let elem = entity.element_data();
-            let sector_raw = match elem.sector() {
-                Some(s) => crate::sector::SectorNumber::new(u16::from(s) as i16),
-                None => continue,
-            };
-            // Only record occupants of sectors we know are buildings
-            // (have at least one building door pointing at them).
-            if !doors_by_building.contains_key(&sector_raw) {
-                continue;
+        if !doors_by_building.is_empty() {
+            for (entity_id, entity) in self.entities().actors() {
+                let Some(sector) = ai_view_position_sector(self, entity.element_data()) else {
+                    continue;
+                };
+                let arena_index = sector.arena_index().unwrap_or_else(|| {
+                    panic!("AI house occupant {entity_id:?} has no exact sector identity")
+                });
+                if !doors_by_building.contains_key(&arena_index) {
+                    continue;
+                }
+                occupants_by_building
+                    .entry(arena_index)
+                    .or_default()
+                    .push(entity_id.into());
             }
-            occupants_by_building
-                .entry(sector_raw)
-                .or_default()
-                .push(entity_id.into());
         }
 
         // Build the houses list from the collected door/occupant maps.
-        for (sector_in, door_indices) in doors_by_building {
-            let occupant_ids = occupants_by_building.remove(&sector_in).unwrap_or_default();
+        for (sector_index, (door_number, door_indices)) in doors_by_building {
+            let occupant_ids = occupants_by_building
+                .remove(&sector_index)
+                .unwrap_or_default();
 
             // Distribute sequential `leave_house_number` to each
             // occupant — used by the departure scheduler to stagger
@@ -784,17 +801,25 @@ impl EngineInner {
                 }
             }
 
-            // Look up the building index on the grid sector.  `None`
-            // for script-synthesised or otherwise proto-unlinked
-            // building sectors — rare but non-fatal.
-            let building_index = self
-                .world
-                .fast_grid
-                .level
-                .sector_number_map
-                .get(&sector_in)
-                .and_then(|&idx| self.world.fast_grid.level.sectors.get(idx))
-                .and_then(|gs| gs.building_index);
+            // The exact interior slot is the key; its public number is
+            // provenance for the door's authored endpoint, asserted rather
+            // than looked up a second time.
+            let (grid_number, building_index) = {
+                let grid_sector = self
+                    .world
+                    .fast_grid
+                    .level
+                    .sectors
+                    .get(usize::from(sector_index))
+                    .unwrap_or_else(|| {
+                        panic!("AI-house sector {sector_index} is absent from the grid")
+                    });
+                (grid_sector.sector_number, grid_sector.building_index)
+            };
+            assert_eq!(
+                grid_number, door_number,
+                "AI-house sector {sector_index} public number disagrees with its door endpoint {door_number}"
+            );
 
             // Read `arrow_reserve` from the engine-owned building domain
             // (populated from the GUYS/CAVE tenant chunk at level
@@ -812,7 +837,7 @@ impl EngineInner {
                 .unwrap_or(false);
 
             self.ai.global.houses.push(House {
-                sector_index: u32::from(u16::from(sector_in)),
+                sector_index,
                 building_index,
                 door_indices,
                 arrow_reserve,
@@ -1061,5 +1086,185 @@ mod tests {
         assert_eq!(ai.current_substate, Substate::DefaultHomeSweetHome);
         assert_eq!(entity.human_life_points(), 100);
         assert_eq!(entity.posture(), Posture::Upright);
+    }
+
+    fn install_building_sector(
+        engine: &mut EngineInner,
+        number: crate::sector::SectorNumber,
+        building: u16,
+        min: MapPoint,
+        max: MapPoint,
+    ) -> crate::fast_find_grid::SectorIndex {
+        let mut sector = crate::engine::test_support::square_sector(number.get(), 0, min, max);
+        sector.sector_type |= crate::sector::SectorType::BUILDING;
+        sector.building_index = crate::sector::BuildingIdx::new(building);
+        let raw = engine.world.fast_grid_mut().add_sector(sector, 0);
+        crate::fast_find_grid::SectorIndex::new(raw).expect("test sector index is valid")
+    }
+
+    fn add_soldier_in_sector(
+        engine: &mut EngineInner,
+        sector: crate::fast_find_grid::SectorIndex,
+        number: crate::sector::SectorNumber,
+        point: MapPoint,
+    ) -> EntityId {
+        let mut entity =
+            crate::engine::test_support::actors::make_test_ai_soldier(Camp::Lacklandists);
+        entity.element_data_mut().set_position_map(point);
+        entity
+            .element_data_mut()
+            .set_position(crate::coordinates::WorldPoint3D::new(point.x, point.y, 0.0));
+        entity.element_data_mut().set_sector(Some(
+            crate::position_interface::SectorHandle::from_number(number).with_arena_index(sector),
+        ));
+        engine.add_test_entity(entity)
+    }
+
+    #[test]
+    fn initialize_buildings_keys_duplicate_public_numbers_by_exact_sector() {
+        use crate::gate::DoorType;
+
+        let mut engine = EngineInner::new();
+        engine.world.fast_grid_mut().size_map(128, 128);
+        engine.world.fast_grid_mut().allocate_layers(1);
+
+        let number = crate::sector::SectorNumber::new(95);
+        let first = install_building_sector(
+            &mut engine,
+            number,
+            0,
+            MapPoint::new(0.0, 0.0),
+            MapPoint::new(500.0, 500.0),
+        );
+        let second = install_building_sector(
+            &mut engine,
+            number,
+            1,
+            MapPoint::new(600.0, 600.0),
+            MapPoint::new(1100.0, 1100.0),
+        );
+        // The real map is last-wins; it cannot tell the two sectors apart.
+        assert_eq!(
+            engine.world.fast_grid.level.sector_number_map.get(&number),
+            Some(&usize::from(second))
+        );
+
+        for (door_index, interior) in [(0i16, first), (1, second)] {
+            engine
+                .script_domains
+                .interactables
+                .doors
+                .push(crate::gate::Door {
+                    door_type: DoorType::Building,
+                    sector_in: number,
+                    sector_in_index: Some(interior),
+                    sector_out: crate::sector::SectorNumber::new(10 + door_index),
+                    ..crate::gate::Door::default()
+                });
+        }
+
+        let first_soldier =
+            add_soldier_in_sector(&mut engine, first, number, MapPoint::new(100.0, 100.0));
+        let second_soldier =
+            add_soldier_in_sector(&mut engine, second, number, MapPoint::new(700.0, 700.0));
+
+        engine.initialize_buildings();
+
+        assert_eq!(engine.ai.global.houses.len(), 2);
+        let house = |sector: crate::fast_find_grid::SectorIndex| {
+            engine
+                .ai
+                .global
+                .houses
+                .iter()
+                .find(|house| house.sector_index == sector)
+                .expect("exact interior sector has a house")
+        };
+        assert_eq!(
+            house(first).building_index,
+            crate::sector::BuildingIdx::new(0)
+        );
+        assert_eq!(house(first).door_indices, vec![0]);
+        assert_eq!(
+            house(second).building_index,
+            crate::sector::BuildingIdx::new(1)
+        );
+        assert_eq!(house(second).door_indices, vec![1]);
+        let leave_house_number = |id: EntityId| {
+            engine
+                .entities()
+                .get(id)
+                .unwrap()
+                .ai_controller()
+                .unwrap()
+                .leave_house_number
+        };
+        assert_eq!(leave_house_number(first_soldier), 0);
+        assert_eq!(leave_house_number(second_soldier), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "AI-house door 0")]
+    fn initialize_buildings_rejects_a_building_door_without_exact_interior_identity() {
+        let mut engine = EngineInner::new();
+        engine
+            .script_domains
+            .interactables
+            .doors
+            .push(crate::gate::Door {
+                door_type: crate::gate::DoorType::Building,
+                sector_in: crate::sector::SectorNumber::new(95),
+                sector_in_index: None,
+                ..crate::gate::Door::default()
+            });
+        engine.initialize_buildings();
+    }
+
+    #[test]
+    #[should_panic(expected = "ambiguous in the exact arena")]
+    fn initialize_buildings_rejects_an_occupant_without_a_unique_exact_sector() {
+        use crate::gate::DoorType;
+
+        let mut engine = EngineInner::new();
+        engine.world.fast_grid_mut().size_map(128, 128);
+        engine.world.fast_grid_mut().allocate_layers(1);
+
+        let number = crate::sector::SectorNumber::new(95);
+        let first = install_building_sector(
+            &mut engine,
+            number,
+            0,
+            MapPoint::new(0.0, 0.0),
+            MapPoint::new(500.0, 500.0),
+        );
+        install_building_sector(
+            &mut engine,
+            number,
+            1,
+            MapPoint::new(0.0, 0.0),
+            MapPoint::new(500.0, 500.0),
+        );
+        engine
+            .script_domains
+            .interactables
+            .doors
+            .push(crate::gate::Door {
+                door_type: DoorType::Building,
+                sector_in: number,
+                sector_in_index: Some(first),
+                ..crate::gate::Door::default()
+            });
+
+        let mut entity =
+            crate::engine::test_support::actors::make_test_ai_soldier(Camp::Lacklandists);
+        entity
+            .element_data_mut()
+            .set_position_map(MapPoint::new(100.0, 100.0));
+        entity
+            .element_data_mut()
+            .set_sector(crate::position_interface::SectorHandle::new(95));
+        engine.add_test_entity(entity);
+
+        engine.initialize_buildings();
     }
 }

@@ -573,9 +573,8 @@ pub fn prepare_forecast_destination_for_ia(
         SectorHandle::new(input.sector)
             .unwrap_or_else(|| panic!("ForecastInput has invalid sector {}", input.sector))
     });
-    assert_eq!(
-        u16::from(current_sector),
-        input.sector,
+    assert!(
+        current_sector.same_public_number(crate::sector::SectorNumber::new(input.sector as i16)),
         "ForecastInput exact sector identity disagrees with its public sector"
     );
 
@@ -796,7 +795,7 @@ fn sector_identity_matches_door_side(
 ) -> bool {
     match (sector.arena_index(), arena) {
         (Some(sector), Some(door)) => sector == door,
-        (None, None) => u16::from(sector) == u16::from(public),
+        (None, None) => sector.same_public_number(public),
         (Some(_), None) | (None, Some(_)) => false,
     }
 }

@@ -834,8 +834,10 @@ fn put_actor_in_building_retains_exact_sector_across_special_layer() {
     ]];
     engine.script_domains.buildings.occupants = vec![Vec::new()];
     engine.ai.global.houses.push(crate::ai::House {
+        sector_index: arena,
         building_index: crate::sector::BuildingIdx::new(0),
-        ..Default::default()
+        door_indices: vec![0],
+        arrow_reserve: false,
     });
 
     let mut carried_element = {

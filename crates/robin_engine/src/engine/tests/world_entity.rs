@@ -301,7 +301,9 @@ pub(super) fn install_test_building_sector(engine: &mut EngineInner, raw_sector:
         .insert(crate::sector::SectorNumber::new(raw_sector as i16), 0);
     level.sectors.push(crate::fast_find_grid::GridSector {
         bounding_box: MapBBox::new(),
-        sector_type: crate::sector::SectorType::BUILDING,
+        sector_type: crate::sector::SectorType::MOTION
+            | crate::sector::SectorType::AREA
+            | crate::sector::SectorType::BUILDING,
         sector_number: crate::sector::SectorNumber::new(raw_sector as i16),
         ..Default::default()
     });

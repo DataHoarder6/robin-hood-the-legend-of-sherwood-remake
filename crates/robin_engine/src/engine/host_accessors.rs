@@ -1107,6 +1107,15 @@ impl EngineInner {
     /// queue, …).  This is the engine-owned half of the post-load
     /// resynchronisation.
     pub(crate) fn post_load_fixups(&mut self, display: &mut HostDisplayState) {
+        // `House::sector_index` is an exact arena slot; saves written before
+        // that type change stored a public sector number there. Disk saves
+        // are upgraded here. Authoritative network snapshots deliberately
+        // skip this path: they are adopted byte-exactly from the same build.
+        self.ai.global.exactify_house_sector_indices(
+            &self.world.fast_grid.level,
+            &self.script_domains.interactables.doors,
+        );
+
         // Alt-hover vision cone selection is host-owned now — the host
         // wipes `host.selected_view_element` in `Host::post_load_reset`.
         // The selection ring animation phase is host-owned now and is

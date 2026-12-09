@@ -1426,7 +1426,9 @@ mod parity_tests {
         level.sectors.push(crate::fast_find_grid::GridSector {
             points: Vec::new(),
             bounding_box: crate::coordinates::MapBBox::new(),
-            sector_type: crate::sector::SectorType::LIFT,
+            sector_type: crate::sector::SectorType::MOTION
+                | crate::sector::SectorType::AREA
+                | crate::sector::SectorType::LIFT,
             layer: 0,
             sector_number,
             door_index: None,
@@ -1513,8 +1515,7 @@ mod parity_tests {
         }
     }
 
-    #[test]
-    fn lift_approach_prefers_exact_arena_over_duplicate_public_sector() {
+    fn duplicate_number_lift_grid() -> crate::fast_find_grid::FastFindGrid {
         let mut doors = lift_doors();
         let mut second_high = doors[0].clone();
         second_high.point_out = MapPoint::new(100.0, 120.0);
@@ -1541,7 +1542,12 @@ mod parity_tests {
         level
             .sector_number_map
             .insert(crate::sector::SectorNumber::new(42), 1);
+        grid
+    }
 
+    #[test]
+    fn lift_approach_prefers_exact_arena_over_duplicate_public_sector() {
+        let grid = duplicate_number_lift_grid();
         let public = crate::position_interface::SectorHandle::new(42).unwrap();
         let exact = public.with_arena_index(crate::fast_find_grid::SectorIndex::new(0).unwrap());
         let exact_entry = crate::ai::enemy_lift_approach_for_position(
@@ -1559,21 +1565,20 @@ mod parity_tests {
             exact_entry.sector.and_then(|sector| sector.arena_index()),
             crate::fast_find_grid::SectorIndex::new(5)
         );
+    }
 
-        let numeric_entry = crate::ai::enemy_lift_approach_for_position(
+    #[test]
+    #[should_panic(expected = "ambiguous in the exact arena")]
+    fn lift_approach_rejects_an_ambiguous_number_only_target() {
+        let grid = duplicate_number_lift_grid();
+        let public = crate::position_interface::SectorHandle::new(42).unwrap();
+        let _ = crate::ai::enemy_lift_approach_for_position(
             &grid,
             crate::ai::Position {
                 sector: Some(public),
                 ..crate::ai::Position::default()
             },
             Some(1),
-        )
-        .expect("number-only target is a lift")
-        .expect("number-only target has an entry");
-        assert_eq!((numeric_entry.x, numeric_entry.y), (100.0, 120.0));
-        assert_eq!(
-            numeric_entry.sector.and_then(|sector| sector.arena_index()),
-            crate::fast_find_grid::SectorIndex::new(15)
         );
     }
 
@@ -1852,11 +1857,18 @@ pub(super) fn extract_forecast_input(
         .flatten()
         .map(|door| (door, actor.passing_door_directly));
     let forecasted_z = entity.position_iface().get_forecasted_movement().z;
+    let sector = elem.sector().unwrap_or_else(|| {
+        panic!(
+            "AI forecast input for {:?} at {:?} has no sector",
+            elem.kind,
+            elem.position_map()
+        )
+    });
     Some(crate::ai::ForecastInput {
         position_map_x: elem.position_map().x,
         position_map_y: elem.position_map().y,
-        sector: elem.sector().map(u16::from).unwrap_or(0),
-        sector_handle: elem.sector(),
+        sector: u16::from(sector),
+        sector_handle: Some(sector),
         layer: elem.layer(),
         direction: elem.direction() as u16,
         forecasted_movement_z: forecasted_z,
@@ -2542,6 +2554,16 @@ mod ai_view_position_sector_tests {
             SectorIndex::new(endpoint)
         );
     }
+
+    #[test]
+    #[should_panic(expected = "has no sector")]
+    fn forecast_input_rejects_an_actor_without_a_sector() {
+        let actor = crate::engine::test_support::actors::make_test_ai_soldier(
+            crate::element::Camp::Lacklandists,
+        );
+        assert!(actor.element_data().sector().is_none());
+        let _ = extract_forecast_input(&actor, false);
+    }
 }
 
 fn entity_has_ai_view(entity: &Entity) -> bool {
@@ -2578,26 +2600,26 @@ impl EngineInner {
             let Some(entity) = self.entities().get(source) else {
                 return;
             };
-            let sector = entity.element_data().sector();
-            match self.entity_building_sector(sector) {
-                Some(_) => sector, // real building
-                None => return,    // source left the building already
+            match self.entity_building_sector(entity.element_data().sector()) {
+                Some(building) => building, // real building
+                None => return,             // source left the building already
             }
         };
 
-        let building_sector_num = match source_sector {
-            Some(s) => u32::from(s),
-            None => return,
-        };
-
-        let building_index = crate::engine::movement::grid_sector_for_position_handle(
-            &self.world.fast_grid.level,
-            source_sector.expect("building source retains its sector"),
-        )
-        .and_then(|sector| sector.building_index)
-        .unwrap_or_else(|| {
-            panic!("building sector {building_sector_num} has no canonical building")
-        });
+        let building_sector_num = u32::from(source_sector);
+        let source_index = source_sector
+            .arena_index()
+            .expect("building source retains its exact arena index");
+        let building_index = self
+            .world
+            .fast_grid
+            .level
+            .sectors
+            .get(usize::from(source_index))
+            .and_then(|sector| sector.building_index)
+            .unwrap_or_else(|| {
+                panic!("building sector {building_sector_num} has no canonical building")
+            });
         let canonical_handles = self
             .script_domains
             .buildings

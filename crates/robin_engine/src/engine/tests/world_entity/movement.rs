@@ -224,9 +224,11 @@ fn entity_building_sector_uses_exact_identity_before_public_number_fallback() {
     };
 
     let mut level = crate::fast_find_grid::LevelGrid::default();
-    level
-        .sectors
-        .push(make_sector(crate::sector::SectorType::BUILDING));
+    level.sectors.push(make_sector(
+        crate::sector::SectorType::MOTION
+            | crate::sector::SectorType::AREA
+            | crate::sector::SectorType::BUILDING,
+    ));
     level
         .sectors
         .push(make_sector(crate::sector::SectorType::empty()));
@@ -253,8 +255,8 @@ fn entity_building_sector_uses_exact_identity_before_public_number_fallback() {
     );
     assert_eq!(
         engine.entity_building_sector(number_only.into()),
-        Some(number_only),
-        "identity-less compatibility positions retain the public-number lookup"
+        Some(exact_building),
+        "identity-less compatibility positions retain the strict public-number lookup and gain the resolved arena slot"
     );
 }
 

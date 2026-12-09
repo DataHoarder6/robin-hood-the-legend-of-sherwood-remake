@@ -143,23 +143,32 @@ impl EngineInner {
     /// transitions) is a building sector.
     ///
     /// Takes the entity's exact `element.sector` identity and returns the same
-    /// handle when that sector has the BUILDING flag, so callers can also
-    /// compare "same building". The original game's building lookup
-    /// checks the actor's sector reference directly; the public-number lookup is
-    /// retained only for identity-less compatibility positions.
+    /// handle enriched with its resolved arena slot when that sector has the
+    /// BUILDING flag, so callers can also compare "same building". Resolution
+    /// is strict: a carried arena identity is validated, and a number-only
+    /// reference must name exactly one motion-area sector. The overwritten
+    /// public-number map is never consulted.
     pub(crate) fn entity_building_sector(
         &self,
         sector: Option<crate::position_interface::SectorHandle>,
     ) -> Option<crate::position_interface::SectorHandle> {
         let sector = sector?;
-        let grid_sector =
-            movement::grid_sector_for_position_handle(&self.world.fast_grid.level, sector)?;
-        let public_number = crate::sector::SectorNumber::new(i16::from(sector));
-        assert_eq!(
-            grid_sector.sector_number, public_number,
-            "exact sector arena identity disagrees with its public number"
-        );
-        grid_sector.sector_type.is_building().then_some(sector)
+        let index = match self.world.fast_grid.level.resolve_position_sector(sector) {
+            Ok(index) => index,
+            // A number-only reference that names no motion-area sector cannot
+            // be a building interior, so the membership answer is simply no.
+            Err(crate::fast_find_grid::SectorResolutionError::NoPositionSector { .. }) => {
+                return None;
+            }
+            Err(error) => {
+                panic!("entity building sector {sector} does not resolve exactly: {error}")
+            }
+        };
+        let grid_sector = &self.world.fast_grid.level.sectors[usize::from(index)];
+        grid_sector
+            .sector_type
+            .is_building()
+            .then_some(sector.with_arena_index(index))
     }
 
     /// `true` when the rotating ground selection circle should be drawn

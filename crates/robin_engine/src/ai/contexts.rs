@@ -168,32 +168,30 @@ pub(crate) fn enemy_lift_approach_for_position(
     attacker_layer: Option<u16>,
 ) -> Option<Option<Position>> {
     let target_sector = target.sector?;
-    let sector_number = crate::sector::SectorNumber::new(target_sector.get() as i16);
+    let sector_number = target_sector.number();
     let target_has_exact_sector = matches!(
         target_sector.reference(),
         crate::position_interface::SectorReference::Exact { .. }
     );
-    // Follow the target's exact sector reference. Shipped levels can
-    // contain duplicate public sector numbers, so consult the retained
-    // arena identity first and use the legacy number map only for
-    // explicitly number-only synthetic/compatibility positions.
-    let grid_index = match target_sector.reference() {
-        crate::position_interface::SectorReference::NumberOnly(_) => *fast_grid
-            .level
-            .sector_number_map
-            .get(&sector_number)
-            .unwrap_or_else(|| {
-                panic!("primary target sector {sector_number} is absent from the grid")
-            }),
-        crate::position_interface::SectorReference::Exact { index, .. } => usize::from(index),
-    };
-    let sector = fast_grid.level.sectors.get(grid_index).unwrap_or_else(|| {
-        panic!("primary target sector {sector_number} maps to missing grid index {grid_index}")
-    });
-    assert_eq!(
-        sector.sector_number, sector_number,
-        "primary target exact arena index {grid_index} conflicts with public sector {sector_number}"
-    );
+    // Shipped levels can contain duplicate public sector numbers, so the
+    // retained arena identity is authoritative and the overwritten number map
+    // is never consulted. A number-only compatibility position must name
+    // exactly one motion-area sector.
+    let target_index = fast_grid
+        .level
+        .resolve_position_sector(target_sector)
+        .unwrap_or_else(|error| {
+            panic!("primary target sector {sector_number} does not resolve exactly: {error}")
+        });
+    let sector = fast_grid
+        .level
+        .sectors
+        .get(usize::from(target_index))
+        .unwrap_or_else(|| {
+            panic!(
+                "primary target sector {sector_number} maps to missing grid index {target_index}"
+            )
+        });
     if !sector.sector_type.is_lift() && sector.lift_type.is_none() {
         return None;
     }
@@ -218,7 +216,11 @@ pub(crate) fn enemy_lift_approach_for_position(
                     index.0
                 )
             });
-        (door.sector_out != sector_number).then_some((*index, door))
+        let reverse_edge = match door.sector_out_index {
+            Some(out_index) => out_index == target_index,
+            None => target_sector.same_public_number(door.sector_out),
+        };
+        (!reverse_edge).then_some((*index, door))
     });
     let first = endpoints.next().unwrap_or_else(|| {
         panic!("non-stairs lift sector {sector_number} has no authored entry doors")
@@ -392,15 +394,13 @@ impl OffmapReinforcementBudget {
 
 /// A building interior known to the AI.
 ///
-/// Populated during AI initialization by collecting every sector whose
-/// building classification is true. Houses carry their occupant list so AI
-/// code can ask "who's inside?" without scanning all entities, and
-/// their door indices so pursuers / investigators can pick the right
-/// gate to enter / exit through.
+/// Populated during AI initialization from every building sector that owns an
+/// AI-house door. A house carries its exact interior arena slot, its building
+/// identity, and its door indices so pursuers / investigators can pick the
+/// right gate to enter / exit through.
 #[derive(
     Debug,
     Clone,
-    Default,
     Serialize,
     Deserialize,
     robin_state_hash_derive::StateHash,
@@ -408,9 +408,9 @@ impl OffmapReinforcementBudget {
     bitcode::Decode,
 )]
 pub struct House {
-    /// Sector index (into `FastFindGrid::sectors`) of the building's
-    /// interior motion area.
-    pub sector_index: u32,
+    /// Arena slot (into `FastFindGrid::sectors`) of the building's interior
+    /// motion area.
+    pub sector_index: crate::fast_find_grid::SectorIndex,
     /// Building index (into canonical `BuildingState`) if this sector is
     /// linked to one. The same index addresses the tenant list. `None` when the
     /// sector isn't proto-linked to a building (e.g. script-synthesised
@@ -677,6 +677,99 @@ impl AiGlobalState {
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    /// Upgrade `House::sector_index` values written before it became an exact
+    /// arena slot.
+    ///
+    /// Old saves stored the script-facing public sector number there. New
+    /// saves already satisfy the first rule, so a round-trip leaves them
+    /// unchanged. Per house, in order: the exact interior slot shared by all
+    /// of its doors, the unique sector carrying its building index, or the
+    /// unique motion-area sector carrying the stored public number. Anything
+    /// else is an error: guessing would attach a house to the wrong building.
+    pub fn exactify_house_sector_indices(
+        &mut self,
+        level: &crate::fast_find_grid::LevelGrid,
+        doors: &[crate::gate::Door],
+    ) {
+        for (ordinal, house) in self.houses.iter_mut().enumerate() {
+            let stored = house.sector_index;
+
+            let mut from_doors = None;
+            for &door_index in &house.door_indices {
+                let door = doors.get(door_index as usize).unwrap_or_else(|| {
+                    panic!("house {ordinal} references missing door {door_index}")
+                });
+                let Some(index) = door.sector_in_index else {
+                    from_doors = None;
+                    break;
+                };
+                match from_doors {
+                    None => from_doors = Some(index),
+                    Some(previous) => assert_eq!(
+                        previous, index,
+                        "house {ordinal} doors disagree on their exact interior sector"
+                    ),
+                }
+            }
+            if let Some(index) = from_doors {
+                let sector = level.sectors.get(usize::from(index)).unwrap_or_else(|| {
+                    panic!("house {ordinal} door interior sector {index} is absent from the grid")
+                });
+                assert!(
+                    sector.sector_type.is_building(),
+                    "house {ordinal} door interior sector {index} is not a building sector"
+                );
+                house.sector_index = index;
+                continue;
+            }
+
+            if let Some(building_index) = house.building_index {
+                let matches = level
+                    .sectors
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, sector)| sector.building_index == Some(building_index))
+                    .map(|(index, _)| {
+                        crate::fast_find_grid::SectorIndex::new(index as u32)
+                            .expect("sector index equals the null sentinel")
+                    })
+                    .collect::<Vec<_>>();
+                match matches.as_slice() {
+                    [index] => {
+                        house.sector_index = *index;
+                        continue;
+                    }
+                    [] => {}
+                    _ => panic!(
+                        "house {ordinal} building index {building_index:?} names multiple sectors {matches:?}"
+                    ),
+                }
+            }
+
+            let Ok(public) = u16::try_from(stored.get()) else {
+                panic!(
+                    "house {ordinal} stored sector {stored} is not a legacy public number and has no door or building identity"
+                );
+            };
+            let number = crate::sector::SectorNumber::new(public as i16);
+            let candidates = level
+                .sector_indices_for_number(number)
+                .into_iter()
+                .filter(|index| {
+                    let sector = &level.sectors[usize::from(*index)];
+                    sector.sector_type.is_motion() && sector.sector_type.is_area()
+                })
+                .collect::<Vec<_>>();
+            match candidates.as_slice() {
+                [index] => house.sector_index = *index,
+                _ => panic!(
+                    "house {ordinal} with stored sector {stored}, building index {:?} and public number {number} cannot be resolved exactly: {candidates:?}",
+                    house.building_index
+                ),
             }
         }
     }
