@@ -10,8 +10,8 @@ use std::process::{Command, Output};
 use robin_run_protocol::{
     ArtifactRefV1, BoardSimulationPolicyV1, CanonicalDocument as _, Digest32,
     OfficialContentEditionV1, OpaqueId, RANKED_REPLAY_MEDIA_TYPE_V1, RankedSimulationDifficultyV1,
-    RankedSimulationPolicyV1, ReplayArtifactV1, SCHEMA_VERSION_V2, Validate as _,
-    VerificationInfrastructureFailureCodeV1, VerificationLimitsV1, VerificationRejectionCodeV1,
+    RankedSimulationPolicyV1, ReplayAdmissionLimits, ReplayArtifactV1, SCHEMA_VERSION_V2,
+    Validate as _, VerificationInfrastructureFailureCodeV1, VerificationRejectionCodeV1,
     VerificationStatusV2, VerifierJobV2, VerifierOutputV2,
 };
 
@@ -83,17 +83,8 @@ fn verifier_command() -> Command {
     command
 }
 
-fn limits() -> VerificationLimitsV1 {
-    VerificationLimitsV1 {
-        max_input_bytes: 1024 * 1024,
-        max_compressed_bytes: 1024 * 1024,
-        max_decompressed_bytes: 4 * 1024 * 1024,
-        max_campaign_bytes: 1024 * 1024,
-        max_frames: 10_000,
-        max_version_bytes: 128,
-        max_mission_id_bytes: 256,
-        max_entries_per_frame: 1024,
-    }
+fn limits() -> ReplayAdmissionLimits {
+    ReplayAdmissionLimits::default()
 }
 
 fn job_for(replay: &[u8], simulation_policy: BoardSimulationPolicyV1) -> Vec<u8> {
@@ -127,11 +118,7 @@ fn standard_medium() -> BoardSimulationPolicyV1 {
 /// A canonical one-frame compact replay; it cannot win, but reaches every
 /// check that runs before official content is loaded.
 fn compact_replay(mission_id: &str, sim_config: robin_engine::engine::SimConfig) -> Vec<u8> {
-    use robin_engine::engine::SimulationFrameInput;
     use robin_engine::player_command::{PlayerCommand, PlayerId, PlayerInput};
-    use robin_engine::replay::{
-        REPLAY_SCHEMA_VERSION, ReplayData, ReplayFile, ReplayFrame, ReplayHeader,
-    };
     let mut commands = (1..sim_config.coop.players)
         .map(|seat| {
             PlayerInput::host(PlayerCommand::ConnectSeat {
@@ -141,6 +128,31 @@ fn compact_replay(mission_id: &str, sim_config: robin_engine::engine::SimConfig)
         })
         .collect::<Vec<_>>();
     commands.push(PlayerInput::host(PlayerCommand::CrouchDown));
+    compact_replay_with(mission_id, sim_config, commands)
+}
+
+/// A canonical one-frame compact replay carrying `command_count` host
+/// commands, for exercising per-frame entry admission.
+fn compact_replay_with_commands(command_count: usize) -> Vec<u8> {
+    use robin_engine::player_command::{PlayerCommand, PlayerInput};
+    compact_replay_with(
+        MISSION,
+        robin_engine::engine::RankedSimulationPolicy::standard_medium().expected_config(),
+        std::iter::repeat_with(|| PlayerInput::host(PlayerCommand::CrouchDown))
+            .take(command_count)
+            .collect(),
+    )
+}
+
+fn compact_replay_with(
+    mission_id: &str,
+    sim_config: robin_engine::engine::SimConfig,
+    commands: Vec<robin_engine::player_command::PlayerInput>,
+) -> Vec<u8> {
+    use robin_engine::engine::SimulationFrameInput;
+    use robin_engine::replay::{
+        REPLAY_SCHEMA_VERSION, ReplayData, ReplayFile, ReplayFrame, ReplayHeader,
+    };
     let replay: ReplayData = ReplayFile {
         header: ReplayHeader {
             mission_profiles: None,
@@ -305,6 +317,21 @@ fn replay_over_the_job_input_limit_is_a_resource_rejection() {
         &fixture.output(),
         VerificationRejectionCodeV1::ResourceLimit,
         "replay_exceeds_input_limit",
+    );
+}
+
+#[test]
+fn tighter_job_limits_are_observed_by_admission() {
+    // 64 commands pass the compiled 4096-entry ceiling and fail only the job's 8.
+    let replay = compact_replay_with_commands(64);
+    let mut job: VerifierJobV2 =
+        serde_json::from_slice(&job_for(&replay, standard_medium())).unwrap();
+    job.limits.max_entries_per_frame = 8;
+    let fixture = Fixture::new(&job.canonical_bytes().unwrap(), &replay);
+    assert_rejected(
+        &fixture.output(),
+        VerificationRejectionCodeV1::ResourceLimit,
+        "compact_replay_resource_limit",
     );
 }
 

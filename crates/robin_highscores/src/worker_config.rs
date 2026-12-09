@@ -2,7 +2,9 @@
 //! content root of each official edition.
 
 use crate::verifier::VerifierLauncherConfig;
-use robin_run_protocol::{OfficialContentEditionV1, Validate as _, VerificationLimitsV1};
+use robin_run_protocol::{
+    DEFAULT_REPLAY_ADMISSION_LIMITS, OfficialContentEditionV1, ReplayAdmissionLimits,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -16,7 +18,7 @@ pub struct WorkerConfig {
     pub retry_seconds: u64,
     pub max_verifier_attempts: u32,
     pub verifier_launcher: VerifierLauncherConfig,
-    pub limits: VerificationLimitsV1,
+    pub limits: ReplayAdmissionLimits,
     pub content: EditionContentRoots,
 }
 
@@ -77,7 +79,8 @@ impl WorkerConfig {
                 && (1..=100).contains(&self.max_verifier_attempts),
             "worker polling, lease, retry, and verifier timeout are inconsistent"
         );
-        self.limits.validate()?;
+        self.limits
+            .validate_within(&DEFAULT_REPLAY_ADMISSION_LIMITS)?;
         for (name, content) in [("demo", &self.content.demo), ("full", &self.content.full)] {
             anyhow::ensure!(
                 content.root.is_absolute()
@@ -127,6 +130,14 @@ mod tests {
                 Path::new("/home/robinhood/.local/share/robin-highscores/raw-content/full")
             );
         }
+    }
+
+    #[test]
+    fn worker_config_rejects_limits_above_the_compiled_ceilings() {
+        let text = include_str!("../ops/production/worker.toml");
+        let mut config: WorkerConfig = toml::from_str(text).unwrap();
+        config.limits.max_frames = DEFAULT_REPLAY_ADMISSION_LIMITS.max_frames + 1;
+        assert!(config.validate().is_err());
     }
 
     #[test]

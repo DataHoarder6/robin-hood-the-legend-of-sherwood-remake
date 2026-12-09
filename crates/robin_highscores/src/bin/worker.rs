@@ -433,7 +433,7 @@ fn verifier_job(
             .edition(board.edition)
             .resource_locale_root
             .clone(),
-        limits: worker.limits.clone(),
+        limits: worker.limits,
     };
     verifier_job.validate()?;
     Ok(verifier_job)

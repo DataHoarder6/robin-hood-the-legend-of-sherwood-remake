@@ -13,19 +13,14 @@ use robin_run_protocol::{
     CanonicalDocument as _, CanonicalValue, Digest32, InputProvenanceStatusV1, InputTaintKindV1,
     InputTaintV1, MAX_VERIFIER_JOB_BYTES_V2, SCHEMA_VERSION_V2, TerminalOutcomeV1, Validate as _,
     VerificationInfrastructureFailureCodeV1, VerificationInfrastructureFailureV1,
-    VerificationLimitsV1, VerificationRejectionCodeV1, VerificationRejectionV1,
-    VerificationStatusV2, VerifiedRunV2, VerifierJobV2, VerifierOutputV2,
+    VerificationRejectionCodeV1, VerificationRejectionV1, VerificationStatusV2, VerifiedRunV2,
+    VerifierJobV2, VerifierOutputV2,
 };
 use sha2::{Digest as _, Sha256};
 
 use crate::worker_process::{
     AtomicOutputError, WorkerPaths, truncate_output, write_truncated_output,
 };
-
-/// Compiled replay transport ceiling shared with the canonical codec. Job
-/// limits may lower, but never raise, this value.
-pub const MAX_WORKER_REPLAY_BYTES: usize =
-    robin_replay_format::DEFAULT_REPLAY_ADMISSION_LIMITS.max_input_bytes;
 
 /// Compiled ceiling for the one output document.
 pub const MAX_WORKER_RESULT_BYTES: usize = 1024 * 1024;
@@ -132,9 +127,7 @@ fn verify(
     ),
     Failure,
 > {
-    let replay_cap = usize::try_from(job.limits.max_input_bytes)
-        .unwrap_or(usize::MAX)
-        .min(MAX_WORKER_REPLAY_BYTES);
+    let replay_cap = job.limits.max_input_bytes;
     let mut stage = Stage {
         replay_sha256: job.replay.artifact.sha256,
         provenance: None,
@@ -162,7 +155,7 @@ fn verify(
         ));
     };
 
-    let limits = replay_admission_limits(&job.limits);
+    let limits = job.limits;
     let (recorded_engine_version, data) =
         decode_replay_bounded(&replay_bytes, job.replay.replay_schema_version, &limits)
             .map_err(|failure| stage.reject(failure.code, failure.detail))?;
@@ -544,39 +537,6 @@ fn compact_replay_rejection(error: robin_replay_format::FormatError) -> ReplayRe
     }
 }
 
-fn replay_admission_limits(
-    configured: &VerificationLimitsV1,
-) -> robin_replay_format::ReplayAdmissionLimits {
-    let compiled = robin_replay_format::DEFAULT_REPLAY_ADMISSION_LIMITS;
-    let lower =
-        |value: u64, ceiling: usize| usize::try_from(value).unwrap_or(usize::MAX).min(ceiling);
-    let mut limits = compiled;
-    limits.max_input_bytes = lower(configured.max_input_bytes, compiled.max_input_bytes);
-    limits.max_compressed_bytes = lower(
-        configured.max_compressed_bytes,
-        compiled.max_compressed_bytes,
-    );
-    limits.max_decompressed_bytes = lower(
-        configured.max_decompressed_bytes,
-        compiled.max_decompressed_bytes,
-    );
-    limits.max_version_hash_bytes = lower(
-        u64::from(configured.max_version_bytes),
-        compiled.max_version_hash_bytes,
-    );
-    limits.max_mission_id_bytes = lower(
-        u64::from(configured.max_mission_id_bytes),
-        compiled.max_mission_id_bytes,
-    );
-    limits.max_campaign_bytes = lower(configured.max_campaign_bytes, compiled.max_campaign_bytes);
-    limits.max_frames = lower(u64::from(configured.max_frames), compiled.max_frames);
-    limits.max_entries_per_frame = lower(
-        u64::from(configured.max_entries_per_frame),
-        compiled.max_entries_per_frame,
-    );
-    limits
-}
-
 fn replay_input_provenance(
     replay: &robin_engine::replay::ReplayData,
 ) -> Result<InputProvenanceStatusV1, ()> {
@@ -842,28 +802,5 @@ mod tests {
         let failure =
             decode_replay_bounded(disguised_jsonl, SCHEMA, &Default::default()).unwrap_err();
         assert_eq!(failure.code, VerificationRejectionCodeV1::MalformedReplay);
-    }
-
-    #[test]
-    fn configured_limits_only_lower_compiled_ceilings() {
-        let compiled = robin_replay_format::DEFAULT_REPLAY_ADMISSION_LIMITS;
-        let huge = VerificationLimitsV1 {
-            max_input_bytes: u64::MAX,
-            max_compressed_bytes: u64::MAX,
-            max_decompressed_bytes: u64::MAX,
-            max_campaign_bytes: u64::MAX,
-            max_frames: u32::MAX,
-            max_version_bytes: u32::MAX,
-            max_mission_id_bytes: u32::MAX,
-            max_entries_per_frame: u32::MAX,
-        };
-        let limits = replay_admission_limits(&huge);
-        assert_eq!(limits.max_input_bytes, compiled.max_input_bytes);
-        assert_eq!(limits.max_frames, compiled.max_frames);
-        let small = VerificationLimitsV1 {
-            max_frames: 5,
-            ..huge
-        };
-        assert_eq!(replay_admission_limits(&small).max_frames, 5);
     }
 }

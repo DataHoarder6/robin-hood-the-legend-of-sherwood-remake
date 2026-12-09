@@ -22,14 +22,28 @@ open_files_limit = 128
 file_size_limit_bytes = 134217728
 
 [limits]
-max_input_bytes = 16777216
-max_compressed_bytes = 16777216
-max_decompressed_bytes = 67108864
-max_campaign_bytes = 67108864
-max_frames = 2000000
-max_version_bytes = 256
-max_mission_id_bytes = 128
-max_entries_per_frame = 1024
+max_input_bytes = 16777280
+max_compressed_bytes = 12582912
+max_decompressed_bytes = 16777216
+max_zstd_window_log = 24
+max_version_hash_bytes = 12
+max_mission_id_bytes = 256
+max_campaign_bytes = 8388608
+max_frames = 500000
+max_entries_per_frame = 4096
+max_total_frame_entries = 1000000
+max_typed_collection_entries = 65536
+max_typed_string_bytes = 16384
+max_total_typed_string_bytes = 4194304
+max_total_typed_work = 16000000
+max_campaign_missions = 4096
+max_campaign_characters = 16384
+max_campaign_collection_entries = 65536
+max_campaign_production_points = 65536
+max_campaign_production_occupants = 16384
+max_campaign_history_attempts = 1000000
+max_campaign_string_bytes = 16384
+max_campaign_snapshot_depth = 1
 
 # Licensed raw game trees, installed read-only by the operator and bound
 # read-only into every verifier sandbox at /run/robin-content.

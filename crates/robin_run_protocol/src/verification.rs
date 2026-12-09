@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use robin_run_types::{DEFAULT_REPLAY_ADMISSION_LIMITS, ReplayAdmissionLimits};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -12,46 +13,6 @@ use crate::{
 
 /// Pre-decode ceiling for the job document handed to one verifier process.
 pub const MAX_VERIFIER_JOB_BYTES_V2: usize = 64 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VerificationLimitsV1 {
-    pub max_input_bytes: u64,
-    pub max_compressed_bytes: u64,
-    pub max_decompressed_bytes: u64,
-    pub max_campaign_bytes: u64,
-    pub max_frames: u32,
-    pub max_version_bytes: u32,
-    pub max_mission_id_bytes: u32,
-    pub max_entries_per_frame: u32,
-}
-
-impl Validate for VerificationLimitsV1 {
-    fn validate(&self) -> Result<(), ValidationError> {
-        for (field, value) in [
-            ("limits.max_input_bytes", self.max_input_bytes),
-            ("limits.max_compressed_bytes", self.max_compressed_bytes),
-            ("limits.max_decompressed_bytes", self.max_decompressed_bytes),
-            ("limits.max_campaign_bytes", self.max_campaign_bytes),
-            ("limits.max_frames", u64::from(self.max_frames)),
-            (
-                "limits.max_version_bytes",
-                u64::from(self.max_version_bytes),
-            ),
-            (
-                "limits.max_mission_id_bytes",
-                u64::from(self.max_mission_id_bytes),
-            ),
-            (
-                "limits.max_entries_per_frame",
-                u64::from(self.max_entries_per_frame),
-            ),
-        ] {
-            crate::validation::nonzero(field, &value)?;
-        }
-        Ok(())
-    }
-}
 
 /// Exact job written by the queue worker for one verifier process. The worker
 /// is trusted; only the replay bytes are hostile.
@@ -67,7 +28,7 @@ pub struct VerifierJobV2 {
     pub replay: ReplayArtifactV1,
     /// Single numeric locale directory below the raw content root, e.g. `1033`.
     pub resource_locale_root: String,
-    pub limits: VerificationLimitsV1,
+    pub limits: ReplayAdmissionLimits,
 }
 
 impl Validate for VerifierJobV2 {
@@ -91,7 +52,8 @@ impl Validate for VerifierJobV2 {
                 field: "verifier_job.resource_locale_root",
             });
         }
-        self.limits.validate()
+        self.limits
+            .validate_within(&DEFAULT_REPLAY_ADMISSION_LIMITS)
     }
 }
 
@@ -475,5 +437,58 @@ mod tests {
             detail_code: None,
         });
         assert!(output.validate().is_err());
+    }
+
+    fn job() -> VerifierJobV2 {
+        VerifierJobV2 {
+            schema_version: crate::SCHEMA_VERSION_V2,
+            job_id: OpaqueId::new("protocol-limits-job").unwrap(),
+            edition: OfficialContentEditionV1::Demo,
+            mission_id: "Dem_Lei_MP".into(),
+            simulation_policy: BoardSimulationPolicyV1::AnyConfig,
+            allow_state_load: false,
+            replay: ReplayArtifactV1 {
+                artifact: crate::ArtifactRefV1 {
+                    sha256: Digest32::from_bytes([5; 32]),
+                    byte_length: 99,
+                    media_type: crate::RANKED_REPLAY_MEDIA_TYPE_V1.into(),
+                },
+                replay_schema_version: crate::CURRENT_RANKED_REPLAY_SCHEMA_VERSION_V1,
+            },
+            resource_locale_root: "1033".into(),
+            limits: ReplayAdmissionLimits::default(),
+        }
+    }
+
+    #[test]
+    fn verifier_job_rejects_limits_above_the_compiled_ceilings() {
+        let base = job();
+        assert!(base.validate().is_ok());
+        let ceiling = DEFAULT_REPLAY_ADMISSION_LIMITS;
+        let mut over = base.clone();
+        over.limits.max_input_bytes = ceiling.max_input_bytes + 1;
+        assert!(over.validate().is_err());
+        let mut window = base.clone();
+        window.limits.max_zstd_window_log = ceiling.max_zstd_window_log + 1;
+        assert!(window.validate().is_err());
+        let mut typed = base.clone();
+        typed.limits.max_total_typed_work = ceiling.max_total_typed_work + 1;
+        assert!(typed.validate().is_err());
+        let mut zero = base.clone();
+        zero.limits.max_zstd_window_log = 0;
+        assert!(zero.validate().is_err());
+        let mut tighter = base;
+        tighter.limits.max_frames = 5;
+        assert!(tighter.validate().is_ok());
+    }
+
+    #[test]
+    fn verifier_job_requires_every_limit_field() {
+        let mut value = serde_json::to_value(job()).unwrap();
+        value["limits"]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_total_typed_work");
+        assert!(serde_json::from_value::<VerifierJobV2>(value).is_err());
     }
 }

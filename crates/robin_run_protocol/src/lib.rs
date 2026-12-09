@@ -52,10 +52,11 @@ pub use query::{
     ViewerAvailabilityV2, ViewerLaunchV2,
 };
 pub use robin_run_types::{
-    ArtifactRefV1, BoardSimulationPolicyV1, FRAME_TIME_MS, MAX_PARTICIPANT_INSTANCES_V1,
-    MAX_REPLAY_SEATS_V1, OfficialContentEditionV1, RANKED_SIMULATION_POLICY_VERSION_V1,
-    RankedSimulationDifficultyV1, RankedSimulationPolicyV1, RankedSimulationPresetV1,
-    SCHEMA_VERSION_V1, SCHEMA_VERSION_V2, SCHEMA_VERSION_V3,
+    ArtifactRefV1, BoardSimulationPolicyV1, DEFAULT_REPLAY_ADMISSION_LIMITS, FRAME_TIME_MS,
+    MAX_PARTICIPANT_INSTANCES_V1, MAX_REPLAY_SEATS_V1, OfficialContentEditionV1,
+    RANKED_SIMULATION_POLICY_VERSION_V1, RankedSimulationDifficultyV1, RankedSimulationPolicyV1,
+    RankedSimulationPresetV1, ReplayAdmissionLimits, SCHEMA_VERSION_V1, SCHEMA_VERSION_V2,
+    SCHEMA_VERSION_V3,
 };
 #[cfg(feature = "authentication")]
 pub use signed_request::SignedRequestError;
@@ -74,10 +75,9 @@ pub use validation::{Validate, ValidationError};
 pub use verification::{
     AchievementPolicyModeV1, AchievementPolicyV1, MAX_VERIFIER_JOB_BYTES_V2,
     VerificationInfrastructureFailureCodeV1, VerificationInfrastructureFailureV1,
-    VerificationLimitsV1, VerificationRejectionCodeV1, VerificationRejectionV1,
-    VerificationStatusV2, VerifiedAchievementEvaluationV1, VerifiedAchievementV1, VerifiedRunV2,
-    VerifierJobV2, VerifierOutputV2, official_achievement_policies_v1,
-    validate_authoritative_achievements,
+    VerificationRejectionCodeV1, VerificationRejectionV1, VerificationStatusV2,
+    VerifiedAchievementEvaluationV1, VerifiedAchievementV1, VerifiedRunV2, VerifierJobV2,
+    VerifierOutputV2, official_achievement_policies_v1, validate_authoritative_achievements,
 };
 
 /// Exact SQLx migration level shared by the high-score runtime and its
