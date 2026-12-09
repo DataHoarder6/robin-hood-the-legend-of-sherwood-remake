@@ -127,9 +127,11 @@ pub const FRAME_TIME_MS: u32 = 40;
 /// earlier recordings are rejected rather than decoded with a shifted layout.
 /// Version 80 records the host-authoritative cooperative-pause decision in the
 /// canonical command stream, so a pause boundary is reproduced on replay.
-/// Version 82 adds the unhorse command and the two non-lethal simulation
+/// Version 81 adds the unhorse command and the two non-lethal simulation
 /// options; earlier recordings are rejected rather than decoded with a
 /// shifted command/simulation layout.
+/// Version 82 keeps presentation-only display toggles out of the state hash
+/// and drops the unread door rally points from `AiGlobalState` (RH-026).
 pub const REPLAY_SCHEMA_VERSION: u32 = 82;
 
 /// Wire-format protocol version shared by the engine and the leaderboard wire
