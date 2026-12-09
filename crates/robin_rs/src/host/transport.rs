@@ -331,6 +331,31 @@ impl HostTransport {
         self.synchronization = TransportSynchronization::AwaitingSnapshot;
     }
 
+    /// A reconnected peer adopts the construction metadata of the mission the
+    /// host is now running. The campaign moves the party between missions, so
+    /// the replacement Welcome names a different mission than the one this
+    /// process installed at setup; the authoritative snapshot replaces the
+    /// engine anyway, so the host's metadata is the only true one.
+    pub(crate) fn adopt_reconnected_mission_config(
+        &mut self,
+        mission_id: String,
+        seed: u64,
+        config: engine_api::SimConfig,
+        speech_locale: Option<String>,
+    ) {
+        assert!(
+            self.reconnecting(),
+            "mission construction metadata is adopted only while waiting for a replacement"
+        );
+        self.mission_id = Some(mission_id);
+        self.mission_seed = Some(seed);
+        self.speech_timing_locale = speech_locale;
+        self.mission_sim_config = Some(config);
+        if let Some(net) = &self.net {
+            net.set_modal_player_count(config.coop.players);
+        }
+    }
+
     /// Drop a prepare whose commit can no longer arrive, naming it in the log.
     ///
     /// This is the one reporter for such a drop: it knows why the commit is
@@ -638,18 +663,51 @@ mod transport_lifecycle_tests {
     }
 
     #[test]
+    fn reconnect_adopts_the_hosts_replacement_mission_metadata() {
+        let mut transport = installed(PlayerId(2));
+        transport.await_authoritative_snapshot();
+        let coop = engine_api::SimConfig {
+            coop: engine_api::CoopRules {
+                players: 4,
+                ..engine_api::SimConfig::default().coop
+            },
+            ..engine_api::SimConfig::default()
+        };
+        transport.adopt_reconnected_mission_config(
+            "cross3".to_owned(),
+            99,
+            coop,
+            Some("lt".to_owned()),
+        );
+        assert_eq!(transport.mission_id(), Some("cross3"));
+        assert_eq!(transport.mission_seed(), Some(99));
+        assert_eq!(transport.speech_timing_locale(), Some("lt"));
+        assert_eq!(transport.mission_sim_config(), Some(coop));
+    }
+
+    #[test]
+    #[should_panic(expected = "adopted only while waiting for a replacement")]
+    fn running_transport_refuses_replacement_mission_metadata() {
+        let mut transport = installed(PlayerId(2));
+        transport.adopt_reconnected_mission_config(
+            "cross3".to_owned(),
+            99,
+            engine_api::SimConfig::default(),
+            None,
+        );
+    }
+
+    #[test]
     fn committed_payload_is_consumed_once_and_keeps_simulation_held() {
         let mut transport = installed(PlayerId::HOST);
         prepare(&mut transport);
         assert!(transport.take_committed_snapshot_transition().is_none());
-        assert!(
-            transport
-                .commit_snapshot_transition(SnapshotTransitionId {
-                    sequence: 2,
-                    ..transition_id()
-                })
-                .is_err()
-        );
+        assert!(transport
+            .commit_snapshot_transition(SnapshotTransitionId {
+                sequence: 2,
+                ..transition_id()
+            })
+            .is_err());
         transport.await_authoritative_snapshot();
         assert!(
             !transport.has_snapshot_transition(),
@@ -662,11 +720,9 @@ mod transport_lifecycle_tests {
         transport
             .commit_snapshot_transition(transition_id())
             .unwrap();
-        assert!(
-            transport
-                .commit_snapshot_transition(transition_id())
-                .is_err()
-        );
+        assert!(transport
+            .commit_snapshot_transition(transition_id())
+            .is_err());
         assert_eq!(
             transport.take_committed_snapshot_transition().unwrap().id(),
             transition_id()

@@ -775,15 +775,27 @@ impl NetDrain<'_> {
                 sim_config,
                 speech_timing_locale,
             } => {
-                let host = &*self.host;
                 // Welcome is awaited before Engine construction; retain the
                 // event copy for diagnostics and reconnect validation.
-                if host.transport.mission_id() != Some(mission_id.as_str())
-                    || host.transport.mission_seed() != Some(rng_seed)
-                    || host.transport.mission_sim_config() != Some(sim_config)
-                    || host.transport.speech_timing_locale() != speech_timing_locale.as_deref()
-                {
-                    return Err(SessionProtocolFailure::MissionConfigChanged.into());
+                let unchanged = self.host.transport.mission_id() == Some(mission_id.as_str())
+                    && self.host.transport.mission_seed() == Some(rng_seed)
+                    && self.host.transport.mission_sim_config() == Some(sim_config)
+                    && self.host.transport.speech_timing_locale()
+                        == speech_timing_locale.as_deref();
+                if !unchanged {
+                    // A reconnect after the campaign moved to another mission
+                    // names that mission; the full snapshot replaces the
+                    // engine, so adopt it. Anything else is a real mismatch.
+                    if self.host.transport.reconnecting() {
+                        self.host.transport.adopt_reconnected_mission_config(
+                            mission_id,
+                            rng_seed,
+                            sim_config,
+                            speech_timing_locale,
+                        );
+                    } else {
+                        return Err(SessionProtocolFailure::MissionConfigChanged.into());
+                    }
                 }
             }
             NetEvent::ContentOffer(offer) => {
