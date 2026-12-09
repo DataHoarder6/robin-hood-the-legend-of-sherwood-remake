@@ -763,8 +763,8 @@ impl EngineInner {
 
     /// Post-load initialization: scripts, AI, animation preloading.
     /// Called from `Engine::new` after level loading is complete.
-    pub(crate) fn initialize(&mut self, assets: &mut LevelAssets) {
-        self.with_simulation_context(|engine, sim| engine.initialize_inner(assets, sim));
+    pub(crate) fn initialize(&mut self, assets: &mut LevelAssets) -> Result<(), EngineError> {
+        self.with_simulation_context(|engine, sim| engine.initialize_inner(assets, sim))
     }
 
     /// Run non-tick simulation work against the engine's authoritative RNG.
@@ -784,7 +784,7 @@ impl EngineInner {
         &mut self,
         assets: &mut LevelAssets,
         sim: &crate::sim_rng::SimulationContext,
-    ) {
+    ) -> Result<(), EngineError> {
         if let Some(runtime) = assets.attachments.spellforge_runtime.as_ref() {
             runtime.set_name_bindings(assets.scripts.names.as_ref().clone());
         }
@@ -842,7 +842,7 @@ impl EngineInner {
                 TickCtx::new(sim, assets),
                 0,
                 &assets.navigation.hiking_paths,
-            );
+            )?;
         } else {
             let pcs: Vec<_> = self
                 .world
@@ -885,6 +885,7 @@ impl EngineInner {
         self.refresh_fog_of_war(assets, true);
 
         tracing::info!("EngineInner: initialization complete");
+        Ok(())
     }
 
     /// Verify every actor's mission-start placement is legal.

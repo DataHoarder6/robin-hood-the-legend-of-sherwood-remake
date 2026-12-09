@@ -66,7 +66,7 @@ fn child_dispatch_failure_leaves_parent_successor_unexecuted() {
         )
         .expect_err("nested child with a missing required VM must fail");
     assert!(
-        error.contains("required VM is not bound"),
+        error.to_string().contains("required VM is not bound"),
         "unexpected error: {error}"
     );
 

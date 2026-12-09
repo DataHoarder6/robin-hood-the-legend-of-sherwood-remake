@@ -124,7 +124,9 @@ fn flight_sector_scan_uses_position_changed_by_preceding_zone_callback() {
             active: true,
         }));
     engine.attach_script_bindings(&assets);
-    engine.initialize_zone_scripts(TickCtx::new(&sim, &assets));
+    engine
+        .initialize_zone_scripts(TickCtx::new(&sim, &assets))
+        .unwrap();
 
     engine.update_script_sectors_after_flight(TickCtx::new(&sim, &assets), owner);
 
@@ -587,7 +589,7 @@ fn fresh_callback_driver_obeys_live_vm_depth_and_ignores_receiver_guards() {
     assert_eq!(script.active_call_frame_count(), limit);
     script.push_active_driver_frame(outer, true);
     let error = invoke(&mut engine).expect_err("live caller activations must exhaust the limit");
-    assert!(error.contains("depth limit"), "{error}");
+    assert!(error.to_string().contains("depth limit"), "{error}");
     let script = engine.scripts.mission.as_mut().unwrap();
     assert_eq!(script.active_vm_depth(), limit);
     script.pop_active_driver_frame(outer);
@@ -2012,4 +2014,126 @@ fn external_native_early_returns_without_touching_callback_state() {
         .as_ref()
         .expect("script remains installed");
     assert_eq!(script.active_call_frame_count(), 0);
+}
+
+/// A quad that divides `a` by `b` and stores the result in `dst`.
+fn q_idiv(dst: u16, a: u16, b: u16) -> crate::vm::Quad {
+    let mut ops = [0u8; 8];
+    ops[0..2].copy_from_slice(&dst.to_le_bytes());
+    ops[2..4].copy_from_slice(&a.to_le_bytes());
+    ops[4..6].copy_from_slice(&b.to_le_bytes());
+    crate::vm::Quad {
+        operation: crate::vm::Opcode::Aff2IDiv as u8,
+        operands: ops,
+    }
+}
+
+/// `Initialize` body that divides one by zero, so the VM stops with a fault.
+fn failing_initialize_quads() -> Vec<crate::vm::Quad> {
+    use crate::engine::test_support::asm::{q_aff0_iconstant, q_begin_function, q_return};
+    vec![
+        q_begin_function(0, 3),
+        q_aff0_iconstant(0xC000, 1),
+        q_aff0_iconstant(0xC004, 0),
+        q_idiv(0xC008, 0xC000, 0xC004),
+        q_return(),
+    ]
+}
+
+#[test]
+fn zone_initialize_fault_aborts_with_a_typed_stage_error() {
+    use crate::engine::test_support::asm::empty_startup_class;
+    use crate::scb::{ClassEntry, Function, SCB_VERSION, ScbFile};
+
+    let sim = crate::sim_rng::test_context();
+    let mut engine = EngineInner::new();
+    let assets = LevelAssets::new();
+    engine
+        .script_domains
+        .zones
+        .scripts
+        .push(crate::sector::ScriptSectorData {
+            script_associated: true,
+            script_class_name: Some("FailingZone".into()),
+            ..Default::default()
+        });
+    engine.scripts.install_mission(
+        MissionScript::from_scb(ScbFile {
+            version: SCB_VERSION,
+            classes: vec![
+                empty_startup_class("failing_zone.scs".into()),
+                ClassEntry {
+                    source_file: "failing_zone.scs".into(),
+                    class_name: "FailingZone".into(),
+                    size_of_member_variables: 0,
+                    member_variables: vec![],
+                    functions: vec![Function {
+                        name: "Initialize".into(),
+                        address: 0,
+                        size_of_temporary: 12,
+                        ..Default::default()
+                    }],
+                    quads: failing_initialize_quads(),
+                },
+            ],
+        })
+        .unwrap(),
+    );
+    engine.attach_script_bindings(&assets);
+
+    let error = engine
+        .initialize_zone_scripts(TickCtx::new(&sim, &assets))
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::engine::EngineError::MissionLevelStage {
+                stage: "zone script initialization",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("DivisionByZero"), "{error}");
+}
+
+#[test]
+fn startup_initialize_fault_aborts_mission_initialization_with_a_typed_stage_error() {
+    use crate::scb::{Function, SCB_VERSION, ScbFile};
+
+    let sim = crate::sim_rng::test_context();
+    let mut engine = EngineInner::new();
+    engine.mission_domain.campaign = crate::campaign::Campaign::default();
+    let mut startup =
+        crate::engine::test_support::asm::empty_startup_class("failing_startup.scs".into());
+    startup.functions.push(Function {
+        name: "Initialize".into(),
+        address: 0,
+        size_of_temporary: 12,
+        ..Default::default()
+    });
+    startup.quads = failing_initialize_quads();
+    engine.scripts.install_mission(
+        MissionScript::from_scb(ScbFile {
+            version: SCB_VERSION,
+            classes: vec![startup],
+        })
+        .unwrap(),
+    );
+    let assets = LevelAssets::new();
+
+    let error = engine
+        .initialize_mission_script_with(TickCtx::new(&sim, &assets), 0, &[])
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::engine::EngineError::MissionLevelStage {
+                stage: "mission startup script initialization",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("DivisionByZero"), "{error}");
 }

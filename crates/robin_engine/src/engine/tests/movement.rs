@@ -3048,7 +3048,9 @@ fn arrival_crossing_script_replacement_keeps_its_live_in_progress_motion() {
             script_class_name: Some("Crossing".into()),
             ..Default::default()
         });
-    engine.initialize_zone_scripts(TickCtx::new(&sim, &assets));
+    engine
+        .initialize_zone_scripts(TickCtx::new(&sim, &assets))
+        .unwrap();
 
     tick_production_owner_coordinator(&mut engine, TickCtx::new(&sim, &assets));
 

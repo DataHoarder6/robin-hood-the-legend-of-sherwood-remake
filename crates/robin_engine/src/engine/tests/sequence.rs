@@ -4535,7 +4535,7 @@ fn waypoint_driver_dispatches_and_distinguishes_missing_vm() {
             crate::natives::ScriptCallFrame::default(),
         )
         .expect_err("missing instance is an error");
-    assert!(missing.contains("required VM is not bound"));
+    assert!(missing.to_string().contains("required VM is not bound"));
 
     // Missing function on a bound instance: also `Ok(0)`.
     let ret_no_fn = engine
@@ -4621,7 +4621,9 @@ fn initialize_mission_script_binds_waypoint_classes() {
     ];
 
     let assets = crate::engine::LevelAssets::new();
-    engine.initialize_mission_script_with(TickCtx::new(sim, &assets), 0, &paths);
+    engine
+        .initialize_mission_script_with(TickCtx::new(sim, &assets), 0, &paths)
+        .unwrap();
 
     let script = engine.scripts.mission.as_ref().expect("mission_script");
     // Two `Script` waypoints, both bound.
@@ -4658,7 +4660,9 @@ fn mission_startup_runs_after_script_sector_occupants_are_initialized() {
     let assets = crate::engine::LevelAssets::new();
 
     let (_, phases) = capture_mission_initialization_phases(|| {
-        engine.initialize_mission_script_with(TickCtx::new(&sim, &assets), 0, &[]);
+        engine
+            .initialize_mission_script_with(TickCtx::new(&sim, &assets), 0, &[])
+            .unwrap();
     });
 
     assert_eq!(

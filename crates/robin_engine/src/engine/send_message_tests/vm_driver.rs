@@ -810,6 +810,7 @@ fn shared_driver_reports_missing_vm_and_depth_overflow_as_errors() {
                 crate::natives::ScriptCallFrame::actor(missing),
             )
             .expect_err("missing required VM must not fabricate a return")
+            .to_string()
             .contains("required VM is not bound")
     );
 
@@ -824,7 +825,10 @@ fn shared_driver_reports_missing_vm_and_depth_overflow_as_errors() {
             crate::natives::ScriptCallFrame::actor(recursive_handle),
         )
         .expect_err("recursive ProcessMessage must stop at the driver boundary");
-    assert!(error.contains("depth limit"), "unexpected error: {error}");
+    assert!(
+        error.to_string().contains("depth limit"),
+        "unexpected error: {error}"
+    );
     let direct_states: Vec<_> = engine
         .orders
         .sequence_manager

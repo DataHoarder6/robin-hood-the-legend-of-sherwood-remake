@@ -1046,7 +1046,9 @@ impl Engine {
         // before startup scripts and AI apply their difficulty-dependent work.
         inner.control.sim_config.difficulty = sim_config.difficulty;
         let initialize_started = web_time::Instant::now();
-        inner.initialize(assets);
+        if let Err(error) = inner.initialize(assets) {
+            return Err((error, inner.into_campaign()));
+        }
         tracing::debug!(
             elapsed_ms = initialize_started.elapsed().as_secs_f64() * 1000.0,
             "engine construction: script and AI initialization"

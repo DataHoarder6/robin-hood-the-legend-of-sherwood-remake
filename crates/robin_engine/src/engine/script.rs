@@ -185,6 +185,21 @@ impl From<crate::spellforge::SpellforgeGuestError> for ScriptDriverError {
     }
 }
 
+impl std::fmt::Display for ScriptDriverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+/// Wrap a failed mission-script callback as the typed mission-stage error
+/// that aborts engine construction.
+fn mission_stage_error(stage: &'static str, error: ScriptDriverError) -> EngineError {
+    EngineError::MissionLevelStage {
+        stage,
+        reason: error.to_string(),
+    }
+}
+
 /// Script-originated effects removed from the VM adapter before processing.
 ///
 /// Draining first ends the `MissionScript` borrow. Effect handlers may then
@@ -203,6 +218,10 @@ impl EngineInner {
     /// Run one callback to completion, servicing every VM yield before the
     /// caller regains control. This is the sole engine-owned yield/resume
     /// boundary for all persistent script-instance kinds.
+    ///
+    /// A failed callback returns the typed driver error (after latching any
+    /// Spellforge guest failure); the caller decides whether the failure is
+    /// fatal to its frame.
     pub(super) fn call_script_vm(
         &mut self,
         tcx: TickCtx<'_>,
@@ -210,16 +229,14 @@ impl EngineInner {
         fn_name: &str,
         params: &[i32],
         frame: crate::natives::ScriptCallFrame,
-    ) -> Result<i32, String> {
-        match self.call_script_vm_inner(tcx, key, fn_name, params, frame, &mut Vec::new()) {
-            Ok(result) => Ok(result),
-            Err(error) => {
-                if let Some(failure) = error.spellforge {
-                    self.scripts.spellforge.fail(failure);
-                }
-                Err(error.detail)
-            }
+    ) -> Result<i32, ScriptDriverError> {
+        let result = self.call_script_vm_inner(tcx, key, fn_name, params, frame, &mut Vec::new());
+        if let Err(error) = &result
+            && let Some(failure) = error.spellforge.clone()
+        {
+            self.scripts.spellforge.fail(failure);
         }
+        result
     }
 
     /// Repeat captured target patch groups without repeating mission messages
@@ -2193,7 +2210,7 @@ impl EngineInner {
         tcx: TickCtx<'_>,
         seed: i32,
         hiking_paths: &[crate::level_data::RawHikingPath],
-    ) {
+    ) -> Result<(), EngineError> {
         self.attach_script_bindings(tcx.assets);
         if tcx.assets.attachments.spellforge_runtime.is_some() {
             self.scripts
@@ -2337,7 +2354,10 @@ impl EngineInner {
         });
 
         if bound.is_none() {
-            tracing::warn!("mission script binding skipped because no mission script is loaded");
+            return Err(EngineError::MissionLevelStage {
+                stage: "mission script binding",
+                reason: "mission script is not loaded".to_owned(),
+            });
         }
 
         // PC loading installs Wait immediately after its actor Initialize,
@@ -2353,15 +2373,15 @@ impl EngineInner {
             if per_actor_scripts
                 .iter()
                 .any(|(script_handle, _)| *script_handle == handle)
-                && let Err(error) = self.call_script_vm(
+            {
+                self.call_script_vm(
                     tcx,
                     ScriptVmKey::Actor(handle),
                     "Initialize",
                     &[],
                     crate::natives::ScriptCallFrame::actor(handle),
                 )
-            {
-                tracing::warn!("Actor Initialize (handle {handle}): {error}");
+                .map_err(|error| mission_stage_error("actor script initialization", error))?;
             }
             if is_pc {
                 self.actor_wait(tcx, id.into());
@@ -2375,26 +2395,22 @@ impl EngineInner {
             // saved-world replays bypass this initialization boundary.
             let loaded_count = crate::natives::ScriptHandleCodec::actor_handle_index(*handle)
                 .expect("target initialization requires an actor handle");
-            if let Err(error) = self.call_script_vm(
+            self.call_script_vm(
                 tcx,
                 ScriptVmKey::Target(*handle),
                 "Initialize",
                 &[],
                 crate::natives::ScriptCallFrame::actor(*handle)
                     .during_entity_initialization(loaded_count),
-            ) {
-                tracing::warn!("Target Initialize (handle {handle}): {error}");
-            }
+            )
+            .map_err(|error| mission_stage_error("target script initialization", error))?;
         }
         for (handle, _) in &per_scroll_scripts {
             let frame = crate::natives::ScriptCallFrame::default()
                 .with_script_this(*handle)
                 .with_current_scroll(*handle);
-            if let Err(error) =
-                self.call_script_vm(tcx, ScriptVmKey::Scroll(*handle), "Initialize", &[], frame)
-            {
-                tracing::warn!("Scroll Initialize (handle {handle}): {error}");
-            }
+            self.call_script_vm(tcx, ScriptVmKey::Scroll(*handle), "Initialize", &[], frame)
+                .map_err(|error| mission_stage_error("scroll script initialization", error))?;
         }
         for (path_idx, path) in hiking_paths.iter().enumerate() {
             for (wp_idx, waypoint) in path.waypoints.iter().enumerate() {
@@ -2407,15 +2423,14 @@ impl EngineInner {
                 let Some(path_id) = crate::ai::PathId::new(path_idx as u16) else {
                     continue;
                 };
-                if let Err(error) = self.call_script_vm(
+                self.call_script_vm(
                     tcx,
                     ScriptVmKey::Waypoint(path_id, wp_idx as u8),
                     "Initialize",
                     &[],
                     crate::natives::ScriptCallFrame::default(),
-                ) {
-                    tracing::warn!("Waypoint Initialize ({path_id}, {wp_idx}): {error}");
-                }
+                )
+                .map_err(|error| mission_stage_error("waypoint script initialization", error))?;
             }
         }
         self.select_initial_mission_pc(tcx);
@@ -2429,16 +2444,16 @@ impl EngineInner {
         observe_mission_initialization_phase(MissionInitializationPhase::ScriptSectorOccupants);
         #[cfg(test)]
         observe_mission_initialization_phase(MissionInitializationPhase::StartUpInitialize);
-        match self.call_script_vm(
-            tcx,
-            ScriptVmKey::Global,
-            "Initialize",
-            &[seed],
-            crate::natives::ScriptCallFrame::default(),
-        ) {
-            Ok(value) => tracing::info!("Script StartUp::Initialize returned {value}"),
-            Err(error) => tracing::warn!("Script StartUp::Initialize failed: {error}"),
-        }
+        let startup = self
+            .call_script_vm(
+                tcx,
+                ScriptVmKey::Global,
+                "Initialize",
+                &[seed],
+                crate::natives::ScriptCallFrame::default(),
+            )
+            .map_err(|error| mission_stage_error("mission startup script initialization", error))?;
+        tracing::info!("Script StartUp::Initialize returned {startup}");
 
         // ── Mark AiControllers whose bound class overrides FilterAIEvent ──
         // Read by cascade `think()` sites in ai_enemy.rs to decide
@@ -2465,7 +2480,8 @@ impl EngineInner {
         }
 
         // ── Phase 3: Zone script Initialize ──
-        self.initialize_zone_scripts(tcx);
+        self.initialize_zone_scripts(tcx)?;
+        Ok(())
     }
 
     /// Finalize the mission script (called on mission end).
@@ -2773,7 +2789,11 @@ impl EngineInner {
     /// Creates `ScriptInstance`s for each script zone that has a `script_class`,
     /// runs `Initialize()`, and stores them in `MissionScript::zone_instances`.
     /// Called during mission init, after script sectors are registered on the grid.
-    pub(crate) fn initialize_zone_scripts(&mut self, tcx: TickCtx<'_>) {
+    ///
+    /// Any failure aborts the mission with a typed stage error: a zone whose
+    /// script could not be bound or started leaves a half-initialized world
+    /// behind, so dispatch stops at the first failure.
+    pub(crate) fn initialize_zone_scripts(&mut self, tcx: TickCtx<'_>) -> Result<(), EngineError> {
         let classes: Vec<(usize, String)> = self
             .script_domains
             .zones
@@ -2782,36 +2802,46 @@ impl EngineInner {
             .enumerate()
             .filter(|&(_zone_idx, zone_data)| zone_data.script_associated)
             .map(|(zone_idx, zone_data)| {
-                let name = zone_data.script_class_name.as_ref().unwrap_or_else(|| {
-                    panic!("script-associated zone {zone_idx} has no class name")
-                });
-                (zone_idx, name.clone())
+                let name = zone_data.script_class_name.as_ref().ok_or_else(|| {
+                    EngineError::MissionLevelStage {
+                        stage: "zone script binding",
+                        reason: format!("script-associated zone {zone_idx} has no class name"),
+                    }
+                })?;
+                Ok((zone_idx, name.clone()))
             })
-            .collect();
+            .collect::<Result<Vec<_>, EngineError>>()?;
 
         if classes.is_empty() {
-            return;
+            return Ok(());
         }
 
-        let bound: Vec<usize> = self
-            .with_script_session(tcx, |script, _, _| {
-                let mut bound = Vec::new();
-                for (zone_idx, class_name) in &classes {
-                    if let Some(class_idx) = script.manager.find_class(class_name) {
-                        let zone_inst = script.manager.create_instance_idx(class_idx);
-                        script.zone_instances.insert(*zone_idx, zone_inst);
-                    } else if tcx.assets.attachments.spellforge_runtime.is_some() {
-                        script.bind_spellforge_virtual_zone(*zone_idx);
-                    } else {
-                        panic!(
-                            "Structural error in RHD: zone {zone_idx} references missing script class '{class_name}'"
-                        );
-                    }
-                    bound.push(*zone_idx);
+        let Some(bound) = self.with_script_session(tcx, |script, _, _| {
+            let mut bound = Vec::new();
+            for (zone_idx, class_name) in &classes {
+                if let Some(class_idx) = script.manager.find_class(class_name) {
+                    let zone_inst = script.manager.create_instance_idx(class_idx);
+                    script.zone_instances.insert(*zone_idx, zone_inst);
+                } else if tcx.assets.attachments.spellforge_runtime.is_some() {
+                    script.bind_spellforge_virtual_zone(*zone_idx);
+                } else {
+                    return Err(EngineError::MissionLevelStage {
+                        stage: "zone script binding",
+                        reason: format!(
+                            "zone {zone_idx} references missing script class '{class_name}'"
+                        ),
+                    });
                 }
-                bound
-            })
-            .expect("script zones require a loaded mission script");
+                bound.push(*zone_idx);
+            }
+            Ok(bound)
+        }) else {
+            return Err(EngineError::MissionLevelStage {
+                stage: "zone script binding",
+                reason: "script zones require a loaded mission script".to_owned(),
+            });
+        };
+        let bound = bound?;
         for zone_idx in &bound {
             self.call_script_vm(
                 tcx,
@@ -2820,11 +2850,12 @@ impl EngineInner {
                 &[],
                 crate::natives::ScriptCallFrame::default(),
             )
-            .unwrap_or_else(|error| panic!("Zone Initialize ({zone_idx}) failed: {error}"));
+            .map_err(|error| mission_stage_error("zone script initialization", error))?;
         }
         if !bound.is_empty() {
             tracing::info!("Initialized {} zone scripts", bound.len());
         }
+        Ok(())
     }
 
     /// Scan all actors against all script-zone polygons and return the

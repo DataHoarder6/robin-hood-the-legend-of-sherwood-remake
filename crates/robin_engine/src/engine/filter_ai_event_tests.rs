@@ -1391,7 +1391,7 @@ fn recursive_prototype_filter_event_stops_at_call_stack_limit() {
         )
         .expect_err("recursive nested dispatch reaches the explicit limit");
 
-    assert!(error.contains("depth limit"));
+    assert!(error.to_string().contains("depth limit"));
     assert_eq!(
         engine
             .scripts
@@ -1585,7 +1585,7 @@ fn prototype_filter_event_unbound_target_is_a_required_vm_error() {
         )
         .expect_err("the native referenced a missing required target VM");
 
-    assert!(error.contains("required VM is not bound"));
+    assert!(error.to_string().contains("required VM is not bound"));
 }
 
 // ───────── Creation-ordered ActionChange dispatch ─────────
@@ -6209,7 +6209,7 @@ fn initialization_binds_scripts_before_draining_init_one_ai_state_callbacks() {
             None,
         )]),
     );
-    engine.initialize(&mut assets);
+    engine.initialize(&mut assets).unwrap();
 
     engine
         .world
@@ -6239,7 +6239,7 @@ fn initialization_caches_the_aspect_adjusted_initial_view_direction() {
         .position_iface_mut()
         .set_direction_instantly(crate::position_interface::Direction::from_raw(4));
 
-    engine.initialize(&mut LevelAssets::new());
+    engine.initialize(&mut LevelAssets::new()).unwrap();
 
     let initial_view = |actor| engine.ai_ctrl(actor).initial_view_direction;
     assert_eq!(
