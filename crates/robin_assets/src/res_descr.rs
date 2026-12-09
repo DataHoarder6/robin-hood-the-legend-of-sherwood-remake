@@ -7,7 +7,12 @@
 //! ## File format
 //!
 //! The `.red` file is a flat sequence of little-endian u32 values with no
-//! header or magic bytes:
+//! header or magic bytes: the first word is already a resource id (verified
+//! against every shipping `RHLevel*.red`). There is therefore no magic or
+//! version word to require; what is required is that the known sections
+//! consume the file exactly. A file with bytes left after the short-briefing
+//! section is rejected rather than decoded as if the extra words were part of
+//! a section.
 //!
 //! ```text
 //! MissionDescription:
@@ -224,6 +229,16 @@ fn decode(bytes: &[u8]) -> Result<LevelDescriptors> {
         text_table_id: reader.i32("short briefing text table")?,
     };
 
+    // Every byte belongs to a section: the format has no magic, version or
+    // padding word, so leftover bytes mean the file is not a descriptor this
+    // decoder understands (or is a different, longer format).
+    if reader.remaining() != 0 {
+        return Err(anyhow!(
+            "descriptor has {} trailing byte(s) after the short briefing",
+            reader.remaining()
+        ));
+    }
+
     Ok(LevelDescriptors {
         mission_description,
         dialogues,
@@ -326,15 +341,13 @@ mod tests {
             assert!(error.contains(&format!("at byte {}", word * 4)), "{error}");
         }
 
-        // Preserve the legacy parser's tolerance for bytes following the
-        // known descriptor sections.
+        // Bytes following the known descriptor sections are not a padding
+        // word: the shipping format has none and every shipping file is
+        // consumed exactly, so leftovers are a malformed descriptor.
         let mut extended = bytes;
         extended.extend_from_slice(&[42, 43]);
-        let vfs = Arc::new(AssetVfs::new());
-        vfs.install_preloaded_asset("descriptor-fixture.red", extended)
-            .unwrap();
-        let loaded = load_with_files("descriptor-fixture.red", &SbFileSystem::new(vfs)).unwrap();
-        assert_eq!(bitcode::encode(&loaded), bitcode::encode(&decoded));
+        let error = decode(&extended).unwrap_err().to_string();
+        assert!(error.contains("2 trailing byte(s)"), "{error}");
     }
 
     #[test]
