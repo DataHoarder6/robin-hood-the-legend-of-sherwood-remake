@@ -1,6 +1,6 @@
 # Multiplayer architecture
 
-Updated 2026-11-18. Multiplayer uses a server-ordered input stream with a
+Multiplayer uses a server-ordered input stream with a
 small scheduling delay, predictive simulation, rollback for late inputs,
 periodic state-hash verification, and authoritative snapshots for joins. A peer
 states its wire protocol version in its join and a mismatch refuses it; the
@@ -188,17 +188,19 @@ play different installed languages without installing an English voice pack.
 The legacy `Some(locale)` handshake belongs to earlier engine builds.
 
 The session id is stable across an authorized outer-mission rebuild. A native
-client reuses its process-held iroh transport key, while a browser re-proves its
+client re-presents its durable iroh transport key, while a browser re-proves its
 durable signer key. The replacement server seeds those authenticated owners as
 disconnected seats and accepts only their exact reclamation; nicknames carry
 no authority. The host pins the previously disclosed relay route for the
 replacement endpoint, so a redeemed browser invitation remains reachable
 without silently minting a new invitation lifetime.
 
-Native client transport keys are not persisted: same-process reconnect and
-outer-mission rebuild retain the seat identity, but restarting the client
-process creates a new transport owner. The separate durable game identity is
-used for ranking and does not authorize reclamation of that parked native seat.
+Native transport keys are durable. Both the host endpoint key and the joining
+client key derive from the install's persisted game identity seed under
+separate domain tags (`robin_rs::multiplayer::identity`), so a restarted client
+process presents the same authenticated owner and can reclaim its parked seat.
+The browser has no durable iroh key; it re-proves its durable signer key
+instead.
 
 ## Input scheduling and rollback
 
