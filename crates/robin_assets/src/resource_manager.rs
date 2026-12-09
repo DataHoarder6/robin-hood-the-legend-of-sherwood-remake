@@ -32,6 +32,7 @@ use original::{RES_VERSION_100, flagged_picture_count};
 use original::{read_cursor, read_picture_collection, read_string_table};
 
 use crate::binary_reader::Reader;
+use crate::decode_budget::{DecodeFormat, decode_budget};
 use crate::picture::Picture;
 use robin_data_io::sbfile::{SbFile, SbFileError, SbFileSystem};
 use robin_engine_types::coordinates::CursorHotspot;
@@ -139,8 +140,13 @@ impl EncodedPicture {
         if picture.pixel_format != crate::picture::PixelFormat::Rgb16 {
             bail!("raw RGB565 picture requires an Rgb16 picture");
         }
-        let pixels = usize::from(picture.width) * usize::from(picture.height);
-        if picture.width == 0 || picture.height == 0 || picture.data.len() != pixels * 2 {
+        let budget = decode_budget(
+            DecodeFormat::Rgb565,
+            usize::from(picture.width),
+            usize::from(picture.height),
+        )
+        .context("raw RGB565 picture dimensions")?;
+        if picture.data.len() != budget.bytes() {
             bail!(
                 "raw RGB565 picture {}x{} carries {} bytes (pitch {})",
                 picture.width,
@@ -203,9 +209,14 @@ impl EncodedPicture {
             }
             EncodedPictureCodec::Rgb565Raw => {
                 let (width, height) = Self::raw_rgb565_dimensions(&self.bytes)?;
-                let pixels = usize::from(width) * usize::from(height);
+                let budget = decode_budget(
+                    DecodeFormat::Rgb565,
+                    usize::from(width),
+                    usize::from(height),
+                )
+                .context("raw RGB565 picture dimensions")?;
                 let data = &self.bytes[4..];
-                if width == 0 || height == 0 || data.len() != pixels * 2 {
+                if data.len() != budget.bytes() {
                     bail!(
                         "raw RGB565 picture {width}x{height} carries {} pixel bytes",
                         data.len()
