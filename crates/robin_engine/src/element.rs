@@ -1232,10 +1232,14 @@ impl PartialEq<SwordfightOpponents> for Vec<EntityId> {
 )]
 pub struct HumanData {
     pub carrier: Option<EntityId>,
-    /// Shared sorting key for nested coordination and target-selection calls.
-    /// Every owning operation writes its keys before reading them; a saved
-    /// frame never depends on values left by the preceding operation.
-    #[state_hash(skip)]
+    /// Shared sorting key for nested coordination and target-selection
+    /// calls (alert, money, patrol, shot and owner scheduling read and
+    /// write it as a comparison key). It uses `#[serde(skip)]` because a
+    /// reload starts from a clean pass, but it is hashed:
+    /// `#[state_hash(include)]` because an owner writes before it reads, and
+    /// a divergent write must change the hash rather than steer selection
+    /// invisibly.
+    #[state_hash(include)]
     #[serde(skip)]
     pub sorting_distance: f32,
 

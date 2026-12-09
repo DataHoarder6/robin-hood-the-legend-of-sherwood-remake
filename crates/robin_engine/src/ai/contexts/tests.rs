@@ -131,3 +131,22 @@ fn initialized_soldier_camps_control_hostility_after_serialization() {
         }
     }
 }
+
+#[test]
+fn primary_target_multiplicity_scratch_participates_in_state_hash() {
+    let baseline = AiGlobalState::default();
+    let mut with_counter = AiGlobalState::default();
+    with_counter
+        .primary_target_multiplicity_scratch
+        .insert(7, 19);
+    let mut with_initialized = AiGlobalState::default();
+    with_initialized.primary_target_multiplicity_initialized = true;
+    assert_ne!(
+        robin_util::state_hash::compute(&baseline),
+        robin_util::state_hash::compute(&with_counter)
+    );
+    assert_ne!(
+        robin_util::state_hash::compute(&baseline),
+        robin_util::state_hash::compute(&with_initialized)
+    );
+}

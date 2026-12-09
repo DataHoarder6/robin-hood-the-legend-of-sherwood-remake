@@ -534,12 +534,16 @@ pub struct AiGlobalState {
     /// on target humans, so later owners in the same actor pass observe the
     /// exact serial mutation history. Original explicitly does not serialize
     /// this scratch field, so a loaded session starts it empty and then
-    /// preserves owner-ordered mutations.
+    /// preserves owner-ordered mutations. The serde skip is Original's
+    /// persistence behaviour; both fields are hashed
+    /// (`#[state_hash(include)]`) because the owner-ordered counters and
+    /// their initialization latch bias primary-target selection by later
+    /// owners in the same pass.
     #[serde(skip)]
-    #[state_hash(skip)]
+    #[state_hash(include)]
     pub primary_target_multiplicity_scratch: std::collections::BTreeMap<HumanHandle, u32>,
     #[serde(skip)]
-    #[state_hash(skip)]
+    #[state_hash(include)]
     pub primary_target_multiplicity_initialized: bool,
 }
 

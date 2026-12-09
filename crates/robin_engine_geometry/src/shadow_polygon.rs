@@ -429,6 +429,7 @@ pub struct ViewParameters {
     /// Current projection-area obstacle used by the display path. The
     /// original game renders one shadow slice per projection area
     /// and clips the slice to that area's projected polygon.
+    #[state_hash(skip)]
     #[serde(skip)]
     #[bitcode(skip)]
     pub projection_obstacle: Option<crate::position_interface::ObstacleHandle>,

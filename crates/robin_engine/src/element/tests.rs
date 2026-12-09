@@ -1409,8 +1409,9 @@ fn golden_human_fixture() -> HumanData {
 }
 
 /// Check save, native snapshot and state-hash persistence semantics.
-/// Sorting scratch is excluded from persisted values, while the state-hash
-/// derive writes its fixed skipped-field marker into the structural byte stream.
+/// Sorting scratch is excluded from persisted JSON values, but it is now
+/// hashed (`#[state_hash(include)]`): changing it changes the bitcode and
+/// state-hash digests, not the JSON digest.
 #[test]
 fn human_data_roundtrips_preserve_opponents_and_sorting_scratch_semantics() {
     let mut human = golden_human_fixture();
@@ -1419,7 +1420,8 @@ fn human_data_roundtrips_preserve_opponents_and_sorting_scratch_semantics() {
     human.sorting_distance = 1234.5;
     let runtime_digests = human_golden_digests(&human);
     assert_ne!(runtime_digests[0], persisted_digests[0]);
-    assert_eq!(runtime_digests[1..], persisted_digests[1..]);
+    assert_eq!(runtime_digests[1], persisted_digests[1]);
+    assert_ne!(runtime_digests[2], persisted_digests[2]);
 
     let json = serde_json::to_string(&human).unwrap();
     let from_json: HumanData = serde_json::from_str(&json).unwrap();
@@ -1430,6 +1432,17 @@ fn human_data_roundtrips_preserve_opponents_and_sorting_scratch_semantics() {
     let from_bitcode: HumanData = bitcode::decode(&bitcode::encode(&human)).unwrap();
     assert_eq!(from_bitcode.sorting_distance, 1234.5);
     assert_eq!(human_golden_digests(&from_bitcode), runtime_digests);
+}
+
+#[test]
+fn sorting_distance_participates_in_state_hash() {
+    let baseline = HumanData::default();
+    let mut changed = HumanData::default();
+    changed.sorting_distance = 1234.5;
+    assert_ne!(
+        robin_util::state_hash::compute(&baseline),
+        robin_util::state_hash::compute(&changed)
+    );
 }
 
 /// SHA-256 digests of the entity table's bitcode bytes, the world save JSON

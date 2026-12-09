@@ -4,10 +4,15 @@
 //! `Stimulus`, `EnemyAi`, `FriendlyAi`) derive `Serialize` /
 //! `Deserialize` directly. Runtime-only scratch fields and the
 //! display-only `attribute_display` / `speech_display` toggles carry
-//! `#[serde(skip)]`
-//! and decode to their type default; each of them is also
-//! `#[state_hash(skip)]` (or excluded by a manual `StateHash` impl), so the
-//! derived hash byte stream is unaffected.
+//! `#[serde(skip)]` and decode to their type default; the toggles are
+//! also `#[state_hash(skip)]` (or excluded by a manual `StateHash` impl),
+//! so the derived hash byte stream is unaffected. A scratch field is
+//! excluded from the hash only with an explicit `#[state_hash(skip)]`
+//! (or a manual `StateHash` impl), and then that choice needs a
+//! documented reason at the field; `#[state_hash(include)]` fields such
+//! as `AiGlobalState::primary_target_multiplicity_scratch` therefore
+//! change hash across a serde round trip even though their persisted
+//! bytes do not.
 //!
 //! The persisted engine state is additionally reconstructed in memory without
 //! running a codec (`Engine::capture_persisted_state` /

@@ -38,9 +38,11 @@ where
         bitcode::encode(expected_restored),
         "{name}: decoded native bytes"
     );
+    // A serde round trip drops `#[serde(skip)]` scratch, so the restored
+    // value may legitimately hash differently from the live one.
     assert_eq!(
         compute(&restored),
-        compute(live),
+        compute(expected_restored),
         "{name}: decoded StateHash"
     );
     let native_decoded: T = bitcode::decode(&bitcode::encode(live)).unwrap();

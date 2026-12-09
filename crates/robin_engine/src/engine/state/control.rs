@@ -49,7 +49,9 @@ pub(crate) struct SimulationControl {
     /// allocator residue rather than reproducible simulation state. Parity
     /// replays may supply the observed wrapped signed 16-bit value, keyed by the
     /// proposer's and target's Original creation orders, for the current
-    /// frame only.
+    /// frame only. Kept unhashed (`#[state_hash(skip)]`): the persisted
+    /// projection drops it, so hashing it would make a restore through
+    /// `capture_persisted_state` report a false desync.
     #[state_hash(skip)]
     #[serde(skip)]
     pub(crate) original_impossible_action_done_deadlines: BTreeMap<(u32, u32), VecDeque<i16>>,

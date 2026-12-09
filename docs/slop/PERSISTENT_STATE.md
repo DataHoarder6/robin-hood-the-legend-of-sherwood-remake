@@ -25,6 +25,13 @@ Last verified: 2026-11-15.
 - Simulation state is hashed; anything that changes the hash stream is a
   replay and protocol break. `#[state_hash(skip)]` excludes a field, and every
   use needs a comment stating why the field cannot affect the simulation.
+  A `#[serde(skip)]` field must carry an explicit `#[state_hash(skip)]` or
+  `#[state_hash(include)]`; a hash-included runtime-only field changes hash
+  across a JSON save/load by design (bitcode snapshots carry it). The
+  engine hash schema is pinned by the golden literal in
+  `canonical_engine_state_hash_is_pinned` (`crates/robin_engine/src/replay.rs`):
+  update the literal and the three version constants together when a field
+  set or classification changes.
 - A change to a hashed, bitcode-snapshotted struct bumps three constants
   together, and each carries a version note:
   `REPLAY_SCHEMA_VERSION` (`crates/robin_engine/src/replay.rs`),

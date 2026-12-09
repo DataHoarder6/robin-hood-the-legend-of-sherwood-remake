@@ -316,7 +316,7 @@ fn controller_projection_matches_existing_json_native_and_hash_contracts() {
 }
 
 #[test]
-fn global_projection_reconstructs_nonpersisted_scratch_without_changing_hash() {
+fn global_projection_reconstructs_nonpersisted_scratch_in_a_new_hash() {
     let mut raw = AiGlobalState {
         saved_random_seed: i64::MIN + 31,
         green_alert_soldiers: 17,
@@ -352,9 +352,9 @@ fn global_projection_reconstructs_nonpersisted_scratch_without_changing_hash() {
         Some(&19)
     );
     assert!(raw_clone.primary_target_multiplicity_initialized);
-    // The scratch fields are both `serde(skip)` and `state_hash(skip)`: one
-    // skipped-field marker each, identical to the historical declaration.
-    assert_eq!(compute(&raw), compute(&restored));
+    // The scratch fields are `#[serde(skip)]` but `#[state_hash(include)]`:
+    // persistence still drops them, so the restored value hashes differently.
+    assert_ne!(compute(&raw), compute(&restored));
 }
 
 #[test]
