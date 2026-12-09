@@ -654,6 +654,7 @@ impl From<PlayerCommand> for QueuedQuickActionCommand {
     bitcode::Encode,
     bitcode::Decode,
 )]
+#[cfg_attr(test, derive(strum_macros::VariantNames))]
 pub enum PlayerCommand {
     /// No-op — signals that the input was consumed (e.g. an
     /// unrecognised swordfight gesture) without producing an action.

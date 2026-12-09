@@ -7581,3 +7581,54 @@ fn extra_guards_command_is_host_authoritative_and_refused_in_original_playback()
     );
     assert!(!engine.control.sim_config.extra_guards);
 }
+
+    fn mounted_soldier(rider: bool) -> Entity {
+        Entity::Soldier(ActorSoldier {
+            element: {
+                let mut element =
+                    ElementData::from_initial_posture(crate::element::Posture::Upright);
+                element.kind = ElementKind::ActorSoldier;
+                element.active = true;
+                element
+            },
+            actor: ActorData::default(),
+            human: HumanData::default(),
+            npc: NpcData {
+                life_points: 100,
+                ..Default::default()
+            },
+            soldier: SoldierData {
+                rider,
+                cached_camp: crate::element::Camp::Lacklandists,
+                cached_max_life_points: 100,
+                ..Default::default()
+            },
+        })
+    }
+
+    #[test]
+    fn unhorse_command_removes_the_mount_but_not_the_life_points() {
+        let mut engine = EngineInner::new();
+        let id = engine.add_test_entity(mounted_soldier(true));
+        engine.unhorse_soldier(id);
+
+        let Entity::Soldier(soldier) = engine.ent(id) else {
+            unreachable!("fixture is a soldier")
+        };
+        assert!(!soldier.soldier.rider);
+        assert_eq!(soldier.npc.life_points, 100);
+        assert!(!soldier.human.unconscious);
+        assert!(!soldier.element.posture().is_dead());
+    }
+
+    #[test]
+    fn unhorse_command_on_an_unmounted_soldier_is_a_no_op() {
+        let mut engine = EngineInner::new();
+        let id = engine.add_test_entity(mounted_soldier(false));
+        engine.unhorse_soldier(id);
+        let Entity::Soldier(soldier) = engine.ent(id) else {
+            unreachable!("fixture is a soldier")
+        };
+        assert!(!soldier.soldier.rider);
+        assert_eq!(soldier.npc.life_points, 100);
+    }

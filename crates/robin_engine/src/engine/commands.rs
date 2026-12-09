@@ -162,18 +162,38 @@ impl EngineInner {
         }
     }
 
+    /// Whether `seat` may apply `command` under the active co-op control mode.
+    ///
+    /// The match below is exhaustive on purpose: a new [`PlayerCommand`] must
+    /// be classified here before it compiles. The criterion is ownership of PC
+    /// simulation state:
+    ///
+    /// - a command that acts through a PC (the acting PC, every moved actor,
+    ///   the named PC of an action-bar command, the macro target and the
+    ///   recording set) must pass [`Self::coop_can_select`] for that seat;
+    /// - a command that only touches the issuing seat's own state, that seat's
+    ///   already ownership-filtered selection, non-PC entities (soldiers,
+    ///   beggars), or host-owned presentation is not an ownership decision;
+    /// - a host-authoritative command is refused for every non-host seat by
+    ///   [`PlayerCommand::requires_host_authority`] or, for `ForceMissionEnd`
+    ///   and `HarnessScriptedWin`, by the dispatch arm, so the host's copy has
+    ///   no ownership left to test.
+    ///
+    /// Only PC identities may reach `allowed`: under
+    /// [`crate::coop::CharacterControl::Assigned`] [`Self::coop_can_select`] is
+    /// false for every non-PC, so gating a target, protectee, opponent or
+    /// beggar would break cooperative play.
     fn coop_command_authorized(&self, seat: usize, command: &PlayerCommand) -> bool {
         use PlayerCommand::*;
         if self.control.sim_config.coop.control == crate::coop::CharacterControl::Shared {
             return true;
         }
         let allowed = |id| self.coop_can_select(seat, id);
-        if matches!(command, StartMacro { .. } | DeleteMacro { .. })
-            && !self.players.qa_recording_for.iter().copied().all(allowed)
-        {
-            return false;
-        }
         match command {
+            // ── PC payload: every PC the command acts through must be the
+            //    seat's. Targets, opponents and protectees are deliberately
+            //    not checked: co-op actions may address another player's PC
+            //    or an NPC, and `allowed` rejects non-PCs under Assigned.
             GroupMove { actors, .. } | DirectMove { actors, .. } => {
                 actors.iter().copied().all(allowed)
             }
@@ -202,17 +222,127 @@ impl EngineInner {
             | MakePcUpright { pc_id }
             | MakePcCrouched { pc_id }
             | MakeQueuedActionFast { pc_id } => allowed(*pc_id),
-            StartMacro { pc: Some(id), .. } | DeleteMacro { pc: Some(id), .. } => allowed(*id),
-            StartRecordingMacro { pc, .. } => {
+
+            // ── Macro recording: a named target PC and the whole recording
+            //    set must be the seat's ──
+            StartMacro { pc, .. } | DeleteMacro { pc, .. } | StartRecordingMacro { pc, .. } => {
                 pc.is_none_or(allowed) && self.players.qa_recording_for.iter().copied().all(allowed)
             }
             StopRecordingMacro | ChangeQaMemory { .. } => {
                 self.players.qa_recording_for.iter().copied().all(allowed)
             }
+
+            // ── Nested command: the queued payload gets the same decision ──
             QueueQuickAction { command, .. } => {
                 self.coop_command_authorized(seat, &command.to_player_command())
             }
-            _ => true,
+
+            // ── Seat-scoped: mutates only the issuing seat's state, its
+            //    already ownership-filtered selection, non-PC units, or
+            //    host-owned presentation. No PC ownership decision belongs
+            //    here. OPEN (RH-027): PerformResolvedOrientation, HeroSpeak
+            //    and ReseedSelectionHulk name a PC; they keep today's verdict
+            //    until the ticket's open verdicts are answered.
+            Noop
+            | ScriptKeyPressed { .. }
+            | CancelPlannedAction
+            | UnselectAllActions
+            | MouseRightDown
+            | MouseRightUp
+            | CrouchDown
+            | StandUp
+            | SelectPc { .. }
+            | TogglePcSelection { .. }
+            | UnselectPc { .. }
+            | BoxSelect { .. }
+            | BoxUnselect { .. }
+            | SelectAllPcs
+            | UnselectAllPcs
+            | AssignQuickGroup { .. }
+            | RecallQuickGroup { .. }
+            | SelectByPortrait { .. }
+            | SelectTacticalUnits { .. }
+            | BoxSelectTacticalUnits { .. }
+            | ClearTacticalSelection
+            | PinTacticalSelection
+            | UnpinTacticalGroup { .. }
+            | SelectTacticalGroup { .. }
+            | PageTacticalPortraits { .. }
+            | MoveTacticalUnits { .. }
+            | SetCombatStance { .. }
+            | SetTacticalFormation { .. }
+            | SetTacticalPatrol { .. }
+            | SetTacticalFollow { .. }
+            | ChangeState(..)
+            | SetFastForward
+            | SetLockAlt(..)
+            | KeyControl
+            | KeyReleaseControl
+            | PerformOrientation { .. }
+            | PerformResolvedOrientation { .. }
+            | HeroSpeak { .. }
+            | TeleportSelectedToPoint { .. }
+            | MinimapResize { .. }
+            | MinimapMouseDown { .. }
+            | MinimapMouseMove { .. }
+            | MinimapMouseUp { .. }
+            | CenterCameraOnPoint { .. }
+            | MinimapRightClick
+            | MinimapToggle
+            | SelectFollowElement { .. }
+            | BeggarDontTalkStamp { .. }
+            | ReseedSelectionHulk { .. } => true,
+
+            // ── Host-authoritative: requires_host_authority (or the dispatch
+            //    arm for ForceMissionEnd / HarnessScriptedWin) refuses every
+            //    non-host copy. The host's own copy has no PC ownership left
+            //    to test, and some of these address PCs the host does not
+            //    control.
+            ReleaseTacticalControl
+            | SetGoldenEyeMode { .. }
+            | SetMenToBlazonConversionMode { .. }
+            | RegisterPeasantName { .. }
+            | DispatchStartupMessage { .. }
+            | RevealAllBlips
+            | CampaignSelectNextMission { .. }
+            | CampaignSwapPendingToAccessibleMissions
+            | CampaignHarvestProductionSectorState
+            | CampaignSellProductionItem { .. }
+            | CampaignConvertSelectedPeasantsToBlazons
+            | ApplyQuitMissionUpdates { .. }
+            | QuitMissionRequested
+            | ForceMissionEnd { .. }
+            | SetAmountOfSpeaking { .. }
+            | SetFixHardReactionTimes { .. }
+            | SetUnbindingEnabled { .. }
+            | SetSherwoodTrading { .. }
+            | SetDiplomacyEnabled { .. }
+            | SetNpcFactionWars { .. }
+            | SetDiplomacyRelationship { .. }
+            | ModalDismiss { .. }
+            | ConnectSeat { .. }
+            | DisconnectSeat { .. }
+            | SetReusableCloaks { .. }
+            | SetCleanHandsNpcKillsInvalidate { .. }
+            | SetItemGameplayConfig { .. }
+            | SetNoiseDistractionFeedback { .. }
+            | SetTimedMissionsEnabled { .. }
+            | SetDynamicAmbienceEnabled { .. }
+            | SetCombatGestureRules { .. }
+            | SetFogOfWar { .. }
+            | SetExcludeStartingDeadSoldiersFromPreservedLives { .. }
+            | SetExcludeRequiredKillsFromPreservedLives { .. }
+            | SetKeepMovingInCombat { .. }
+            | SetAutoLoot { .. }
+            | CampaignPurchasePerk { .. }
+            | SetNoFriendlyFireDamage { .. }
+            | SetNoFriendlyFireKnockback { .. }
+            | SetExtraGuards { .. }
+            | SetCoopPause { .. }
+            | CampaignPurchaseSkill { .. }
+            | AttestMissionAchievementResults { .. }
+            | Unhorse { .. }
+            | HarnessScriptedWin => true,
         }
     }
 
@@ -1872,85 +2002,5 @@ impl EngineInner {
 mod tests;
 
 #[cfg(test)]
-mod unhorse_tests {
-    use super::*;
-    use crate::element::{
-        ActorData, ActorSoldier, ElementData, ElementKind, HumanData, NpcData, SoldierData,
-    };
-
-    fn mounted_soldier(rider: bool) -> Entity {
-        Entity::Soldier(ActorSoldier {
-            element: {
-                let mut element =
-                    ElementData::from_initial_posture(crate::element::Posture::Upright);
-                element.kind = ElementKind::ActorSoldier;
-                element.active = true;
-                element
-            },
-            actor: ActorData::default(),
-            human: HumanData::default(),
-            npc: NpcData {
-                life_points: 100,
-                ..Default::default()
-            },
-            soldier: SoldierData {
-                rider,
-                cached_camp: crate::element::Camp::Lacklandists,
-                cached_max_life_points: 100,
-                ..Default::default()
-            },
-        })
-    }
-
-    #[test]
-    fn unhorse_command_removes_the_mount_but_not_the_life_points() {
-        let mut engine = EngineInner::new();
-        let id = engine.add_test_entity(mounted_soldier(true));
-        engine.unhorse_soldier(id);
-
-        let Entity::Soldier(soldier) = engine.ent(id) else {
-            unreachable!("fixture is a soldier")
-        };
-        assert!(!soldier.soldier.rider);
-        assert_eq!(soldier.npc.life_points, 100);
-        assert!(!soldier.human.unconscious);
-        assert!(!soldier.element.posture().is_dead());
-    }
-
-    #[test]
-    fn unhorse_command_on_an_unmounted_soldier_is_a_no_op() {
-        let mut engine = EngineInner::new();
-        let id = engine.add_test_entity(mounted_soldier(false));
-        engine.unhorse_soldier(id);
-        let Entity::Soldier(soldier) = engine.ent(id) else {
-            unreachable!("fixture is a soldier")
-        };
-        assert!(!soldier.soldier.rider);
-        assert_eq!(soldier.npc.life_points, 100);
-    }
-}
-
-#[cfg(test)]
-mod coop_ownership_tests {
-    use super::*;
-    use crate::coop::CharacterControl;
-    use crate::engine::test_support::actors::make_test_pc;
-    #[test]
-    fn actor_payload_and_queued_payload_cannot_bypass_assignment() {
-        let mut engine = EngineInner::new();
-        let first = engine.add_test_entity(make_test_pc(crate::element::Posture::Upright));
-        let other = engine.add_test_entity(make_test_pc(crate::element::Posture::Upright));
-        engine.control.sim_config.coop.control = CharacterControl::Assigned;
-        engine.players.seats[0].assigned_character = Some(first);
-        assert!(engine.coop_command_authorized(0, &PlayerCommand::StopPc { pc_id: first }));
-        assert!(!engine.coop_command_authorized(0, &PlayerCommand::StopPc { pc_id: other }));
-        let queued = PlayerCommand::QueueQuickAction {
-            action: crate::profiles::Action::Whistle,
-            command: crate::player_command::QueuedQuickActionCommand::LaunchSelfAbility {
-                actor: other,
-                command: crate::element::Command::Point,
-            },
-        };
-        assert!(!engine.coop_command_authorized(0, &queued));
-    }
-}
+#[path = "commands/coop_tests.rs"]
+mod coop_tests;
