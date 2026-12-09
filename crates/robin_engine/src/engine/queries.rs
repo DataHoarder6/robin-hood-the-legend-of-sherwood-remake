@@ -146,7 +146,7 @@ impl EngineInner {
     /// handle enriched with its resolved arena slot when that sector has the
     /// BUILDING flag, so callers can also compare "same building". Resolution
     /// is strict: a carried arena identity is validated, and a number-only
-    /// reference must name exactly one motion-area sector. The overwritten
+    /// reference is searched among motion-area sectors only. The overwritten
     /// public-number map is never consulted.
     pub(crate) fn entity_building_sector(
         &self,
