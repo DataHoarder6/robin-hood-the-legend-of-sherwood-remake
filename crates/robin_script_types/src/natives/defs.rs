@@ -18,10 +18,15 @@ macro_rules! define_native_fn {
             $first_extension:ident => $first_extension_metadata:tt;
             $( $extension:ident => $extension_metadata:tt; )*
         }
+        test_only {
+            $( $test_native:ident => $test_native_metadata:tt; )*
+        }
     ) => {
         /// Native function ID. Original discriminants match the fixed
         /// game-script API ordering; extensions use
         /// the separate range beginning at [`RUST_EXTENSION_NATIVE_START`].
+        /// Test-only variants keep their slot after every shipping extension so
+        /// adding or removing one never renumbers a shipped native.
         #[repr(u32)]
         #[derive(
             Debug,
@@ -39,6 +44,7 @@ macro_rules! define_native_fn {
             $( $original, )*
             $first_extension = RUST_EXTENSION_NATIVE_START,
             $( $extension, )*
+            $( $test_native, )*
         }
     };
 }

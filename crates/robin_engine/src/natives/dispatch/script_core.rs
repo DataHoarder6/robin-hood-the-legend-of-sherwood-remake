@@ -40,25 +40,18 @@ impl NativeContext<'_, '_> {
     ) -> i32 {
         use NativeFn::*;
 
+        // Harness-only native: it stays a `NativeFn` variant for the engine's
+        // unit tests but has no shipping registry entry, so no mission can
+        // reach it. Test builds run it; a shipping build refuses it explicitly
+        // instead of falling through to the final `unreachable!` domain arm.
+        if native == HarnessMarkMissionWon {
+            return self.harness_mark_mission_won();
+        }
+
         match native {
             // --- victory ---
             ForceCheckVictory => {
                 self.script_domains.mission_ui.force_check = true;
-                0
-            }
-
-            // Test/harness only: the same engine command a scripted objective
-            // completion yields when a mission's win condition is met. The
-            // engine marks `mission_won` and raises the leave prompt; the
-            // player's `QuitMissionRequested` then ends the mission through
-            // the game's own mission phase and debriefing.
-            HarnessMarkMissionWon => {
-                // Path-unique marker: the dev `/mission-result won` route takes
-                // the same win branch but never reaches end_mission, so only
-                // this native path stamps it. H38 counts one per seat to prove
-                // the game's own scripted victory caused the debriefing.
-                tracing::info!(target: "rh_harness", "harness native victory path: HarnessMarkMissionWon yielded the scripted Win command");
-                self.yield_engine_command(EngineCommand::Win { show_window: true });
                 0
             }
 
@@ -827,6 +820,38 @@ fn validate_diplomacy_ids(first: i32, second: i32) -> Result<(u16, u16), String>
     let second = u16::try_from(second)
         .map_err(|_| format!("second allegiance {second} is outside 0..=65535"))?;
     Ok((first, second))
+}
+
+#[cfg(test)]
+impl NativeContext<'_, '_> {
+    /// Harness-only scripted victory: the same engine command a scripted
+    /// objective completion yields when a mission's win condition is met. The
+    /// engine marks `mission_won` and raises the leave prompt; the player's
+    /// `QuitMissionRequested` then ends the mission through the game's own
+    /// mission phase and debriefing. The registry entry exists only in test
+    /// builds, so a mission cannot reach this.
+    fn harness_mark_mission_won(&mut self) -> i32 {
+        // Path-unique marker: the dev `/mission-result won` route takes the
+        // same win branch but never reaches end_mission, so only this native
+        // path stamps it. H38 counts one per seat to prove the game's own
+        // scripted victory caused the debriefing.
+        tracing::info!(target: "rh_harness", "harness native victory path: HarnessMarkMissionWon yielded the scripted Win command");
+        self.yield_engine_command(EngineCommand::Win { show_window: true });
+        0
+    }
+}
+
+#[cfg(not(test))]
+impl NativeContext<'_, '_> {
+    /// `HarnessMarkMissionWon` is a `NativeFn` variant for the unit tests but
+    /// has no shipping registry entry, so a shipping build refuses it.
+    fn harness_mark_mission_won(&mut self) -> i32 {
+        script_error!(
+            NativeFn::HarnessMarkMissionWon,
+            "harness-only native is not registered in a shipping build"
+        );
+        0
+    }
 }
 
 #[cfg(test)]

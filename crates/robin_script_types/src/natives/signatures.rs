@@ -457,10 +457,18 @@ macro_rules! native_registry {
             GetDiplomacyRelationship => ("int", [("int", "iFirst"), ("int", "iSecond")], lua, ScriptCore, Never);
             SetDiplomacyRelationship => ("void", [("int", "iFirst"), ("int", "iSecond"), ("int", "iRelationship")], lua, ScriptCore, Never);
             SummonReinforcements => ("int", [("int", "iFaction"), ("int", "iMinTier"), ("int", "iCount"), ("int", "iDoor")], lua, Campaign, Always);
-            // Test/harness only: yields the same scripted-victory command a
+            }
+            test_only {
+            // Harness-only: yields the same scripted-victory command a
             // scripted objective completion (`WinBlazon` on a won mission)
             // yields, so a process-layer row can drive the game's own
             // debriefing without the `/mission-result` developer trigger.
+            // It stays a `NativeFn` variant for the engine's unit tests, but
+            // only `cfg(test)` builds register it: a mission cannot call an
+            // unregistered native (SCB preparation rejects the ID and the Lua
+            // bridge enumerates the registry). The replicated
+            // `PlayerCommand::HarnessScriptedWin` is the harness's shipping
+            // path.
             HarnessMarkMissionWon => ("void", [], lua, ScriptCore, Always);
             }
         }
@@ -499,12 +507,16 @@ macro_rules! define_native_metadata {
         rust_extensions {
             $( $extension:ident => ($extension_return:literal, $extension_params:tt, $extension_lua:ident, $extension_domain:ident, $extension_yield:ident); )*
         }
+        test_only {
+            $( $test_native:ident => ($test_native_return:literal, $test_native_params:tt, $test_native_lua:ident, $test_native_domain:ident, $test_native_yield:ident); )*
+        }
     ) => {
         impl NativeFn {
             pub fn domain(self) -> super::NativeDomain {
                 match self {
                     $(Self::$original => super::NativeDomain::$original_domain,)*
                     $(Self::$extension => super::NativeDomain::$extension_domain,)*
+                    $(Self::$test_native => super::NativeDomain::$test_native_domain,)*
                 }
             }
 
@@ -512,6 +524,7 @@ macro_rules! define_native_metadata {
                 match self {
                     $(Self::$original => NativeYieldPolicy::$original_yield,)*
                     $(Self::$extension => NativeYieldPolicy::$extension_yield,)*
+                    $(Self::$test_native => NativeYieldPolicy::$test_native_yield,)*
                 }
             }
 
@@ -521,7 +534,9 @@ macro_rules! define_native_metadata {
             }
         }
 
-        /// Complete registry in numeric ID order.
+        /// Complete registry in numeric ID order. Test-only natives appear only
+        /// in `cfg(test)` builds; the shipping registry, which the ABI hashes,
+        /// omits them.
         pub const NATIVE_REGISTRY: &[NativeDefinition] = &[
             $(
                 NativeDefinition {
@@ -539,12 +554,25 @@ macro_rules! define_native_metadata {
                     expose_to_lua: lua_exposure!($extension_lua),
                 },
             )*
+            $(
+                #[cfg(test)]
+                NativeDefinition {
+                    native: NativeFn::$test_native,
+                    namespace: NativeNamespace::RustExtension,
+                    signature: signature!($test_native, $test_native_return, $test_native_params),
+                    expose_to_lua: lua_exposure!($test_native_lua),
+                },
+            )*
         ];
 
         /// Compatibility view of all signatures in numeric ID order.
         pub const NATIVE_SIGNATURES: &[NativeSignature] = &[
             $(signature!($original, $original_return, $original_params),)*
             $(signature!($extension, $extension_return, $extension_params),)*
+            $(
+                #[cfg(test)]
+                signature!($test_native, $test_native_return, $test_native_params),
+            )*
         ];
     };
 }
@@ -689,6 +717,17 @@ mod tests {
                 RUST_EXTENSION_NATIVE_START + offset as u32
             );
         }
+    }
+
+    #[test]
+    fn harness_only_native_is_registered_only_for_tests() {
+        // The integration test in tests/native_registry.rs proves the shipping
+        // registry omits it; this crate's test build registers it so the
+        // invariants above also cover its signature.
+        assert_eq!(
+            native_definition_by_name("HarnessMarkMissionWon").map(|definition| definition.native),
+            Some(NativeFn::HarnessMarkMissionWon)
+        );
     }
 
     #[test]
