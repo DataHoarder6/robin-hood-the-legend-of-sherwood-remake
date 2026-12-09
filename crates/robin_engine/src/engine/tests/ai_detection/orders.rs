@@ -413,11 +413,11 @@ fn tiredness_recovery_uses_original_creation_order_cadence() {
     engine
         .world
         .original_creation_order_by_entity
-        .insert(restored, restored_order);
+        .overwrite_for_test(restored, restored_order);
     engine
         .world
         .original_creation_order_by_entity
-        .insert(aligned, aligned.index());
+        .overwrite_for_test(aligned, aligned.index());
 
     engine.control.frame_counter = restored.index() & 31;
     engine.tick_tiredness_for(restored, &assets);

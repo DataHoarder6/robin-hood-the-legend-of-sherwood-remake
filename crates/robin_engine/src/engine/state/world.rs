@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::hash::Hasher;
 
+use robin_util::state_hash::StateHash;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -36,6 +38,324 @@ mod entity_creation_order_pairs {
         Ok(Vec::<(EntityId, u32)>::deserialize(deserializer)?
             .into_iter()
             .collect())
+    }
+}
+
+/// Incrementally ordered projection of the authoritative Original
+/// creation-order map.
+///
+/// `order_by_entity` is the one authoritative fact: it is what the JSON save,
+/// the native rollback snapshot and the replay state hash see. `entries` is a
+/// derived creation-ordered slab for the per-tick owner walk; ids removed
+/// during a walk stay in it as tombstones until the next walk compacts them.
+#[derive(Clone, bitcode::Encode, bitcode::Decode)]
+pub(crate) struct OriginalElementOrder {
+    order_by_entity: BTreeMap<EntityId, u32>,
+    #[bitcode(skip)]
+    entries: Vec<(u32, EntityId)>,
+    #[bitcode(skip)]
+    entries_valid: bool,
+    #[bitcode(skip)]
+    walk: Option<OwnerWalk>,
+    #[cfg(test)]
+    #[bitcode(skip)]
+    last_walk_scanned: u64,
+}
+
+/// Cursor of the owner walk currently running over
+/// [`OriginalElementOrder::entries`].
+#[derive(Clone)]
+struct OwnerWalk {
+    /// Next position of `entries` to examine.
+    scan: usize,
+    /// Position of the last selected owner.
+    cursor: usize,
+    /// Live elements still to skip before the next selection.
+    skips: usize,
+    /// Removals at positions `<= cursor` since the last selection.
+    prefix_removals: usize,
+    /// `next_original_creation_order` at the last owner boundary.
+    observed_counter: u32,
+    /// Owners selected so far; the old loop's `slot` is `rank - 1`.
+    rank: usize,
+    #[cfg(test)]
+    scanned: u64,
+}
+
+impl OriginalElementOrder {
+    fn new() -> Self {
+        Self {
+            order_by_entity: BTreeMap::new(),
+            entries: Vec::new(),
+            entries_valid: true,
+            walk: None,
+            #[cfg(test)]
+            last_walk_scanned: 0,
+        }
+    }
+
+    fn from_map(order_by_entity: BTreeMap<EntityId, u32>) -> Self {
+        let mut value = Self {
+            order_by_entity,
+            entries: Vec::new(),
+            entries_valid: false,
+            walk: None,
+            #[cfg(test)]
+            last_walk_scanned: 0,
+        };
+        value.rebuild_entries();
+        value
+    }
+
+    pub(crate) fn creation_order(&self, id: EntityId) -> Option<u32> {
+        self.order_by_entity.get(&id).copied()
+    }
+
+    /// Map iteration in [`EntityId`] order, for the reference owner walk.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&EntityId, &u32)> {
+        self.order_by_entity.iter()
+    }
+
+    /// Attach a creation order to a newly published entity.
+    pub(crate) fn assign(&mut self, id: EntityId, order: u32) {
+        if let Some(previous) = self.order_by_entity.get(&id) {
+            panic!(
+                "entity {id} already had Original creation order {previous} while assigning {order}"
+            );
+        }
+        self.order_by_entity.insert(id, order);
+        if !self.entries_valid {
+            return;
+        }
+        let position = self
+            .entries
+            .partition_point(|&(entry_order, _)| entry_order < order);
+        assert!(
+            self.entries
+                .get(position)
+                .is_none_or(|&(entry_order, _)| entry_order != order),
+            "Original creation order {order} assigned twice"
+        );
+        if let Some(walk) = &self.walk {
+            // The counter is monotonic, so a fresh order sorts after everything
+            // the walk has already examined. A reserved order is published by
+            // the same owner update that reserved it, before its synchronously
+            // created children move the counter further.
+            assert!(
+                position >= walk.scan,
+                "Original element insertion behind the owner walk cursor: {position} < {}",
+                walk.scan
+            );
+            assert!(
+                order >= walk.observed_counter,
+                "Original element order {order} published below the observed counter {}",
+                walk.observed_counter
+            );
+        }
+        self.entries.insert(position, (order, id));
+    }
+
+    /// Note a removed entity so the running walk skips the successor the old
+    /// compaction would have shifted into the processed slot.
+    pub(crate) fn record_removal(&mut self, id: EntityId) {
+        if self.walk.is_none() {
+            return;
+        }
+        let Some(order) = self.creation_order(id) else {
+            return;
+        };
+        let position = self.position_of(order, id).unwrap_or_else(|| {
+            panic!("removed entity {id} has Original creation order {order} but no element entry")
+        });
+        let walk = self.walk.as_mut().expect("owner walk checked above");
+        if position <= walk.cursor {
+            walk.prefix_removals += 1;
+        }
+    }
+
+    /// Replace the authoritative map after level-load or legacy-save adoption.
+    pub(crate) fn install(&mut self, order_by_entity: BTreeMap<EntityId, u32>) {
+        assert!(
+            self.walk.is_none(),
+            "cannot install Original creation orders during an owner walk"
+        );
+        self.order_by_entity = order_by_entity;
+        self.rebuild_entries();
+    }
+
+    /// Start the per-tick owner walk: one compaction, then a monotone scan.
+    pub(crate) fn begin_owner_walk(&mut self, entities: &Entities, next_counter: u32) {
+        assert!(self.walk.is_none(), "owner walk is not re-entrant");
+        self.ensure_entries();
+        self.entries.retain(|&(_, id)| entities.get(id).is_some());
+        let occupied = entities.occupied().count();
+        if self.entries.len() != occupied {
+            let missing = entities
+                .occupied()
+                .map(|(id, _)| id)
+                .find(|id| self.order_by_entity.get(id).is_none());
+            panic!(
+                "entity {} has no authoritative Original creation order",
+                missing.expect("occupied entity count exceeds Original element entries")
+            );
+        }
+        self.entries.reserve(occupied);
+        self.walk = Some(OwnerWalk {
+            scan: 0,
+            cursor: 0,
+            skips: 0,
+            prefix_removals: 0,
+            observed_counter: next_counter,
+            rank: 0,
+            #[cfg(test)]
+            scanned: 0,
+        });
+    }
+
+    /// Select the next live owner, skipping the live elements the old
+    /// compaction shifted behind the loop index.
+    pub(crate) fn next_owner(&mut self, entities: &Entities) -> Option<EntityId> {
+        let walk = self.walk.as_mut().expect("owner walk not begun");
+        while walk.scan < self.entries.len() {
+            let position = walk.scan;
+            walk.scan += 1;
+            #[cfg(test)]
+            {
+                walk.scanned += 1;
+            }
+            let (_, entity_id) = self.entries[position];
+            if entities.get(entity_id).is_none() {
+                continue;
+            }
+            if walk.skips > 0 {
+                walk.skips -= 1;
+                continue;
+            }
+            walk.cursor = position;
+            walk.rank += 1;
+            return Some(entity_id);
+        }
+        None
+    }
+
+    /// Close one owner update: the removals behind the cursor become skips.
+    pub(crate) fn finish_owner(&mut self, next_counter: u32) {
+        let walk = self.walk.as_mut().expect("owner walk not begun");
+        assert!(
+            next_counter >= walk.observed_counter,
+            "original-game creation counter moved backwards during update"
+        );
+        walk.skips = walk.prefix_removals;
+        walk.prefix_removals = 0;
+        walk.observed_counter = next_counter;
+    }
+
+    pub(crate) fn end_owner_walk(&mut self) {
+        assert!(self.walk.is_some(), "owner walk not begun");
+        #[cfg(test)]
+        {
+            self.last_walk_scanned = self
+                .walk
+                .as_ref()
+                .expect("owner walk checked above")
+                .scanned;
+        }
+        self.walk = None;
+    }
+
+    /// The old loop's `slot` (0-based rank) for the last selected owner.
+    pub(crate) fn slot(&self) -> usize {
+        let walk = self.walk.as_ref().expect("owner walk not begun");
+        walk.rank
+            .checked_sub(1)
+            .expect("owner slot requested before any selection")
+    }
+
+    fn ensure_entries(&mut self) {
+        if !self.entries_valid {
+            self.rebuild_entries();
+        }
+    }
+
+    fn rebuild_entries(&mut self) {
+        assert!(
+            self.walk.is_none(),
+            "cannot rebuild Original element entries during an owner walk"
+        );
+        self.entries.clear();
+        self.entries
+            .extend(self.order_by_entity.iter().map(|(&id, &order)| (order, id)));
+        // Slot order is the old stable sort's tie-break for duplicate orders.
+        self.entries.sort_by_key(|&(order, id)| (order, id.index()));
+        self.entries_valid = true;
+    }
+
+    /// Exact lookup even when installed orders repeat: search the equal range.
+    fn position_of(&self, order: u32, id: EntityId) -> Option<usize> {
+        let mut position = self
+            .entries
+            .partition_point(|&(entry_order, _)| entry_order < order);
+        while let Some(&(entry_order, candidate)) = self.entries.get(position) {
+            if entry_order != order {
+                break;
+            }
+            if candidate == id {
+                return Some(position);
+            }
+            position += 1;
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overwrite_for_test(&mut self, id: EntityId, order: u32) {
+        assert!(
+            self.walk.is_none(),
+            "cannot overwrite Original creation orders during an owner walk"
+        );
+        self.order_by_entity.insert(id, order);
+        self.entries_valid = false;
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scan_steps(&self) -> u64 {
+        self.last_walk_scanned
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries_capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries_for_test(&self) -> &[(u32, EntityId)] {
+        &self.entries
+    }
+}
+
+impl StateHash for OriginalElementOrder {
+    fn state_hash<H: Hasher>(&self, state: &mut H) {
+        self.order_by_entity.state_hash(state);
+    }
+}
+
+impl Serialize for OriginalElementOrder {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        entity_creation_order_pairs::serialize(&self.order_by_entity, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OriginalElementOrder {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::from_map(entity_creation_order_pairs::deserialize(
+            deserializer,
+        )?))
     }
 }
 
@@ -88,11 +408,12 @@ pub(crate) struct WorldState {
     /// Rust `Entities` slot, and Rust batches authored entity categories
     /// differently while loading a mission.
     ///
-    /// `EntityId` is an enum, so it cannot be a JSON object key. Encode the
-    /// map as a length-prefixed pair list, which both the JSON engine dump
-    /// and the length-strict binary rollback snapshot accept.
-    #[serde(with = "entity_creation_order_pairs")]
-    pub(crate) original_creation_order_by_entity: BTreeMap<EntityId, u32>,
+    /// `EntityId` is an enum, so it cannot be a JSON object key.
+    /// [`OriginalElementOrder`] encodes the map as a length-prefixed pair
+    /// list, which both the JSON engine dump and the length-strict binary
+    /// rollback snapshot accept, and projects it into the ordered slab the
+    /// per-tick owner walk scans.
+    pub(crate) original_creation_order_by_entity: OriginalElementOrder,
     /// Original-game process-wide creation counter.
     pub(crate) next_original_creation_order: u32,
     /// Original-game process-wide repulsive-point counter.
@@ -331,7 +652,7 @@ impl WorldState {
             dynamic_sight_obstacles: Vec::new(),
             static_sight_obstacle_active: Vec::new(),
             mobile_elements: Vec::new(),
-            original_creation_order_by_entity: BTreeMap::new(),
+            original_creation_order_by_entity: OriginalElementOrder::new(),
             next_original_creation_order: Self::FIRST_MISSION_CREATION_ORDER,
             original_repulsive_point_counter: 0,
         }
@@ -391,14 +712,8 @@ impl WorldState {
             target: "robin_engine::creation_order",
             "assign creation order {creation_order} to {entity_id}"
         );
-        if let Some(previous) = self
-            .original_creation_order_by_entity
-            .insert(entity_id, creation_order)
-        {
-            panic!(
-                "entity {entity_id} already had Original creation order {previous} while assigning {creation_order}"
-            );
-        }
+        self.original_creation_order_by_entity
+            .assign(entity_id, creation_order);
     }
 
     /// Replace provisional load-time identities with the exact authored
@@ -408,7 +723,8 @@ impl WorldState {
         creation_order_by_entity: BTreeMap<EntityId, u32>,
         next_original_creation_order: u32,
     ) {
-        self.original_creation_order_by_entity = creation_order_by_entity;
+        self.original_creation_order_by_entity
+            .install(creation_order_by_entity);
         self.next_original_creation_order = next_original_creation_order;
         // Rust constructs authored categories in loader-friendly batches, but
         // Original-game element insertion populates players in construction order.
@@ -417,29 +733,32 @@ impl WorldState {
         let creation_orders = &self.original_creation_order_by_entity;
         for registry in [&mut self.actor_registry_ids, &mut self.fighter_registry_ids] {
             registry.sort_by_key(|id| {
-                *creation_orders
-                    .get(id)
+                creation_orders
+                    .creation_order(*id)
                     .expect("published actor lacks creation order")
             });
         }
         self.npc_registry_ids.sort_by_key(|&entity_id| {
-            creation_orders.get(&entity_id).copied().unwrap_or_else(|| {
-                panic!("NPC {entity_id} lacks a creation order while installing its registry")
-            })
+            creation_orders
+                .creation_order(entity_id)
+                .unwrap_or_else(|| {
+                    panic!("NPC {entity_id} lacks a creation order while installing its registry")
+                })
         });
         self.original_pc_registry_ids.sort_by_key(|&entity_id| {
-            creation_orders.get(&entity_id).copied().unwrap_or_else(|| {
-                panic!(
-                    "PC {entity_id} has no authoritative Original creation order while installing the engine PC registry"
-                )
-            })
+            creation_orders
+                .creation_order(entity_id)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "PC {entity_id} has no authoritative Original creation order while installing the engine PC registry"
+                    )
+                })
         });
     }
 
     pub(crate) fn original_creation_order(&self, entity_id: EntityId) -> u32 {
         self.original_creation_order_by_entity
-            .get(&entity_id)
-            .copied()
+            .creation_order(entity_id)
             .unwrap_or_else(|| {
                 panic!("entity {entity_id} has no authoritative Original creation order")
             })
@@ -949,5 +1268,128 @@ mod tests {
         let mut assets = LevelAssets::new();
         assets.scripts.zone_grid_indices = std::sync::Arc::new(vec![0]);
         world.validate_level_attachments(&assets, 1);
+    }
+
+    #[test]
+    fn original_element_order_matches_the_legacy_map_on_every_wire() {
+        let map = BTreeMap::from([
+            (EntityId::Fx(crate::element::FxId(7)), 40u32),
+            (EntityId::Fx(crate::element::FxId(2)), 20),
+            (EntityId::Soldier(crate::element::SoldierId(5)), 20),
+        ]);
+        let index = OriginalElementOrder::from_map(map.clone());
+        let pairs = map
+            .iter()
+            .map(|(&id, &order)| (id, order))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            serde_json::to_value(&index).unwrap(),
+            serde_json::to_value(&pairs).unwrap(),
+            "the JSON save keeps the map's pair-list layout"
+        );
+        assert_eq!(
+            bitcode::encode(&index),
+            bitcode::encode(&map),
+            "the native rollback snapshot keeps the map's bytes"
+        );
+        assert_eq!(
+            robin_util::state_hash::compute(&index),
+            robin_util::state_hash::compute(&map),
+            "the replay hash keeps the map's byte stream"
+        );
+    }
+
+    #[test]
+    fn owner_walk_cursor_matches_compaction_model_on_scripted_removals() {
+        let mut engine = crate::engine::EngineInner::new();
+        let ids = (0..8)
+            .map(|_| {
+                engine.add_test_entity(Entity::Fx(crate::element::ElementFx {
+                    element: Default::default(),
+                    fx: Default::default(),
+                }))
+            })
+            .collect::<Vec<_>>();
+        let orders = [53u32, 17, 41, 3, 29, 8, 61, 35];
+        engine
+            .world
+            .install_original_creation_orders(ids.iter().copied().zip(orders).collect(), 100);
+
+        // Literal model of the old loop: a compacted list indexed by slot.
+        let mut model_entities = engine.world.entities.clone();
+        let mut model = model_entities
+            .occupied()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        model.sort_by_key(|&id| engine.world.original_creation_order(id));
+        let mut script: Vec<(EntityId, Vec<EntityId>)> = Vec::new();
+        let mut slot = 0;
+        while slot < model.len() {
+            let selected = model[slot];
+            assert!(model_entities.get(selected).is_some());
+            let removals = match slot % 5 {
+                0 => vec![selected],
+                1 => model
+                    .get(slot.saturating_sub(2))
+                    .copied()
+                    .into_iter()
+                    .collect(),
+                2 => model.get(slot + 1).copied().into_iter().collect(),
+                3 => Vec::new(),
+                _ => model.get(slot / 2).copied().into_iter().collect(),
+            };
+            for &id in &removals {
+                model_entities.remove(id);
+            }
+            model.retain(|&id| model_entities.get(id).is_some());
+            script.push((selected, removals));
+            slot += 1;
+        }
+
+        // Replay the same removal script against the incremental index.
+        let mut walk_entities = engine.world.entities.clone();
+        let mut index = OriginalElementOrder::new();
+        for &id in &ids {
+            index.assign(id, engine.world.original_creation_order(id));
+        }
+        index.begin_owner_walk(&walk_entities, 100);
+        for (expected, removals) in &script {
+            let selected = index
+                .next_owner(&walk_entities)
+                .unwrap_or_else(|| panic!("index walk ended before {expected}"));
+            assert_eq!(selected, *expected);
+            for &id in removals {
+                if walk_entities.remove(id).is_some() {
+                    index.record_removal(id);
+                }
+            }
+            index.finish_owner(100);
+        }
+        assert_eq!(index.next_owner(&walk_entities), None);
+        index.end_owner_walk();
+    }
+
+    #[test]
+    fn installing_duplicate_creation_orders_keeps_slot_tie_order() {
+        let mut engine = crate::engine::EngineInner::new();
+        let ids = (0..4)
+            .map(|_| {
+                engine.add_test_entity(Entity::Fx(crate::element::ElementFx {
+                    element: Default::default(),
+                    fx: Default::default(),
+                }))
+            })
+            .collect::<Vec<_>>();
+        engine.world.install_original_creation_orders(
+            ids.iter().copied().zip([50u32, 20, 20, 40]).collect(),
+            51,
+        );
+        assert_eq!(
+            engine
+                .world
+                .original_creation_order_by_entity
+                .entries_for_test(),
+            &[(20, ids[1]), (20, ids[2]), (40, ids[3]), (50, ids[0])]
+        );
     }
 }

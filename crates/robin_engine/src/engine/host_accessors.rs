@@ -683,7 +683,11 @@ impl EngineInner {
         }
         // Alert counters track constructed soldier brains, not registry membership.
         // Removing an entity does not reverse its last music-alert contribution.
-        self.world.entities.remove(id);
+        if self.world.entities.remove(id).is_some() {
+            self.world
+                .original_creation_order_by_entity
+                .record_removal(id);
+        }
         self.world.soldier_registry.remove(id);
         self.world.npc_registry_ids.retain(|&member| member != id);
         self.world.actor_registry_ids.retain(|&member| member != id);

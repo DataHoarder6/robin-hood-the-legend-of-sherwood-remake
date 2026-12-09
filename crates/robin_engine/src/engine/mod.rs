@@ -2955,14 +2955,14 @@ pub(crate) fn complete_test_runtime_fixture(engine: &mut EngineInner, assets: &m
         &mut engine.world.fighter_registry_ids,
     ] {
         registry.sort_by_key(|id| {
-            *creation_orders
-                .get(id)
+            creation_orders
+                .creation_order(*id)
                 .expect("fixture actor requires a creation order")
         });
     }
     engine.world.npc_registry_ids.sort_by_key(|id| {
-        *creation_orders
-            .get(id)
+        creation_orders
+            .creation_order(*id)
             .expect("fixture NPC requires a creation order")
     });
 

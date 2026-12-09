@@ -162,8 +162,8 @@ impl LegacyElementBaseAdoption {
             engine
                 .world
                 .original_creation_order_by_entity
-                .get(&self.entity_id),
-            Some(&self.creation_order)
+                .creation_order(self.entity_id),
+            Some(self.creation_order)
         );
     }
 }
@@ -422,8 +422,8 @@ impl LegacyStaticElementAdoption {
                 engine
                     .world
                     .original_creation_order_by_entity
-                    .get(&converted.entity_id),
-                Some(&converted.creation_order)
+                    .creation_order(converted.entity_id),
+                Some(converted.creation_order)
             );
         }
     }
