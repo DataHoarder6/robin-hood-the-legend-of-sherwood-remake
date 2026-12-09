@@ -32,6 +32,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use sha2::{Digest, Sha256};
 
+use crate::decode_budget::{DecodeFormat, PixelBudget, decode_budget};
 use crate::frame_holder::{SHADOW_KEY, TRANSPARENT_COLOR_16};
 use crate::picture::{Picture, PixelFormat};
 
@@ -128,11 +129,13 @@ pub fn decode_avif_rgba8(bytes: &[u8]) -> Result<DecodedRgba> {
 /// TODO: rav1d 1.1.0 panics on some corrupt AV1 tile data (observed:
 /// `Option::unwrap()` on `None` at `src/decode.rs:4997` for a flipped final
 /// payload byte). The panic happens inside its `extern "C"` API, so it aborts
-/// the process and cannot be caught with `catch_unwind`. Converter output
-/// and sha256-verified datadirs are unaffected, but a hostile or corrupt
-/// AVIF in a native mod could crash a native client. Fix options: report
-/// upstream and pin a fixed release, call a non-FFI entry point if rav1d
-/// exposes one, or decode untrusted mod images in a child process.
+/// the process and cannot be caught with `catch_unwind`. `decode_budget`
+/// bounds what header dimensions can request, but it cannot make the decoder
+/// safe on corrupt tile data. Converter output and sha256-verified datadirs
+/// are unaffected, but a hostile or corrupt AVIF in a native mod could crash
+/// a native client. Isolation (a child process or a non-FFI entry point) is
+/// still open; until it lands, native mod AVIF decode stays enabled, because
+/// refusing it would drop native mod terrain support.
 #[cfg(not(target_arch = "wasm32"))]
 mod native_av1 {
     use std::ffi::c_void;
@@ -298,7 +301,6 @@ mod native_av1 {
         );
         let width = usize::try_from(picture.p.w).context("negative AV1 frame width")?;
         let height = usize::try_from(picture.p.h).context("negative AV1 frame height")?;
-        ensure!(width > 0 && height > 0, "AV1 frame has zero dimensions");
         let layout = picture.p.layout;
         let sequence = picture
             .seq_hdr
@@ -314,6 +316,18 @@ mod native_av1 {
                 "AVIF image uses chroma layout {other}; only 4:4:4 colour and 4:0:0 alpha are supported"
             ),
         };
+        // Plane storage is the first buffer sized from header dimensions:
+        // one 8-bit plane (4:0:0) or three (4:4:4) is exactly this budget.
+        let plane_budget = decode_budget(
+            if plane_count == 1 {
+                DecodeFormat::Gray8
+            } else {
+                DecodeFormat::Rgb8
+            },
+            width,
+            height,
+        )
+        .context("AV1 frame planes")?;
         let mut planes: [Vec<u8>; 3] = Default::default();
         for (index, plane) in planes.iter_mut().enumerate().take(plane_count) {
             let stride = usize::try_from(picture.stride[usize::from(index > 0)])
@@ -326,7 +340,7 @@ mod native_av1 {
                 .ok_or_else(|| anyhow!("AV1 frame is missing plane {index}"))?
                 .as_ptr()
                 .cast::<u8>();
-            plane.reserve_exact(width * height);
+            plane.reserve_exact(plane_budget.pixels());
             for row in 0..height {
                 // SAFETY: dav1d guarantees `stride * height` addressable bytes
                 // per plane for a 4:4:4/4:0:0 8-bit picture it returned.
@@ -382,6 +396,20 @@ mod native_av1 {
         ]
     }
 
+    /// Refuse an AV1 item whose sequence header asks for more than the decode
+    /// budget, before rav1d allocates its picture.
+    fn budget_declared(what: &str, metadata: avif_parse::AV1Metadata) -> Result<()> {
+        decode_budget(
+            DecodeFormat::Rgba8,
+            usize::try_from(metadata.max_frame_width.get())
+                .with_context(|| format!("AVIF {what} width exceeds usize"))?,
+            usize::try_from(metadata.max_frame_height.get())
+                .with_context(|| format!("AVIF {what} height exceeds usize"))?,
+        )
+        .with_context(|| format!("declared AVIF {what} dimensions"))?;
+        Ok(())
+    }
+
     pub(super) fn decode_avif_rgba8(bytes: &[u8]) -> Result<DecodedRgba> {
         let data = avif_parse::read_avif(&mut &bytes[..])
             .map_err(|error| anyhow!("parse AVIF container: {error:?}"))?;
@@ -389,6 +417,18 @@ mod native_av1 {
             !data.premultiplied_alpha,
             "AVIF image signals premultiplied alpha; pixel classes must be straight alpha"
         );
+        // The sequence headers bound what rav1d will allocate for its
+        // pictures, so refuse an over-budget image before opening a decoder.
+        let primary = data
+            .primary_item_metadata()
+            .map_err(|error| anyhow!("parse AVIF colour sequence header: {error:?}"))?;
+        budget_declared("colour", primary)?;
+        if let Some(alpha) = data
+            .alpha_item_metadata()
+            .map_err(|error| anyhow!("parse AVIF alpha sequence header: {error:?}"))?
+        {
+            budget_declared("alpha", alpha)?;
+        }
         let mut decoder = Decoder::open()?;
         let color = decoder
             .decode(&data.primary_item)
@@ -417,10 +457,13 @@ mod native_av1 {
             None => None,
         };
         let convert = color_converter(&color)?;
-        let pixels = color.width * color.height;
-        let mut rgba = Vec::with_capacity(pixels * 4);
+        // The RGBA buffer handed to the caller is sized by the budget, never
+        // by the raw frame dimensions.
+        let budget = decode_budget(DecodeFormat::Rgba8, color.width, color.height)
+            .context("AVIF output pixels")?;
+        let mut rgba = Vec::with_capacity(budget.bytes());
         let [y_plane, u_plane, v_plane] = &color.planes;
-        for index in 0..pixels {
+        for index in 0..budget.pixels() {
             let [r, g, b] = convert(y_plane[index], u_plane[index], v_plane[index]);
             let a = alpha.as_ref().map_or(255, |alpha| alpha.planes[0][index]);
             rgba.extend_from_slice(&[r, g, b, a]);
@@ -454,6 +497,10 @@ mod native_av1 {
 /// container dimensions exactly.
 pub fn insert_decoded(bytes: &[u8], scope: ImageScope, decoded: DecodedRgba) -> Result<()> {
     let info = avif_info(bytes)?;
+    let width = usize::try_from(decoded.width).context("decoded AVIF width exceeds usize")?;
+    let height = usize::try_from(decoded.height).context("decoded AVIF height exceeds usize")?;
+    let budget =
+        decode_budget(DecodeFormat::Rgba8, width, height).context("decoded AVIF pixel buffer")?;
     ensure!(
         (decoded.width, decoded.height) == (u32::from(info.width), u32::from(info.height)),
         "decoded AVIF is {}x{} but its container says {}x{}",
@@ -462,13 +509,13 @@ pub fn insert_decoded(bytes: &[u8], scope: ImageScope, decoded: DecodedRgba) -> 
         info.width,
         info.height
     );
-    let expected = decoded.width as usize * decoded.height as usize * 4;
     ensure!(
-        decoded.rgba.len() == expected,
-        "decoded AVIF {}x{} carries {} RGBA bytes, expected {expected}",
+        decoded.rgba.len() == budget.bytes(),
+        "decoded AVIF {}x{} carries {} RGBA bytes, expected {}",
         decoded.width,
         decoded.height,
-        decoded.rgba.len()
+        decoded.rgba.len(),
+        budget.bytes()
     );
     let mut cache = CACHE
         .write()
@@ -578,12 +625,32 @@ fn rgb565_picture(width: u32, height: u32, data: Vec<u8>) -> Result<Picture> {
     })
 }
 
+/// Check a decoded RGBA buffer against the budget and return the RGB565
+/// budget of the picture it collapses to. The declared RGBA length and the
+/// destination size are both checked before either is allocated.
+fn rgb565_budget_for(decoded: &DecodedRgba) -> Result<PixelBudget> {
+    let width = usize::try_from(decoded.width).context("decoded picture width exceeds usize")?;
+    let height = usize::try_from(decoded.height).context("decoded picture height exceeds usize")?;
+    let rgba =
+        decode_budget(DecodeFormat::Rgba8, width, height).context("decoded RGBA picture pixels")?;
+    ensure!(
+        decoded.rgba.len() == rgba.bytes(),
+        "decoded RGBA {}x{} carries {} bytes, expected {}",
+        decoded.width,
+        decoded.height,
+        decoded.rgba.len(),
+        rgba.bytes()
+    );
+    decode_budget(DecodeFormat::Rgb565, width, height).context("RGB565 picture pixels")
+}
+
 /// Keyed RGBA -> RGB565 picture: alpha carries the pixel CLASS (coded
 /// losslessly), colour is requantized for opaque pixels only. The bands and
 /// the key-collision nudge are the keyed JPEG XL decoder's, so both formats
 /// reconstruct identical classes.
 pub fn rgba_to_rgb565_keyed(decoded: &DecodedRgba) -> Result<Picture> {
-    let mut data = Vec::with_capacity(decoded.rgba.len() / 2);
+    let budget = rgb565_budget_for(decoded)?;
+    let mut data = Vec::with_capacity(budget.bytes());
     for px in decoded.rgba.as_chunks::<4>().0 {
         let value = match px[3] {
             a if a < 64 => TRANSPARENT_COLOR_16,
@@ -602,7 +669,8 @@ pub fn rgba_to_rgb565_keyed(decoded: &DecodedRgba) -> Result<Picture> {
 /// Opaque RGBA -> RGB565 picture (terrain maps carry no alpha item; the
 /// browser reports alpha 255 everywhere, which is not consulted).
 pub fn rgba_to_rgb565_opaque(decoded: &DecodedRgba) -> Result<Picture> {
-    let mut data = Vec::with_capacity(decoded.rgba.len() / 2);
+    let budget = rgb565_budget_for(decoded)?;
+    let mut data = Vec::with_capacity(budget.bytes());
     for px in decoded.rgba.as_chunks::<4>().0 {
         data.extend_from_slice(&robin_util::color::rgb565(px[0], px[1], px[2]).to_le_bytes());
     }

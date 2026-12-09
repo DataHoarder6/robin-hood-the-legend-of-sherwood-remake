@@ -238,6 +238,50 @@ fn insert_validates_dimensions_and_buffer_length() {
 }
 
 #[test]
+fn insert_refuses_dimensions_over_the_decode_budget_before_the_length_check() {
+    let _guard = lock();
+    // The expected RGBA length is never computed from these dimensions: the
+    // budget rejects them first (on 32-bit the product overflows, on 64-bit
+    // it exceeds the shared pixel limit).
+    let error = format!(
+        "{:#}",
+        insert_decoded(
+            KEYED_8X4,
+            ImageScope::Mission,
+            DecodedRgba {
+                width: u32::MAX,
+                height: u32::MAX,
+                rgba: Vec::new(),
+            },
+        )
+        .unwrap_err()
+    );
+    assert!(error.contains("decode budget"), "{error}");
+    assert!(!is_decoded(KEYED_8X4).unwrap());
+}
+
+#[test]
+fn rgba_to_rgb565_budgets_the_decoded_buffer_before_converting() {
+    let mut short = keyed_pixels();
+    short.rgba.pop();
+    let error = format!("{:#}", rgba_to_rgb565_keyed(&short).unwrap_err());
+    assert!(error.contains("expected 128 bytes"), "{error}");
+    assert!(rgba_to_rgb565_opaque(&short).is_err());
+
+    let over = DecodedRgba {
+        width: u32::MAX,
+        height: 1,
+        rgba: Vec::new(),
+    };
+    for error in [
+        rgba_to_rgb565_keyed(&over).unwrap_err(),
+        rgba_to_rgb565_opaque(&over).unwrap_err(),
+    ] {
+        assert!(format!("{error:#}").contains("decode budget"), "{error:#}");
+    }
+}
+
+#[test]
 fn undecoded_images_error_on_the_web_and_decode_natively_without_caching() {
     let _guard = lock();
     // A trailing byte after the last ISOBMFF box keeps the container and
