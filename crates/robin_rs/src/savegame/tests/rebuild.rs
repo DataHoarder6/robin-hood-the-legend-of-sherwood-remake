@@ -259,6 +259,9 @@ fn corrupt_autosave_manifest_is_rebuilt_from_payloads() {
             .unwrap();
     assert_eq!(manifest.version, AUTOSAVE_MANIFEST_VERSION);
     assert_eq!(manifest.saves.len(), 2);
+    // The manifest is oldest-first so later generations append and evict.
+    assert_eq!(manifest.saves[0].filename, "Autosave_100_0000");
+    assert_eq!(manifest.saves[1].filename, "Autosave_200_0000");
     let quarantine = quarantined(root.path(), AUTOSAVE_MANIFEST_FILE);
     assert_eq!(quarantine.len(), 1);
     assert_eq!(std::fs::read(&quarantine[0]).unwrap(), b"junk");
