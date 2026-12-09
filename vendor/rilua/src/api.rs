@@ -5,12 +5,29 @@
 use std::any::Any;
 
 use crate::conversion::{FromLua, IntoLua};
-use crate::error::{LuaError, LuaResult, RuntimeError};
+use crate::error::{LuaError, LuaResult, RuntimeError, SyntaxError};
 use crate::handles::{AnyUserData, Function, Table};
 use crate::vm::closure::{Closure, LuaClosure, RustClosure, RustFn};
 use crate::vm::proto::ProtoRef;
 use crate::vm::state::LuaState;
 use crate::vm::value::Val;
+
+/// Returns true when `source` is a precompiled binary chunk rather than
+/// Lua source text.
+///
+/// The loader skips a leading shebang line before looking for the binary
+/// signature, so this does too.
+pub fn is_precompiled_chunk(source: &[u8]) -> bool {
+    let data = if source.first() == Some(&b'#') {
+        match source.iter().position(|&b| b == b'\n') {
+            Some(pos) => &source[pos + 1..],
+            None => &[],
+        }
+    } else {
+        source
+    };
+    data.starts_with(crate::vm::dump::LUA_SIGNATURE)
+}
 
 /// Read-only API trait for Lua operations.
 ///
@@ -269,8 +286,39 @@ pub trait LuaApiMut: LuaApi {
         Ok(Function(closure_ref))
     }
 
+    /// Compiles Lua source bytes, refusing precompiled binary chunks.
+    ///
+    /// `load_bytes` also accepts the PUC-Rio binary format through `undump`.
+    /// Callers that only accept text (mission packages ship source) use this
+    /// entry point so a binary chunk never reaches the deserializer.
+    fn load_source(&mut self, source: &[u8], name: &str) -> LuaResult<Function> {
+        if is_precompiled_chunk(source) {
+            return Err(LuaError::Syntax(SyntaxError {
+                message: format!("{name}: precompiled chunks are not accepted"),
+                source: name.to_string(),
+                line: 0,
+                raw_message: None,
+            }));
+        }
+        self.load_bytes(source, name)
+    }
+
     /// Compiles a Lua source string and returns a function handle.
     fn load(&mut self, source: &str) -> LuaResult<Function> {
         self.load_bytes(source.as_bytes(), "=(string)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_precompiled_chunk;
+
+    #[test]
+    fn precompiled_chunks_are_recognized_after_an_optional_shebang() {
+        assert!(is_precompiled_chunk(b"\x1bLua\x51"));
+        assert!(is_precompiled_chunk(b"#!/usr/bin/lua\n\x1bLua\x51"));
+        assert!(!is_precompiled_chunk(b"return 1"));
+        assert!(!is_precompiled_chunk(b"#!/usr/bin/lua\nreturn 1"));
+        assert!(!is_precompiled_chunk(b"# no newline"));
     }
 }

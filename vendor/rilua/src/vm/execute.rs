@@ -1183,13 +1183,24 @@ pub fn execute(state: &mut LuaState) -> LuaResult<()> {
                     // Count hook: fire when hookcount reaches zero
                     // (PUC-Rio: traceexec lines 64-68).
                     if state.hook.hook_mask > MASK_LINE && state.hook.hook_count == 0 {
-                        state.hook.hook_count = state.hook.base_hook_count;
                         if state.hook.yield_on_hook {
+                            state.hook.hook_count = state.hook.base_hook_count;
                             state.call_stack[state.ci].saved_pc = npc;
                             state.yielded_in_hook = true;
                             return Err(LuaError::Yield(0));
                         }
-                        state.callhook("count", -1)?;
+                        match state.callhook("count", -1) {
+                            Ok(()) => state.hook.hook_count = state.hook.base_hook_count,
+                            // A hook that raised is not re-armed: keep it due so
+                            // the next instruction raises again. A protected call
+                            // may catch one error, but it cannot then resume
+                            // unbounded execution; the Spellforge instruction
+                            // budget depends on exhaustion being sticky.
+                            Err(error) => {
+                                state.hook.hook_count = 1;
+                                return Err(error);
+                            }
+                        }
                     }
 
                     // Line hook: fire on new function entry, jump back,

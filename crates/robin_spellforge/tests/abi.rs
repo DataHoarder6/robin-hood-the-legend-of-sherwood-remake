@@ -11,14 +11,15 @@ use wasm_bindgen_test::wasm_bindgen_test;
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn executable_abi_digest_is_stable() {
     // The pinned identity covers the vendored interpreter, this crate's runtime
-    // sources and the engine contract sources, byte for byte. It last moved
-    // when hexadecimal literal parsing became independent of the host C runtime.
-    // Packages built against the earlier lexer are deliberately not admitted.
+    // sources and the engine contract sources, byte for byte. It last moved when
+    // the instruction budget became uncatchable by protected calls and binary
+    // chunks stopped being admitted. Packages built against the earlier runtime
+    // are deliberately not admitted.
     // Keep the conservative identity boundary: do not normalize source or admit
     // a previous ABI merely because some edits are behavior-preserving.
     assert_eq!(
         spellforge_vm_abi(),
-        "spellforge-v1-sha256:87c3b138a0f4d7f6cec45e8afd9dfa2050403dd363a5dd0dac609766d1670cb5"
+        "spellforge-v1-sha256:7cb17f3b7f38be6b3d24ee25422676878e65c6f44d1d26c0396b113ec3c7e4b5"
     );
 }
 
@@ -38,7 +39,7 @@ fn previous_source_identity_is_not_admitted_after_package_roundtrip() {
     let current_hash = package.sha256;
 
     package.vm_abi =
-        "spellforge-v1-sha256:7cda8880939bc25f99b64e97751ff498504d37ab69433cddce773cd8c972819b"
+        "spellforge-v1-sha256:87c3b138a0f4d7f6cec45e8afd9dfa2050403dd363a5dd0dac609766d1670cb5"
             .to_owned();
     package.sha256 = compute_package_sha256(&package);
     assert_ne!(

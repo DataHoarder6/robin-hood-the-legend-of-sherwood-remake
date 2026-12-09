@@ -8,6 +8,7 @@ pub use abi::{spellforge_vm_abi, spellforge_vm_abi_digest};
 use bridge::{BOOTSTRAP, native_bridge_source};
 use replay::replay_event;
 
+use rilua::api::is_precompiled_chunk;
 use rilua::vm::state::LuaState;
 use rilua::{
     Function, IntoLua, Lua, LuaApi, LuaApiMut, LuaError, RuntimeError, StdLib, Table, Val,
@@ -583,6 +584,23 @@ fn validate_package_inner(package: &SpellforgePackage) -> Result<(), String> {
             spellforge_vm_abi(),
         ));
     }
+    reject_precompiled_chunks(package)
+}
+
+/// Mission packages ship Lua source. A precompiled chunk would bypass the
+/// source-level contract and feed attacker-controlled counts to the binary
+/// deserializer, so it is refused before any runtime exists.
+fn reject_precompiled_chunks(package: &SpellforgePackage) -> Result<(), String> {
+    for (path, bytes) in &package.files {
+        if path != &package.entrypoint && !path.ends_with(".lua") {
+            continue;
+        }
+        if is_precompiled_chunk(bytes) {
+            return Err(format!(
+                "Spellforge package file `{path}` is a precompiled Lua chunk; missions ship source"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -624,7 +642,7 @@ fn build_vm(
         }
         let canonical = path.trim_end_matches(".lua").to_owned();
         let function = lua
-            .load_bytes(bytes, &format!("@{path}"))
+            .load_source(bytes, &format!("@{path}"))
             .map_err(lua_error)?;
         let function = function.into_lua(&mut lua).map_err(lua_error)?;
         table_set_string(&mut lua, modules, &canonical, function)?;
@@ -650,7 +668,7 @@ fn build_vm(
     lua.set_global("__robin_module_aliases", aliases)
         .map_err(lua_error)?;
     let entry = lua
-        .load_bytes(
+        .load_source(
             package
                 .files
                 .get(&package.entrypoint)
@@ -660,6 +678,8 @@ fn build_vm(
         .map_err(lua_error)?;
     lua.set_global("__robin_entry", entry).map_err(lua_error)?;
     lua.set_global("__robin_instruction_limit", INSTRUCTION_LIMIT)
+        .map_err(lua_error)?;
+    lua.set_global("__robin_budget_error", BUDGET_ERROR)
         .map_err(lua_error)?;
 
     install_name_tables(&mut lua, names)?;

@@ -19,6 +19,80 @@
  C closure upvalues and table entries both require write barriers when
  mutated through the API.
 -
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -5,13 +5,30 @@
+ use std::any::Any;
+ 
+ use crate::conversion::{FromLua, IntoLua};
+-use crate::error::{LuaError, LuaResult, RuntimeError};
++use crate::error::{LuaError, LuaResult, RuntimeError, SyntaxError};
+ use crate::handles::{AnyUserData, Function, Table};
+ use crate::vm::closure::{Closure, LuaClosure, RustClosure, RustFn};
+ use crate::vm::proto::ProtoRef;
+ use crate::vm::state::LuaState;
+ use crate::vm::value::Val;
+ 
++/// Returns true when `source` is a precompiled binary chunk rather than
++/// Lua source text.
++///
++/// The loader skips a leading shebang line before looking for the binary
++/// signature, so this does too.
++pub fn is_precompiled_chunk(source: &[u8]) -> bool {
++    let data = if source.first() == Some(&b'#') {
++        match source.iter().position(|&b| b == b'\n') {
++            Some(pos) => &source[pos + 1..],
++            None => &[],
++        }
++    } else {
++        source
++    };
++    data.starts_with(crate::vm::dump::LUA_SIGNATURE)
++}
++
+ /// Read-only API trait for Lua operations.
+ ///
+ /// Provides immutable access to Lua state for operations that don't modify state.
+@@ -269,8 +286,39 @@
+         Ok(Function(closure_ref))
+     }
+ 
++    /// Compiles Lua source bytes, refusing precompiled binary chunks.
++    ///
++    /// `load_bytes` also accepts the PUC-Rio binary format through `undump`.
++    /// Callers that only accept text (mission packages ship source) use this
++    /// entry point so a binary chunk never reaches the deserializer.
++    fn load_source(&mut self, source: &[u8], name: &str) -> LuaResult<Function> {
++        if is_precompiled_chunk(source) {
++            return Err(LuaError::Syntax(SyntaxError {
++                message: format!("{name}: precompiled chunks are not accepted"),
++                source: name.to_string(),
++                line: 0,
++                raw_message: None,
++            }));
++        }
++        self.load_bytes(source, name)
++    }
++
+     /// Compiles a Lua source string and returns a function handle.
+     fn load(&mut self, source: &str) -> LuaResult<Function> {
+         self.load_bytes(source.as_bytes(), "=(string)")
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::is_precompiled_chunk;
++
++    #[test]
++    fn precompiled_chunks_are_recognized_after_an_optional_shebang() {
++        assert!(is_precompiled_chunk(b"\x1bLua\x51"));
++        assert!(is_precompiled_chunk(b"#!/usr/bin/lua\n\x1bLua\x51"));
++        assert!(!is_precompiled_chunk(b"return 1"));
++        assert!(!is_precompiled_chunk(b"#!/usr/bin/lua\nreturn 1"));
++        assert!(!is_precompiled_chunk(b"# no newline"));
++    }
++}
 --- a/src/compiler/codegen.rs
 +++ b/src/compiler/codegen.rs
 @@ -1407,9 +1407,9 @@
@@ -566,7 +640,34 @@
      if exp < -4 || exp >= prec as i32 {
 --- a/src/vm/execute.rs
 +++ b/src/vm/execute.rs
-@@ -1422,7 +1422,7 @@
+@@ -1183,13 +1183,24 @@
+                     // Count hook: fire when hookcount reaches zero
+                     // (PUC-Rio: traceexec lines 64-68).
+                     if state.hook.hook_mask > MASK_LINE && state.hook.hook_count == 0 {
+-                        state.hook.hook_count = state.hook.base_hook_count;
+                         if state.hook.yield_on_hook {
++                            state.hook.hook_count = state.hook.base_hook_count;
+                             state.call_stack[state.ci].saved_pc = npc;
+                             state.yielded_in_hook = true;
+                             return Err(LuaError::Yield(0));
+                         }
+-                        state.callhook("count", -1)?;
++                        match state.callhook("count", -1) {
++                            Ok(()) => state.hook.hook_count = state.hook.base_hook_count,
++                            // A hook that raised is not re-armed: keep it due so
++                            // the next instruction raises again. A protected call
++                            // may catch one error, but it cannot then resume
++                            // unbounded execution; the Spellforge instruction
++                            // budget depends on exhaustion being sticky.
++                            Err(error) => {
++                                state.hook.hook_count = 1;
++                                return Err(error);
++                            }
++                        }
+                     }
+ 
+                     // Line hook: fire on new function entry, jump back,
+@@ -1422,7 +1433,7 @@
                          coerce_to_number(c_val, &state.gc),
                      ) {
                          // Lua mod: a - floor(a/b)*b
@@ -575,7 +676,7 @@
                      } else {
                          state.call_stack[state.ci].saved_pc = pc;
                          call_bin_tm(
-@@ -1447,7 +1447,7 @@
+@@ -1447,7 +1458,7 @@
                          coerce_to_number(b_val, &state.gc),
                          coerce_to_number(c_val, &state.gc),
                      ) {
@@ -584,6 +685,338 @@
                      } else {
                          state.call_stack[state.ci].saved_pc = pc;
                          call_bin_tm(
+--- a/src/vm/undump.rs
++++ b/src/vm/undump.rs
+@@ -35,6 +35,10 @@
+ // LoadState
+ // ---------------------------------------------------------------------------
+ 
++/// Maximum nesting of child protos. A hostile chunk can otherwise nest
++/// functions until the deserializer's recursion overflows the native stack.
++const MAX_NESTING_DEPTH: usize = 200;
++
+ /// Internal state for the undump operation.
+ struct LoadState<'a> {
+     /// Input data.
+@@ -64,6 +68,14 @@
+         })
+     }
+ 
++    /// Number of bytes not yet read.
++    fn remaining(&self) -> usize {
++        self.data
++            .len()
++            .checked_sub(self.pos)
++            .expect("load position never passes the input length")
++    }
++
+     /// Reads a single byte.
+     fn load_byte(&mut self) -> LuaResult<u8> {
+         if self.pos >= self.data.len() {
+@@ -75,8 +87,11 @@
+     }
+ 
+     /// Reads `n` bytes as a slice.
++    ///
++    /// The bound is checked as a subtraction: `pos + n` may overflow for a
++    /// count declared by a hostile chunk.
+     fn load_block(&mut self, n: usize) -> LuaResult<&'a [u8]> {
+-        if self.pos + n > self.data.len() {
++        if n > self.remaining() {
+             return Err(self.error("truncated"));
+         }
+         let slice = &self.data[self.pos..self.pos + n];
+@@ -84,6 +99,29 @@
+         Ok(slice)
+     }
+ 
++    /// Reserves capacity for at most `count` items.
++    ///
++    /// `minimum_item_bytes` is a lower bound on the encoded size of one
++    /// item, so the remaining input caps what a declared count can make us
++    /// allocate. An allocation failure is reported as a Lua memory error.
++    fn reserve<T>(
++        &self,
++        items: &mut Vec<T>,
++        count: usize,
++        minimum_item_bytes: usize,
++    ) -> LuaResult<()> {
++        debug_assert!(minimum_item_bytes > 0);
++        let possible = self.remaining() / minimum_item_bytes;
++        items
++            .try_reserve(count.min(possible))
++            .map_err(|_| LuaError::Memory)
++    }
++
++    /// Reads a non-negative element count.
++    fn load_count(&mut self) -> LuaResult<usize> {
++        usize::try_from(self.load_int()?).map_err(|_| self.error("bad count"))
++    }
++
+     /// Reads a 4-byte little-endian int.
+     fn load_int(&mut self) -> LuaResult<i32> {
+         let bytes = self.load_block(4)?;
+@@ -115,8 +153,9 @@
+         if size == 0 {
+             return Ok(None);
+         }
+-        // size includes the null terminator.
+-        let data_len = (size - 1) as usize;
++        // size includes the null terminator. The declared length must fit
++        // in a usize and in the remaining input before anything is read.
++        let data_len = usize::try_from(size - 1).map_err(|_| self.error("string too long"))?;
+         let data = self.load_block(data_len)?.to_vec();
+         // Consume the null terminator.
+         let _null = self.load_byte()?;
+@@ -143,8 +182,9 @@
+ 
+     /// Loads the code section (instruction array).
+     fn load_code(&mut self, proto: &mut Proto) -> LuaResult<()> {
+-        let n = self.load_int()? as usize;
+-        proto.code.reserve(n);
++        let n = self.load_count()?;
++        // One instruction is four bytes.
++        self.reserve(&mut proto.code, n, 4)?;
+         for _ in 0..n {
+             let bytes = self.load_block(4)?;
+             proto
+@@ -155,9 +195,15 @@
+     }
+ 
+     /// Loads the constant pool and nested protos.
+-    fn load_constants(&mut self, proto: &mut Proto, parent_source: &str) -> LuaResult<()> {
+-        let n = self.load_int()? as usize;
+-        proto.constants.reserve(n);
++    fn load_constants(
++        &mut self,
++        proto: &mut Proto,
++        parent_source: &str,
++        depth: usize,
++    ) -> LuaResult<()> {
++        let n = self.load_count()?;
++        // Every constant starts with at least its one-byte tag.
++        self.reserve(&mut proto.constants, n, 1)?;
+         for i in 0..n {
+             let tag = self.load_byte()?;
+             match tag {
+@@ -175,8 +221,9 @@
+                 LUA_TSTRING => {
+                     let bytes = self.load_string()?.unwrap_or_default();
+                     // Store as unpatched: placeholder Nil + string_pool entry.
++                    let index = u32::try_from(i).map_err(|_| self.error("too many constants"))?;
+                     proto.constants.push(Val::Nil);
+-                    proto.string_pool.push((i as u32, bytes));
++                    proto.string_pool.push((index, bytes));
+                 }
+                 _ => {
+                     return Err(self.error("bad constant type"));
+@@ -185,10 +232,11 @@
+         }
+ 
+         // Nested protos.
+-        let np = self.load_int()? as usize;
+-        proto.protos.reserve(np);
++        let np = self.load_count()?;
++        // Every nested function encodes at least its source-size word.
++        self.reserve(&mut proto.protos, np, 8)?;
+         for _ in 0..np {
+-            let child = self.load_function(parent_source)?;
++            let child = self.load_function(parent_source, depth + 1)?;
+             proto.protos.push(child);
+         }
+ 
+@@ -198,15 +246,17 @@
+     /// Loads the debug info section.
+     fn load_debug(&mut self, proto: &mut Proto) -> LuaResult<()> {
+         // Line info.
+-        let n = self.load_int()? as usize;
+-        proto.line_info.reserve(n);
++        let n = self.load_count()?;
++        // One line entry is a four-byte int.
++        self.reserve(&mut proto.line_info, n, 4)?;
+         for _ in 0..n {
+             proto.line_info.push(self.load_int()? as u32);
+         }
+ 
+         // Local variables.
+-        let n = self.load_int()? as usize;
+-        proto.local_vars.reserve(n);
++        let n = self.load_count()?;
++        // A local variable is at least a name-size word plus two ints.
++        self.reserve(&mut proto.local_vars, n, 16)?;
+         for _ in 0..n {
+             let name = self.load_string()?.unwrap_or_default();
+             let name = String::from_utf8_lossy(&name).into_owned();
+@@ -220,8 +270,9 @@
+         }
+ 
+         // Upvalue names.
+-        let n = self.load_int()? as usize;
+-        proto.upvalue_names.reserve(n);
++        let n = self.load_count()?;
++        // An upvalue name is at least its size word.
++        self.reserve(&mut proto.upvalue_names, n, 8)?;
+         for _ in 0..n {
+             let name = self.load_string()?.unwrap_or_default();
+             proto
+@@ -237,7 +288,10 @@
+     /// `parent_source` is used for source name reconstruction: if the
+     /// loaded source is NULL, the parent's source is used instead
+     /// (matching PUC-Rio's `LoadFunction` in `lundump.c`).
+-    fn load_function(&mut self, parent_source: &str) -> LuaResult<ProtoRef> {
++    fn load_function(&mut self, parent_source: &str, depth: usize) -> LuaResult<ProtoRef> {
++        if depth > MAX_NESTING_DEPTH {
++            return Err(self.error("too many nested functions"));
++        }
+         // Source name.
+         let source = match self.load_string()? {
+             Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+@@ -254,7 +308,7 @@
+         proto.max_stack_size = self.load_byte()?;
+ 
+         self.load_code(&mut proto)?;
+-        self.load_constants(&mut proto, &source)?;
++        self.load_constants(&mut proto, &source, depth)?;
+         self.load_debug(&mut proto)?;
+ 
+         Ok(ProtoRef::new(proto))
+@@ -283,7 +337,7 @@
+ pub fn undump(data: &[u8], name: &str) -> LuaResult<ProtoRef> {
+     let mut s = LoadState::new(data, name);
+     s.load_header()?;
+-    s.load_function(name)
++    s.load_function(name, 0)
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -294,9 +348,26 @@
+ #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+ mod tests {
+     use super::*;
+-    use crate::vm::dump::dump;
++    use crate::vm::dump::{dump, make_header};
+     use crate::vm::instructions::{Instruction, OpCode};
+ 
++    /// A valid chunk header followed by `body`.
++    fn chunk(body: &[u8]) -> Vec<u8> {
++        let mut data = make_header().to_vec();
++        data.extend_from_slice(body);
++        data
++    }
++
++    /// The fixed start of a function body: null source name, two line ints
++    /// and the four one-byte function flags.
++    fn function_prelude() -> Vec<u8> {
++        let mut body = 0u64.to_le_bytes().to_vec();
++        body.extend_from_slice(&0i32.to_le_bytes());
++        body.extend_from_slice(&0i32.to_le_bytes());
++        body.extend_from_slice(&[0, 0, 0, 2]);
++        body
++    }
++
+     #[test]
+     fn undump_valid_header() {
+         let proto = Proto::new("=test");
+@@ -464,4 +535,99 @@
+         assert_eq!(loaded.local_vars[0].end_pc, 5);
+         assert_eq!(loaded.upvalue_names, vec!["upval1"]);
+     }
++
++    #[test]
++    fn declared_string_length_past_the_input_is_rejected_not_sliced() {
++        // u64::MAX - 1 bytes: `pos + n` would overflow before the fix. The
++        // read must fail as an error instead of panicking in the slice.
++        let mut body = u64::MAX.to_le_bytes().to_vec();
++        body.extend_from_slice(&[0; 3]);
++        assert!(undump(&chunk(&body), "=test").is_err());
++    }
++
++    #[test]
++    fn declared_string_length_beyond_usize_is_rejected() {
++        // A length that is representable as u64 but not as the remaining
++        // input; on a 32-bit target the usize conversion rejects it first.
++        let mut body = (1u64 << 32).to_le_bytes().to_vec();
++        body.extend_from_slice(b"tiny");
++        assert!(undump(&chunk(&body), "=test").is_err());
++    }
++
++    #[test]
++    fn hostile_code_count_is_bounded_by_the_input_before_reserving() {
++        let mut body = function_prelude();
++        body.extend_from_slice(&i32::MAX.to_le_bytes());
++        let error = undump(&chunk(&body), "=test").unwrap_err();
++        assert!(
++            error.to_string().contains("truncated"),
++            "unexpected error: {error}"
++        );
++    }
++
++    #[test]
++    fn hostile_constant_count_is_bounded_by_the_input_before_reserving() {
++        let mut body = function_prelude();
++        body.extend_from_slice(&0i32.to_le_bytes());
++        body.extend_from_slice(&i32::MAX.to_le_bytes());
++        let error = undump(&chunk(&body), "=test").unwrap_err();
++        assert!(
++            error.to_string().contains("truncated"),
++            "unexpected error: {error}"
++        );
++    }
++
++    #[test]
++    fn hostile_nested_proto_count_is_bounded_by_the_input_before_reserving() {
++        let mut body = function_prelude();
++        body.extend_from_slice(&0i32.to_le_bytes());
++        body.extend_from_slice(&0i32.to_le_bytes());
++        body.extend_from_slice(&i32::MAX.to_le_bytes());
++        let error = undump(&chunk(&body), "=test").unwrap_err();
++        assert!(
++            error.to_string().contains("truncated"),
++            "unexpected error: {error}"
++        );
++    }
++
++    #[test]
++    fn hostile_line_info_count_is_bounded_by_the_input_before_reserving() {
++        let mut body = function_prelude();
++        for _ in 0..3 {
++            body.extend_from_slice(&0i32.to_le_bytes());
++        }
++        body.extend_from_slice(&i32::MAX.to_le_bytes());
++        let error = undump(&chunk(&body), "=test").unwrap_err();
++        assert!(
++            error.to_string().contains("truncated"),
++            "unexpected error: {error}"
++        );
++    }
++
++    #[test]
++    fn negative_counts_are_rejected() {
++        let mut body = function_prelude();
++        body.extend_from_slice(&(-1i32).to_le_bytes());
++        let error = undump(&chunk(&body), "=test").unwrap_err();
++        assert!(
++            error.to_string().contains("bad count"),
++            "unexpected error: {error}"
++        );
++    }
++
++    #[test]
++    fn nested_functions_stop_at_the_depth_cap() {
++        let mut body = Vec::new();
++        for _ in 0..=MAX_NESTING_DEPTH {
++            body.extend_from_slice(&function_prelude());
++            body.extend_from_slice(&0i32.to_le_bytes());
++            body.extend_from_slice(&0i32.to_le_bytes());
++            body.extend_from_slice(&1i32.to_le_bytes());
++        }
++        let error = undump(&chunk(&body), "=test").unwrap_err();
++        assert!(
++            error.to_string().contains("too many nested functions"),
++            "unexpected error: {error}"
++        );
++    }
+ }
 --- a/src/vm/value.rs
 +++ b/src/vm/value.rs
 @@ -372,7 +372,7 @@

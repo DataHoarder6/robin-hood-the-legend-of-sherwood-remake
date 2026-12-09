@@ -8,12 +8,13 @@ local aliases = __robin_module_aliases
 local entry = __robin_entry
 local names = __robin_names
 local instruction_limit = __robin_instruction_limit
+local budget_error = __robin_budget_error
 local script = {}
 script._G = script
 local module_cache = {}
 local sequence_callbacks = { __next_id = 10000 }
 local activations = {}
-local budget_hook = function() error('Spellforge execution budget exceeded', 0) end
+local budget_hook = function() error(budget_error, 0) end
 
 local function private_require(name)
     if type(name) ~= 'string' then error('require expects a module name string', 2) end
@@ -125,6 +126,7 @@ base.__robin_module_aliases = nil
 base.__robin_entry = nil
 base.__robin_names = nil
 base.__robin_instruction_limit = nil
+base.__robin_budget_error = nil
 base.__robin_pack_f32 = nil
 base.__robin_unpack_f32 = nil
 base.coroutine = nil

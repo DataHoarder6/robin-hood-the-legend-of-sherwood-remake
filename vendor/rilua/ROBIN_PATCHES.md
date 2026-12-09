@@ -13,6 +13,16 @@ Local changes, recorded in [../rilua.patch](../rilua.patch):
   `stdlib/{base,math,string}.rs`: deterministic math in constant folding,
   runtime arithmetic, formatting, and standard-library functions. Host libm
   differences must not change simulation results across native and WASM.
+- `vm/execute.rs`: a count hook that raises an error is not re-armed to its
+  full period. It stays due on the next instruction, so a protected call can
+  catch one error but cannot resume unbounded execution. The Spellforge
+  instruction budget depends on exhaustion being sticky.
+- `api.rs` and `vm/undump.rs`: a source-only loader
+  (`is_precompiled_chunk` plus `load_source`) refuses binary chunks for
+  callers that accept text. The binary deserializer validates every declared
+  string length and element count against the remaining input before it
+  reads or reserves, caps function nesting, and reports an allocation
+  failure as a Lua memory error instead of aborting.
 - `platform.rs`: share locale-independent decimal parsing, bytewise string
   comparison, and ASCII character classification between native and WASM;
   preserve UTF-8 character boundaries when parsing numeric prefixes. Also

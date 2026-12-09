@@ -341,6 +341,77 @@ fn package_require_random_bounds_and_resource_limits_are_enforced() {
 }
 
 #[test]
+fn protected_calls_cannot_swallow_the_instruction_budget() {
+    // The inner loop guarantees the budget fires inside the protected call.
+    // Before exhaustion was sticky, pcall caught it, the count hook was
+    // re-armed with a fresh period, and the round repeated forever.
+    let runtime = SpellforgeRuntime51::new(package(
+        "function Timer() local rounds = 0; while rounds < 3 do rounds = rounds + 1; pcall(function() while true do end end) end end",
+    ))
+    .unwrap();
+    let mut tape = SpellforgeTape::default();
+    tape.initialize(runtime.package().clone()).unwrap();
+    let error = runtime
+        .begin(
+            SpellforgeInvocation {
+                target: SpellforgeTarget::Global,
+                event: "Timer".into(),
+                args: vec![],
+                script_this: 0,
+                current_scroll: 0,
+            },
+            &tape,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, SpellforgeGuestErrorKind::Budget);
+    assert!(error.message.contains(BUDGET_ERROR), "{error}");
+}
+
+#[test]
+fn precompiled_chunks_are_rejected_at_admission() {
+    let binary = b"\x1bLua\x51\x00\x01\x04\x08\x04\x08\x00".to_vec();
+    for (label, source) in [
+        ("plain", binary.clone()),
+        (
+            "shebang",
+            [b"#!/usr/bin/lua\n".as_slice(), binary.as_slice()].concat(),
+        ),
+    ] {
+        let mut hostile = package("function Timer() return 0 end");
+        hostile.files.insert("mission.lua".into(), source);
+        hostile.sha256 = compute_package_sha256(&hostile);
+        let error = SpellforgeRuntime51::new(hostile)
+            .err()
+            .unwrap_or_else(|| panic!("{label} binary chunk was admitted"));
+        assert_eq!(error.kind, SpellforgeGuestErrorKind::Compatibility);
+        assert!(error.message.contains("precompiled Lua chunk"), "{error}");
+        assert!(error.message.contains("mission.lua"), "{error}");
+    }
+}
+
+#[test]
+fn hostile_binary_chunks_error_instead_of_panicking_the_deserializer() {
+    // Binary chunks never reach the sandbox (see the admission test), but
+    // `Lua::load_bytes` is a public rilua entry point. A crafted chunk must
+    // fail as an error, never as an overflow panic or an unbounded reserve.
+    // The header is the real one so each case reaches the body reader.
+    let mut lua = Lua::new().unwrap();
+    let header = rilua::vm::dump::make_header().to_vec();
+
+    let mut oversized_string = header.clone();
+    oversized_string.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert!(lua.load_bytes(&oversized_string, "=hostile").is_err());
+
+    let mut huge_code_count = header;
+    huge_code_count.extend_from_slice(&0u64.to_le_bytes()); // source = NULL
+    huge_code_count.extend_from_slice(&0i32.to_le_bytes()); // line defined
+    huge_code_count.extend_from_slice(&0i32.to_le_bytes()); // last line defined
+    huge_code_count.extend_from_slice(&[0, 0, 0, 2]); // upvalues, params, vararg, stack
+    huge_code_count.extend_from_slice(&i32::MAX.to_le_bytes()); // code count
+    assert!(lua.load_bytes(&huge_code_count, "=hostile").is_err());
+}
+
+#[test]
 fn exact_root_module_wins_over_library_leaf_alias() {
     let mut with_modules = package(
         "require('lib/enums'); require('enums'); function Read() return animation_alerted end",
