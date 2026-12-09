@@ -123,14 +123,10 @@ SESSION_DEADLINE_S = max(BARRIER_DEADLINE_S,
 # story scroll: the driver presses Return on the real window again.
 SURFACE_RETRY_S = 4
 MAX_DISMISSALS = 8
-# Presses allowed on the campaign HQ map after the terminal page cleared. A
-# mission entry can leave a synchronized story popup holding frame 0 until
-# every seat acknowledges it; the map itself is not to be peppered with Return.
-HQ_DISMISSAL_BUDGET = 4
 # Bounded story-popup dismissals on the campaign HQ map, where a mission entry
 # can leave a synchronized PopupText holding frame 0 until every seat
 # acknowledges it. Once the budget is spent, a further Return would be plain
-# map input and the row stops dismissing.
+# map input and the row stops dismissing; the map is not to be peppered.
 HQ_DISMISSAL_BUDGET = 4
 DEFAULT_BUDGET_S = 600
 # Every supervised child runs in a transient unit whose RuntimeMaxSec is a
@@ -1656,7 +1652,6 @@ class ScenarioRun:
         self.dismissals = 0
         self.post_terminal_dismissals = 0
         self.hq_dismissals = 0
-        self.hq_dismissals = 0
         self.terminal_page_seen = False
         self.pages_seen = set()
         self.debriefing_pages_seen = set()
@@ -2456,11 +2451,14 @@ class ScenarioRun:
         """
         hq_map = state.get("map")
         deadline = time.monotonic() + DEPLOYMENT_READBACK_S
-        last_frame = None
-        last_press = time.monotonic()
-        held_frame = None
-        held_since = time.monotonic()
-        dismissals = 0
+        # This deployment window is a new held surface: the dismissal budget
+        # belongs to the surface, not the run, and an earlier HQ visit may
+        # already have spent it. Re-arm the same counters keep_moving spends.
+        # keep_moving is the one press source here (poll runs it), so a held
+        # popup gets a single bounded Return per iteration instead of two
+        # press loops racing in the same iteration.
+        self.dismissals = 0
+        self.hq_dismissals = 0
         while time.monotonic() < deadline:
             # Keep the normal sampling and surface-dismissal loop running: a
             # synchronized HQ story popup holds frame 0 until every seat
@@ -2468,21 +2466,6 @@ class ScenarioRun:
             # the frame is held. This blocking readback must not be the one
             # place the driver stops pressing surfaces.
             self.poll()
-            # The mission-long dismissal budget may already be spent by an
-            # earlier HQ visit, so this start window drives the held surface
-            # itself, bounded by its own readback deadline.
-            frame = (self.latest.get(host.seat) or {}).get("frame")
-            if frame != last_frame:
-                last_frame = frame
-                last_press = time.monotonic()
-            elif time.monotonic() - last_press >= SURFACE_RETRY_S:
-                last_press = time.monotonic()
-                pressed = []
-                for peer in self.peers:
-                    if peer.alive():
-                        pressed += input_worker.dismiss_briefings(peer.display, self.run)
-                self.events.event("deployment_surface_dismissed", frame=frame,
-                                  windows=pressed)
             sample = self.answer(host, "/state", None, "campaign deployment readback")
             if isinstance(sample, dict):
                 facts = sample.get("campaign") or {}
@@ -2498,29 +2481,6 @@ class ScenarioRun:
                                       next_mission_idx=facts.get("next_mission_idx"),
                                       at_hq=at_hq)
                     return sample, at_hq
-                # A synchronized HQ story popup holds frame 0 until every seat
-                # acknowledges it, and the deployment posts wait for a later
-                # target frame. This readback is the only loop running now, so
-                # keep driving the real windows on a stalled frame; the same
-                # bounded budget as the map's own dismissal applies, and a map
-                # that advances is never pressed.
-                frame = sample.get("frame")
-                admission = (sample.get("multiplayer") or {}).get("admission")
-                now = time.monotonic()
-                if frame != held_frame:
-                    held_frame = frame
-                    held_since = now
-                elif (admission in RUNNING_PHASES
-                      and dismissals < HQ_DISMISSAL_BUDGET
-                      and now - held_since >= SURFACE_RETRY_S):
-                    dismissals += 1
-                    windows = []
-                    for peer in self.peers:
-                        if peer.alive() and getattr(peer, "display", None):
-                            windows += input_worker.dismiss_briefings(peer.display, self.run)
-                    self.events.event("surface_dismissed", attempt=dismissals,
-                                      frame=frame, windows=windows)
-                    held_since = now
             time.sleep(0.1)
         raise ScenarioDeadline(
             f"no HQ deployment admission for mission {index} in /state within "

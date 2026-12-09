@@ -2083,36 +2083,108 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         suite.ScenarioRun.note_entered_missions(run)
         self.assertEqual(run.choices[0]["entered_idx"], 20)
 
-    def test_deployment_readback_keeps_dismissing_the_hq_story_popup(self):
-        """A synchronized HQ story popup holds frame 0 until every seat acknowledges it.
+    def make_readback_run(self, *, peers=1):
+        """A readback run whose poll runs the real keep_moving press."""
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        run.run = Path("/tmp/evidence")
+        run.expanded = {"campaign": True}
+        run.latest = {
+            0: state(campaign_facts(current_mission=0, awaiting_choice=True,
+                                    suggested_choice=20,
+                                    accessible_mission_indices=[20]),
+                     map="sherwood", frame=0,
+                     multiplayer={"admission": "running", "desync_count": 0}),
+        }
+        run.peers = [
+            types.SimpleNamespace(seat=seat, name=f"peer{seat}",
+                                  display=f":10{seat}", alive=lambda: True)
+            for seat in range(peers)
+        ]
+        run.last_frame = 0
+        run.last_presented = 0.0
+        run.dismissals = 0
+        run.post_terminal_dismissals = 2
+        run.hq_dismissals = 0
+        run.terminal_page_seen = True
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.poll = mock.Mock(side_effect=lambda: suite.ScenarioRun.keep_moving(run))
+        return run
 
-        The deployment posts wait for their target frame, so the bounded
-        readback must keep driving the real windows instead of blocking the
-        only surface-dismissal loop. The frame stall is the trigger: a map
-        that advances is never peppered with Return.
-        """
+    def pending_deployment(self):
         facts = campaign_facts(current_mission=0, awaiting_choice=True,
                                suggested_choice=20, accessible_mission_indices=[20])
-        sample = state(facts, map="sherwood", frame=0)
-        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
-        host = types.SimpleNamespace(seat=0, name="host", display=":101",
-                                     alive=lambda: True)
-        run.peers = [host]
-        run.run = Path("/tmp/evidence")
-        run.events = types.SimpleNamespace(event=mock.Mock())
-        admitted = state(campaign_facts(current_mission=0, awaiting_choice=True,
-                                        suggested_choice=20,
-                                        accessible_mission_indices=[20],
-                                        next_mission_idx=20),
-                         map="sherwood", frame=101)
-        samples = iter([sample, sample, admitted])
-        run.answer = mock.Mock(side_effect=lambda *args: next(samples, admitted))
+        return state(facts, map="sherwood", frame=0)
+
+    def admitted_deployment(self):
+        facts = campaign_facts(current_mission=0, awaiting_choice=True,
+                               suggested_choice=20, accessible_mission_indices=[],
+                               next_mission_idx=20)
+        return state(facts, map="sherwood", frame=3)
+
+    def test_deployment_readback_presses_at_most_once_per_peer_per_iteration(self):
+        """One bounded press source per iteration, not two.
+
+        The readback used to run an unbounded frame-stall press and then the
+        budgeted HQ press in the same iteration, so a held popup got a double
+        Return. Exactly one dismissal per peer per iteration now.
+        """
+        run = self.make_readback_run(peers=2)
         dismiss = mock.Mock(return_value=[1])
+        reads = []
+
+        def read(*args):
+            reads.append(1)
+            return self.pending_deployment() if len(reads) < 3 else self.admitted_deployment()
+
+        run.answer = mock.Mock(side_effect=read)
         with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
                 mock.patch.object(suite.time, "sleep"), \
                 mock.patch.object(suite.input_worker, "dismiss_briefings", dismiss):
-            run.await_deployment_admission(sample, 20, host)
-        self.assertGreaterEqual(dismiss.call_count, 1)
+            run.await_deployment_admission(self.pending_deployment(), 20, run.peers[0])
+        self.assertEqual(len(reads), 3)
+        for peer in run.peers:
+            self.assertEqual(
+                sum(1 for call in dismiss.call_args_list if call.args[0] == peer.display),
+                len(reads))
+
+    def test_deployment_readback_budget_bounds_the_total_presses(self):
+        """A popup that never clears is pressed a bounded number of times."""
+        run = self.make_readback_run()
+        run.answer = mock.Mock(return_value=self.pending_deployment())
+        dismiss = mock.Mock(return_value=[1])
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite, "DEPLOYMENT_READBACK_S", 100), \
+                mock.patch.object(suite.time, "monotonic",
+                                  side_effect=itertools.count(0, 1)), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", dismiss):
+            with self.assertRaises(suite.ScenarioDeadline):
+                run.await_deployment_admission(self.pending_deployment(), 20, run.peers[0])
+        self.assertEqual(dismiss.call_count, suite.HQ_DISMISSAL_BUDGET)
+
+    def test_deployment_readback_rearms_the_shared_budget_for_a_held_popup(self):
+        """An earlier HQ visit's spent budget does not silence this window.
+
+        The readback is a new held surface, so it re-arms the same counters
+        keep_moving spends instead of carrying a private budget.
+        """
+        run = self.make_readback_run(peers=2)
+        run.dismissals = suite.MAX_DISMISSALS
+        run.hq_dismissals = suite.HQ_DISMISSAL_BUDGET
+        dismiss = mock.Mock(return_value=[1])
+        presses_at_first_read = []
+
+        def read(*args):
+            presses_at_first_read.append(dismiss.call_count)
+            return (self.pending_deployment() if len(presses_at_first_read) < 2
+                    else self.admitted_deployment())
+
+        run.answer = mock.Mock(side_effect=read)
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", dismiss):
+            run.await_deployment_admission(self.pending_deployment(), 20, run.peers[0])
+        self.assertEqual(presses_at_first_read[0], len(run.peers))
 
     def test_deployment_readback_fails_closed_when_the_hq_never_admits_it(self):
         """No published HQ admission means no choice event and no invented entry.
@@ -2151,72 +2223,6 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         self.assertNotIn("campaign_deployment_admitted", names)
         self.assertEqual(run.choices, [])
 
-    def test_deployment_readback_keeps_the_session_polling_while_it_waits(self):
-        """The blocking readback must keep dismissing held surfaces.
-
-        A synchronized HQ story popup holds frame 0 until every seat answers
-        it, so the flushed deploy commands cannot execute while the readback
-        only queries `/state`. The readback therefore runs the normal poll (and
-        with it `keep_moving`) on every bounded iteration.
-        """
-        facts = campaign_facts(current_mission=0, awaiting_choice=True,
-                               suggested_choice=20, accessible_mission_indices=[20])
-        sample = state(facts, map="sherwood")
-        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
-        host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
-        run.peers = [host]
-        run.latest = {0: {"frame": 3}}
-        run.events = types.SimpleNamespace(event=mock.Mock())
-        run.poll = mock.Mock()
-        admitted = campaign_facts(current_mission=0, awaiting_choice=True,
-                                  suggested_choice=20, accessible_mission_indices=[],
-                                  next_mission_idx=20)
-        run.answer = mock.Mock(return_value=state(admitted, map="sherwood", frame=3))
-
-        with mock.patch.object(suite.time, "sleep"):
-            got = run.await_deployment_admission(sample, 20, host)
-
-        self.assertEqual(got["frame"], 3)
-        run.poll.assert_called()
-
-    def test_deployment_readback_presses_a_surface_that_holds_the_frame(self):
-        """A held popup gets Return from this window even if the run's budget is spent.
-
-        The readback waits for the HQ's campaign facts, and a synchronized
-        story popup holds the frame until every seat answers it. The
-        mission-long dismissal budget can already be spent by an earlier HQ
-        visit, so the readback presses the real windows itself, bounded by its
-        own deadline.
-        """
-        facts = campaign_facts(current_mission=0, awaiting_choice=True,
-                               suggested_choice=20, accessible_mission_indices=[20])
-        sample = state(facts, map="sherwood")
-        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
-        host = types.SimpleNamespace(seat=0, name="host", display=":100",
-                                     alive=lambda: True)
-        run.run = Path("run")
-        run.peers = [host]
-        run.latest = {0: {"frame": 0}}
-        run.events = types.SimpleNamespace(event=mock.Mock())
-        run.poll = mock.Mock()
-        pending = state(facts, map="sherwood", frame=0)
-        admitted = campaign_facts(current_mission=0, awaiting_choice=True,
-                                  suggested_choice=20, accessible_mission_indices=[],
-                                  next_mission_idx=20)
-        run.answer = mock.Mock(side_effect=[pending,
-                                           state(admitted, map="sherwood", frame=3)])
-
-        with mock.patch.object(suite.time, "sleep"), \
-                mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
-                mock.patch.object(suite.time, "monotonic",
-                                  side_effect=itertools.count(0, 1)), \
-                mock.patch.object(suite.input_worker, "dismiss_briefings",
-                                  return_value=[7]) as dismiss:
-            got = run.await_deployment_admission(sample, 20, host)
-
-        self.assertEqual(got["frame"], 3)
-        dismiss.assert_called_once_with(":100", run.run)
-
 
 class KeepMovingCampaignHandoffTest(unittest.TestCase):
     """After a campaign mission's leaderboard notice clears, the next mission's story scrolls are dismissed."""
@@ -2241,7 +2247,6 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
             run.last_frame = 18
             run.last_presented = 0.0
             run.dismissals, run.post_terminal_dismissals = 6, 1
-            run.hq_dismissals = 0
             run.hq_dismissals = 0
             run.terminal_page_seen = True
             run.events = types.SimpleNamespace(event=mock.Mock())
