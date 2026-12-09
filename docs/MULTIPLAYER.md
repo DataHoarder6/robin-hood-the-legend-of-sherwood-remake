@@ -159,14 +159,14 @@ bidirectional iroh stream per peer. The handshake rejects a different version.
 | client → server | `Input { origin_frame, command }` | propose a local command |
 | server → peers | `BroadcastInput { server_frame, origin_frame, target_frame, input }` | globally ordered, scheduled input |
 | server → peers | `StateHash { frame, hash, clock_frame, ms_until_next_frame }` | desync detection and pacing sample |
-| server → joining peer | `InitialSnapshot { frame, engine_bytes }` | authoritative mid-mission state |
+| server → joining peer | `InitialSnapshot { frame, engine_bytes, state_hash }` | authoritative mid-mission state, hash-bound to the sender's engine |
 | client → server | `ReadyToSim { frame }` | peer loaded and adopted the snapshot |
 | server → peers | `BeginSim { frame, start_epoch_ms }` | release the start barrier |
 | client → server | `ModalProposal { instance, kind, result, requested_frame }` | present a non-authoritative client request to the host |
 | server → clients | `ModalProgress { instance, kind, accepted, player_names }` | announce a story and retain its acknowledgement state for reconnect |
 | server → clients | `ModalDecision { instance, kind, result, decision_frame }` | commit the host's sole authoritative result for one exact modal occurrence |
 | server → client | `ReconnectRequired { reason }` | discard the prediction future and perform a complete handshake/snapshot admission |
-| server → clients | `PrepareSnapshotTransition { id, payload }` | distribute exact host-authored save or campaign-exit bytes for validation and retention |
+| server → clients | `PrepareSnapshotTransition { id, payload }` | distribute exact host-authored save or campaign-exit bytes with the sender's state hash for validation and retention |
 | client → server | `SnapshotTransitionReady { id }` | acknowledge the exact prepared transition bytes |
 | server → clients | `CommitSnapshotTransition { id }` | release the transition only after every current peer is ready |
 

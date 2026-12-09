@@ -136,6 +136,7 @@ pub(super) fn apply(
     assets: &engine_api::LevelAssets,
 ) -> anyhow::Result<AppliedLoad> {
     let CurrentMissionLoad { save } = prepared;
+    let declared_state_hash = save.declared_state_hash();
     let save = save.into_payload();
     // Both pieces of recording evidence are required before changing the live
     // engine. A successful restore must never disappear from the timeline just
@@ -151,12 +152,23 @@ pub(super) fn apply(
         crate::bug_report::remember_failed_save_bytes(&format!("{error:#}"), snapshot);
         return Err(error.into());
     }
+    if let Some(declared) = declared_state_hash {
+        // The sender hashed the save it sent; the load owner now owns the
+        // engine that save produced. A mismatch means application changed
+        // deterministic state, so the peers would silently diverge.
+        let observed = robin_engine::replay::state_hash(&*engine);
+        if observed != declared {
+            anyhow::bail!(
+                "multiplayer snapshot apply state hash mismatch: sender declared {declared:016x}, applied engine is {observed:016x}"
+            );
+        }
+    }
     Ok(AppliedLoad { snapshot, identity })
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{AppliedLoad, LoadCompletion, LoadRoute, apply, route};
+    use super::{AppliedLoad, CurrentMissionLoad, LoadCompletion, LoadRoute, apply, route};
     use crate::main_entry::callbacks::{
         SaveBannerKind, operation_outcome_tests::diagnostic_callback_fixture,
     };
@@ -284,11 +296,15 @@ mod tests {
             session_id: MultiplayerSessionId([7; 32]),
             sequence: 1,
         };
+        let state_hash = robin_engine::replay::state_hash(&save.engine);
         host.transport
             .prepare_snapshot_transition(PendingSnapshotTransition::new(
                 id,
                 PendingSnapshotTransitionPayload::Save {
-                    load: SnapshotSave::Remote(Box::new(save)),
+                    load: SnapshotSave::Remote {
+                        save: Box::new(save),
+                        state_hash,
+                    },
                 },
                 0,
             ));
@@ -313,6 +329,67 @@ mod tests {
             serde_json::to_value((&engine, &host.audio.sound, &game.persistent)).unwrap(),
             before
         );
+    }
+
+    #[test]
+    fn remote_snapshot_state_hash_is_reasserted_after_application() {
+        use crate::host::{
+            PendingSnapshotTransition, PendingSnapshotTransitionPayload, SnapshotSave,
+        };
+        use robin_engine::multiplayer::{MultiplayerSessionId, SnapshotTransitionId};
+
+        for declared_matches in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let (_callbacks, mut host, mut engine, assets, mut game, _profiles) =
+                diagnostic_callback_fixture(directory.path());
+            let save = crate::save_file::GameSaveFile::capture(&engine, &host, 17, "remote".into());
+            let true_hash = robin_engine::replay::state_hash(&save.engine);
+            let declared = if declared_matches {
+                true_hash
+            } else {
+                true_hash ^ 1
+            };
+            let id = SnapshotTransitionId {
+                session_id: MultiplayerSessionId([7; 32]),
+                sequence: 1,
+            };
+            host.transport
+                .prepare_snapshot_transition(PendingSnapshotTransition::new(
+                    id,
+                    PendingSnapshotTransitionPayload::Save {
+                        load: SnapshotSave::Remote {
+                            save: Box::new(save),
+                            state_hash: declared,
+                        },
+                    },
+                    0,
+                ));
+            host.transport.commit_snapshot_transition(id).unwrap();
+            let prepared = crate::main_entry::PreparedLoad::from_committed_snapshot(
+                host.transport.take_committed_snapshot_transition().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(prepared.declared_state_hash(), Some(declared));
+            let result = apply(
+                CurrentMissionLoad { save: prepared },
+                &mut engine,
+                &mut host,
+                &mut game,
+                &assets,
+            );
+            if declared_matches {
+                result.unwrap();
+                assert_eq!(robin_engine::replay::state_hash(&engine), true_hash);
+            } else {
+                let error = result
+                    .err()
+                    .expect("a declared hash the applied engine does not reproduce must fail");
+                assert!(
+                    format!("{error:#}").contains("state hash mismatch"),
+                    "{error:#}"
+                );
+            }
+        }
     }
 
     #[test]

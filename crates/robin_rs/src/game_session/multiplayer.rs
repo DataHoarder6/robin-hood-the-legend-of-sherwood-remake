@@ -1245,7 +1245,10 @@ impl NetDrain<'_> {
                 // have no canonical wire order, so re-encoding is not a valid
                 // identity check for the immutable payload just validated.
                 crate::host::PendingSnapshotTransitionPayload::Save {
-                    load: crate::host::SnapshotSave::Remote(Box::new(save)),
+                    load: crate::host::SnapshotSave::Remote {
+                        save: Box::new(save),
+                        state_hash,
+                    },
                 }
             }
             robin_engine::multiplayer::SnapshotTransitionPayload::CampaignExit {
@@ -2373,7 +2376,7 @@ mod tests {
                     ..
                 } => *engine,
                 PendingSnapshotTransitionPayload::Save {
-                    load: SnapshotSave::Remote(save),
+                    load: SnapshotSave::Remote { save, .. },
                 } => save.engine,
                 _ => panic!("expected the validated remote payload"),
             };

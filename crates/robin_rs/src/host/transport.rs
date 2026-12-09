@@ -193,7 +193,12 @@ impl PendingSnapshotTransitionPayload {
 
 pub enum SnapshotSave {
     Local(crate::main_entry::PreparedLoad),
-    Remote(Box<crate::save_file::GameSaveFile>),
+    Remote {
+        save: Box<crate::save_file::GameSaveFile>,
+        /// The sender's declared state hash of the engine inside `save`. The
+        /// load owner asserts it again after applying the save.
+        state_hash: u64,
+    },
 }
 
 /// A prepared transition that outlived its own budget. The caller fails the

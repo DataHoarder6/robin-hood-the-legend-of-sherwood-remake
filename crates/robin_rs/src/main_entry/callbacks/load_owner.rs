@@ -15,6 +15,11 @@ pub struct PreparedLoad {
     source: LoadSource,
     #[serde(skip)]
     save: PreparedGameSave,
+    /// Sender-declared state hash of a snapshot received over the wire; the
+    /// load owner re-asserts it after applying. A local preflight has no
+    /// sender to bind.
+    #[serde(skip)]
+    declared_state_hash: Option<u64>,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -44,6 +49,7 @@ impl PreparedLoad {
                 Ok(Self {
                     source: LoadSource::Local(manager.slot_handle(index)?),
                     save,
+                    declared_state_hash: None,
                 })
             })
             .transpose()
@@ -58,6 +64,7 @@ impl PreparedLoad {
                 Ok(Self {
                     source: LoadSource::Local(manager.slot_handle(index)?),
                     save,
+                    declared_state_hash: None,
                 })
             })
             .transpose()
@@ -79,11 +86,12 @@ impl PreparedLoad {
                 load.source = LoadSource::CommittedLocal(slot);
                 Ok(load)
             }
-            crate::host::SnapshotSave::Remote(save) => {
+            crate::host::SnapshotSave::Remote { save, state_hash } => {
                 save.validate_current_schema()?;
                 Ok(Self {
                     source: LoadSource::CommittedRemote,
                     save: (*save).into(),
+                    declared_state_hash: Some(state_hash),
                 })
             }
         }
@@ -113,6 +121,10 @@ impl PreparedLoad {
 
     pub(crate) fn save(&self) -> &GameSaveFile {
         &self.save
+    }
+    /// The sender's declared hash of a remote snapshot, re-asserted after apply.
+    pub(in crate::main_entry::callbacks) fn declared_state_hash(&self) -> Option<u64> {
+        self.declared_state_hash
     }
     pub(crate) fn mission_id(&self) -> u32 {
         self.save.header.mission_id
@@ -349,6 +361,7 @@ mod tests {
         let (mut callbacks, mut host, engine, _assets, _game, _profiles) =
             diagnostic_callback_fixture(directory.path());
         let save = crate::save_file::GameSaveFile::capture(&engine, &host, 17, "remote".into());
+        let state_hash = robin_engine::replay::state_hash(&save.engine);
         let id = SnapshotTransitionId {
             session_id: MultiplayerSessionId([7; 32]),
             sequence: 1,
@@ -357,7 +370,10 @@ mod tests {
             .prepare_snapshot_transition(PendingSnapshotTransition::new(
                 id,
                 PendingSnapshotTransitionPayload::Save {
-                    load: SnapshotSave::Remote(Box::new(save)),
+                    load: SnapshotSave::Remote {
+                        save: Box::new(save),
+                        state_hash,
+                    },
                 },
                 0,
             ));
