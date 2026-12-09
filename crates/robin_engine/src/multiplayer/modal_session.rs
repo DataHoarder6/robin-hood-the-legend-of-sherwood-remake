@@ -25,6 +25,21 @@ fn requires_modal_acknowledgements(kind: &ModalKind) -> bool {
 /// from freezing every other participant at a modal barrier.
 pub const MODAL_ACK_BUDGET_MS: u64 = 300_000;
 
+/// Events the modal inbox may hold before `defer_modal_event` refuses more.
+/// The drain stops consuming the transport when it is reached, so peer traffic
+/// is bounded by this, not by the sender.
+pub const MAX_MODAL_INBOX: usize = 64;
+/// Presentation requests retained per seat, and for all seats together.
+pub const MAX_VISIBLE_MODAL_REQUESTS_PER_SEAT: usize = 4;
+pub const MAX_VISIBLE_MODAL_REQUESTS: usize =
+    crate::coop::MAX_PLAYERS * MAX_VISIBLE_MODAL_REQUESTS_PER_SEAT;
+/// Local proposals retained for reconnect resend.
+pub const MAX_LOCAL_MODAL_PROPOSALS: usize = crate::coop::MAX_PLAYERS;
+/// Host-announced openings awaiting their boundary.
+pub const MAX_PENDING_MODAL_OPENINGS: usize = crate::coop::MAX_PLAYERS * 2;
+/// Authoritative decisions retained for late surfaces.
+pub const MAX_MODAL_DECISIONS: usize = crate::coop::MAX_PLAYERS * 2;
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ModalOccurrenceState {
     kind: ModalKind,
@@ -296,6 +311,26 @@ impl NetChannels {
         Ok(ModalPublication::HostDecisionQueued)
     }
 
+    /// Room for one more event in both presentation queues, so the drain can
+    /// consume without ever overflowing either.
+    fn modal_drain_has_capacity(&self) -> Result<bool, String> {
+        let inbox = self
+            .modal_sync
+            .lock()
+            .map_err(|_| "modal state lock poisoned")?
+            .inbox
+            .len();
+        if inbox >= MAX_MODAL_INBOX {
+            return Ok(false);
+        }
+        let deferred = self
+            .deferred_events
+            .lock()
+            .map_err(|_| "multiplayer deferred event queue poisoned")?
+            .len();
+        Ok(deferred < MAX_DEFERRED_EVENTS)
+    }
+
     /// Process control traffic independently of any modal widget. This is also
     /// callable from blocking menu adapters; unmatched simulation events remain
     /// available to the normal session drain.
@@ -311,9 +346,13 @@ impl NetChannels {
         now_ms: u64,
         expired: &mut dyn FnMut(ModalInstanceId, &ModalKind, &[u8]),
     ) -> Result<(), String> {
-        let mut retained = Vec::new();
-        let mut other = Vec::new();
-        while let Ok(event) = self.try_recv_modal_event() {
+        // Stop before either presentation queue would overflow: the events stay
+        // in the bounded transport channel and the next service call sees
+        // them. Nothing is dropped.
+        while self.modal_drain_has_capacity()? {
+            let Ok(event) = self.try_recv_modal_event() else {
+                break;
+            };
             match event {
                 NetEvent::ModalProposal { from, proposal } if is_host => {
                     if proposal.instance.session_id != self.session_id()? {
@@ -327,7 +366,7 @@ impl NetChannels {
                     }
                     if !self.modal_instance_is_active(proposal.instance, &proposal.kind)? {
                         if !is_shared_story_modal(&proposal.kind) {
-                            retained.push(NetEvent::ModalProposal { from, proposal });
+                            self.defer_modal_event(NetEvent::ModalProposal { from, proposal })?;
                             continue;
                         }
                         return Err(
@@ -390,18 +429,18 @@ impl NetChannels {
                             sync.pending_openings.retain(|old| {
                                 old.instance != progress.instance || old.kind != progress.kind
                             });
+                            if sync.pending_openings.len() == MAX_PENDING_MODAL_OPENINGS {
+                                // A later ModalProgress resends a dropped opening.
+                                sync.pending_openings.remove(0);
+                            }
                             sync.pending_openings.push(progress);
                         }
                     }
                 }
-                event @ NetEvent::ModalProposal { .. } => retained.push(event),
-                event => other.push(event),
+                event @ NetEvent::ModalProposal { .. } => self.defer_modal_event(event)?,
+                event => self.try_defer_events(vec![event])?,
             }
         }
-        for event in retained {
-            self.defer_modal_event(event)?;
-        }
-        self.defer_events(other);
         if is_host {
             self.expire_modal_acks(now_ms, expired)?;
             let active: Vec<_> = self
@@ -599,9 +638,39 @@ impl NetChannels {
             }
             return Ok(());
         }
+        // A decision older than the newest retained one for its kind is a
+        // late duplicate: ignore it instead of letting it evict newer state.
+        if sync
+            .decisions
+            .iter()
+            .filter(|previous| previous.kind == decision.kind)
+            .any(|previous| previous.instance.occurrence > decision.instance.occurrence)
+        {
+            return Ok(());
+        }
         sync.local_proposals.retain(|proposal| {
             proposal.instance != decision.instance || proposal.kind != decision.kind
         });
+        // Keep the newest decision per kind plus every decision a live surface
+        // can still ask for, so the vector is bounded without losing a result
+        // an open page or barrier awaits.
+        let pinned = sync
+            .occurrences
+            .iter()
+            .filter_map(|state| state.active)
+            .chain(sync.votes.iter().map(|vote| vote.instance))
+            .chain(sync.pending_openings.iter().map(|opening| opening.instance))
+            .collect::<Vec<_>>();
+        sync.decisions
+            .retain(|old| old.kind != decision.kind || pinned.contains(&old.instance));
+        if sync.decisions.len() >= MAX_MODAL_DECISIONS {
+            let index = sync
+                .decisions
+                .iter()
+                .position(|old| !pinned.contains(&old.instance))
+                .ok_or("modal decision store is full of decisions still in use")?;
+            sync.decisions.remove(index);
+        }
         sync.decisions.push(decision);
         Ok(())
     }
@@ -771,11 +840,14 @@ impl NetChannels {
         ) {
             return Err("attempted to route a non-modal event into the modal inbox".to_string());
         }
-        self.modal_sync
+        let mut sync = self
+            .modal_sync
             .lock()
-            .map_err(|_| "multiplayer modal state lock is poisoned".to_string())?
-            .inbox
-            .push_back(event);
+            .map_err(|_| "multiplayer modal state lock is poisoned".to_string())?;
+        if sync.inbox.len() >= MAX_MODAL_INBOX {
+            return Err("modal inbox is full".to_string());
+        }
+        sync.inbox.push_back(event);
         Ok(())
     }
 
@@ -1034,11 +1106,36 @@ impl NetChannels {
     }
 
     pub fn record_visible_modal_request(&self, request: VisibleModalRequest) -> Result<(), String> {
-        self.modal_sync
+        let mut sync = self
+            .modal_sync
             .lock()
-            .map_err(|_| "multiplayer modal state lock is poisoned".to_string())?
+            .map_err(|_| "multiplayer modal state lock is poisoned".to_string())?;
+        // One entry per (seat, instance, kind): the newest result replaces it.
+        if let Some(existing) = sync.visible_requests.iter_mut().find(|old| {
+            old.from == request.from && old.instance == request.instance && old.kind == request.kind
+        }) {
+            *existing = request;
+            return Ok(());
+        }
+        // Presentation-only, so a cap evicts instead of erroring: the oldest
+        // request of the seat that overflowed, then the globally oldest.
+        if sync
             .visible_requests
-            .push_back(request);
+            .iter()
+            .filter(|old| old.from == request.from)
+            .count()
+            >= MAX_VISIBLE_MODAL_REQUESTS_PER_SEAT
+            && let Some(index) = sync
+                .visible_requests
+                .iter()
+                .position(|old| old.from == request.from)
+        {
+            sync.visible_requests.remove(index);
+        }
+        if sync.visible_requests.len() >= MAX_VISIBLE_MODAL_REQUESTS {
+            sync.visible_requests.pop_front();
+        }
+        sync.visible_requests.push_back(request);
         Ok(())
     }
 
@@ -1086,9 +1183,26 @@ impl NetChannels {
             result,
             requested_frame: self.current_frame(),
         };
+        let duplicate = {
+            let sync = self
+                .modal_sync
+                .lock()
+                .map_err(|_| "modal state lock poisoned")?;
+            let duplicate = sync
+                .local_proposals
+                .iter()
+                .any(|old| old.instance == proposal.instance && old.kind == proposal.kind);
+            if !duplicate && sync.local_proposals.len() >= MAX_LOCAL_MODAL_PROPOSALS {
+                return Err("too many pending modal proposals".to_string());
+            }
+            duplicate
+        };
         self.outgoing
             .send(NetOutbound::ModalProposal(proposal.clone()))
             .map_err(|_| "multiplayer modal proposal channel is closed".to_string())?;
+        if duplicate {
+            return Ok(());
+        }
         let mut sync = self
             .modal_sync
             .lock()
@@ -1803,6 +1917,158 @@ mod tests {
                 .service_modal_session(false, 0, &mut |_, _, _| {})
                 .unwrap_err()
                 .contains("conflicting")
+        );
+    }
+
+    fn visible(from: u8, occurrence: u64, text_id: u32) -> VisibleModalRequest {
+        VisibleModalRequest {
+            from: PlayerId(from),
+            instance: ModalInstanceId {
+                session_id: MultiplayerSessionId([7; 32]),
+                opened_frame: 0,
+                occurrence,
+            },
+            kind: ModalKind::PopupText { text_id },
+            result: DialogResult::Completed,
+            requested_frame: 0,
+        }
+    }
+
+    fn progress(session_id: MultiplayerSessionId, occurrence: u64, text_id: u32) -> ModalProgress {
+        ModalProgress {
+            instance: ModalInstanceId {
+                session_id,
+                opened_frame: 0,
+                occurrence,
+            },
+            kind: ModalKind::PopupText { text_id },
+            accepted: [false; crate::coop::MAX_PLAYERS],
+            player_names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn visible_modal_requests_dedupe_by_seat_and_instance() {
+        let (host, _input, _output) = fixture();
+        host.record_visible_modal_request(visible(1, 1, 7)).unwrap();
+        let mut newer = visible(1, 1, 7);
+        newer.result = DialogResult::Aborted;
+        host.record_visible_modal_request(newer).unwrap();
+        let sync = host.modal_sync.lock().unwrap();
+        assert_eq!(sync.visible_requests.len(), 1);
+        assert_eq!(sync.visible_requests[0].result, DialogResult::Aborted);
+    }
+
+    #[test]
+    fn visible_modal_requests_evict_the_oldest_of_one_seat() {
+        let (host, _input, _output) = fixture();
+        for text_id in 0..=MAX_VISIBLE_MODAL_REQUESTS_PER_SEAT as u32 {
+            host.record_visible_modal_request(visible(1, text_id as u64, text_id))
+                .unwrap();
+        }
+        let sync = host.modal_sync.lock().unwrap();
+        assert_eq!(
+            sync.visible_requests.len(),
+            MAX_VISIBLE_MODAL_REQUESTS_PER_SEAT
+        );
+        assert!(
+            !sync
+                .visible_requests
+                .iter()
+                .any(|request| request.kind == ModalKind::PopupText { text_id: 0 })
+        );
+    }
+
+    #[test]
+    fn modal_inbox_stops_at_capacity_and_leaves_transport_events() {
+        let (host, input, _output) = fixture();
+        let session_id = host.session_id().unwrap();
+        for occurrence in 0..MAX_MODAL_INBOX as u64 {
+            host.defer_modal_event(NetEvent::ModalProgress(progress(session_id, occurrence, 0)))
+                .unwrap();
+        }
+        input
+            .send(NetEvent::ModalProgress(progress(session_id, 99, 0)))
+            .unwrap();
+        host.service_modal_session(true, 0, &mut |_, _, _| {})
+            .unwrap();
+        assert_eq!(host.modal_sync.lock().unwrap().inbox.len(), MAX_MODAL_INBOX);
+        for _ in 0..MAX_MODAL_INBOX {
+            host.try_recv_modal_event().unwrap();
+        }
+        assert!(matches!(
+            host.try_recv_modal_event().unwrap(),
+            NetEvent::ModalProgress(progress) if progress.instance.occurrence == 99
+        ));
+    }
+
+    #[test]
+    fn pending_modal_openings_are_deduped_and_capped() {
+        let (client, input, _output) = fixture();
+        let session_id = client.session_id().unwrap();
+        for text_id in 0..=MAX_PENDING_MODAL_OPENINGS as u32 {
+            input
+                .send(NetEvent::ModalProgress(progress(
+                    session_id,
+                    u64::from(text_id) + 1,
+                    text_id,
+                )))
+                .unwrap();
+            client
+                .service_modal_session(false, 0, &mut |_, _, _| {})
+                .unwrap();
+        }
+        let sync = client.modal_sync.lock().unwrap();
+        assert_eq!(sync.pending_openings.len(), MAX_PENDING_MODAL_OPENINGS);
+        assert!(
+            !sync
+                .pending_openings
+                .iter()
+                .any(|opening| opening.kind == ModalKind::PopupText { text_id: 0 })
+        );
+    }
+
+    #[test]
+    fn local_modal_proposals_are_capped_per_instance() {
+        let (client, _input, _output) = fixture();
+        let session_id = client.session_id().unwrap();
+        let instance = |occurrence: u64| ModalInstanceId {
+            session_id,
+            opened_frame: 0,
+            occurrence,
+        };
+        for text_id in 0..MAX_LOCAL_MODAL_PROPOSALS as u32 {
+            client
+                .propose_modal_dismiss(
+                    instance(u64::from(text_id) + 1),
+                    ModalKind::PopupText { text_id },
+                    DialogResult::Completed,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            client
+                .propose_modal_dismiss(
+                    instance(MAX_LOCAL_MODAL_PROPOSALS as u64 + 1),
+                    ModalKind::PopupText {
+                        text_id: MAX_LOCAL_MODAL_PROPOSALS as u32
+                    },
+                    DialogResult::Completed,
+                )
+                .unwrap_err(),
+            "too many pending modal proposals"
+        );
+        // A duplicate of a retained proposal is still accepted and adds none.
+        client
+            .propose_modal_dismiss(
+                instance(1),
+                ModalKind::PopupText { text_id: 0 },
+                DialogResult::Completed,
+            )
+            .unwrap();
+        assert_eq!(
+            client.modal_sync.lock().unwrap().local_proposals.len(),
+            MAX_LOCAL_MODAL_PROPOSALS
         );
     }
 }

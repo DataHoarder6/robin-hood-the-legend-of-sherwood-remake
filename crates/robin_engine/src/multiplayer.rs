@@ -336,6 +336,28 @@ pub const MAX_JOIN_CODE_BYTES: usize = 16 * 1024;
 pub const MAX_NOTE_BYTES: usize = 4 * 1024;
 pub const MAX_REJECT_REASON_BYTES: usize = 1024;
 pub const MAX_SNAPSHOT_FRAME_BYTES: usize = 128 * 1024 * 1024;
+/// Events a nested modal loop may defer back to the main drain.
+pub const MAX_DEFERRED_EVENTS: usize = 256;
+
+/// A deferral batch larger than the remaining deferred-queue capacity. The
+/// batch is refused whole, so no event is silently lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeferredQueueFull {
+    pub queued: usize,
+    pub requested: usize,
+}
+
+impl std::fmt::Display for DeferredQueueFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "deferred event queue holds {} of {} events in this batch",
+            self.queued, self.requested
+        )
+    }
+}
+
+impl std::error::Error for DeferredQueueFull {}
 
 pub fn validate_display_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty()
@@ -1087,18 +1109,27 @@ impl NetChannels {
         self.incoming.try_recv()
     }
 
-    /// Push events back in front of the main game-loop drain.
-    pub fn defer_events(&self, events: Vec<NetEvent>) {
+    /// Push events back in front of the main game-loop drain. Refused whole
+    /// when the queue cannot hold the batch: a caller must never lose a
+    /// transport event to a silent drop.
+    pub fn try_defer_events(&self, events: Vec<NetEvent>) -> Result<(), DeferredQueueFull> {
         if events.is_empty() {
-            return;
+            return Ok(());
         }
         let mut deferred = self
             .deferred_events
             .lock()
             .expect("multiplayer deferred event queue poisoned");
+        if events.len() > MAX_DEFERRED_EVENTS.saturating_sub(deferred.len()) {
+            return Err(DeferredQueueFull {
+                queued: deferred.len(),
+                requested: events.len(),
+            });
+        }
         for event in events.into_iter().rev() {
             deferred.push_front(event);
         }
+        Ok(())
     }
 
     /// Update the frame cursor.  Call once per tick from the game
@@ -1516,11 +1547,15 @@ mod tests {
         use super::*;
         let (channels, incoming, _outgoing, _, _) = NetChannels::new();
         incoming.send(NetEvent::Note("transport".into())).unwrap();
-        channels.defer_events(vec![NetEvent::Note("older".into())]);
-        channels.defer_events(vec![
-            NetEvent::Note("first".into()),
-            NetEvent::Note("second".into()),
-        ]);
+        channels
+            .try_defer_events(vec![NetEvent::Note("older".into())])
+            .unwrap();
+        channels
+            .try_defer_events(vec![
+                NetEvent::Note("first".into()),
+                NetEvent::Note("second".into()),
+            ])
+            .unwrap();
         drop(incoming);
         for expected in ["first", "second", "older", "transport"] {
             assert!(
@@ -1530,6 +1565,34 @@ mod tests {
         assert!(matches!(
             channels.try_recv_event(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn deferred_event_overflow_is_an_error_not_a_drop() {
+        use super::*;
+        let (channels, _incoming, _outgoing, _, _) = NetChannels::new();
+        for index in 0..MAX_DEFERRED_EVENTS {
+            channels
+                .try_defer_events(vec![NetEvent::Note(index.to_string())])
+                .unwrap();
+        }
+        assert_eq!(
+            channels.try_defer_events(vec![NetEvent::Note("overflow".into())]),
+            Err(DeferredQueueFull {
+                queued: MAX_DEFERRED_EVENTS,
+                requested: 1,
+            })
+        );
+        // Nothing already deferred was lost or reordered.
+        for index in 0..MAX_DEFERRED_EVENTS {
+            assert!(
+                matches!(channels.try_recv_event(), Ok(NetEvent::Note(note)) if note == index.to_string())
+            );
+        }
+        assert!(matches!(
+            channels.try_recv_event(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
         ));
     }
 

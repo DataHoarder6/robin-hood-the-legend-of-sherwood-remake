@@ -215,7 +215,14 @@ pub(super) async fn establish(
                                 break;
                             }
                             Ok(NetEvent::Note(s)) => tracing::info!(note = %s, "mp note"),
-                            Ok(event) => channels.defer_events(vec![event]),
+                            Ok(event) => {
+                                channels.try_defer_events(vec![event]).map_err(|error| {
+                                    SessionSetupFailure::Local {
+                                        context: "defer a welcome-window event",
+                                        detail: error.to_string(),
+                                    }
+                                })?
+                            }
                             Err(_) => continue,
                         }
                     }

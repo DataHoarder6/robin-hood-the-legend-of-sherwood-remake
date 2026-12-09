@@ -8,11 +8,12 @@ use crate::host::ApplicationContext;
 use crate::multiplayer::{NetChannels, NetEvent};
 use robin_engine::multiplayer::DistributedModOffer;
 
-/// Admission retains at most 1024 unrelated transport events across its offer
-/// and transfer phases. Exceeding this aborts admission explicitly; accepted
-/// events are never silently dropped or reordered. Per-message wire bounds
-/// remain the transport's responsibility.
-const DEFERRED_EVENT_LIMIT: usize = 1024;
+/// Admission retains at most as many unrelated transport events across its
+/// offer and transfer phases as the engine's deferred queue can take back.
+/// Exceeding this aborts admission explicitly; accepted events are never
+/// silently dropped or reordered. Per-message wire bounds remain the
+/// transport's responsibility.
+const DEFERRED_EVENT_LIMIT: usize = robin_engine::multiplayer::MAX_DEFERRED_EVENTS;
 
 fn enforce_deadline(
     channels: &NetChannels,
@@ -185,7 +186,9 @@ pub async fn admit_trusted_distributed_mod(
         }
     };
     admission.mounted()?;
-    channels.defer_events(deferred);
+    channels
+        .try_defer_events(deferred)
+        .map_err(|error| format!("replay deferred admission events: {error}"))?;
     admission.acknowledge()?;
     match purpose {
         DistributedModAdmissionPurpose::JoinSession => {
@@ -347,7 +350,7 @@ mod tests {
             NetEvent::Note((DEFERRED_EVENT_LIMIT - 1).to_string()),
         )
         .unwrap();
-        channels.defer_events(deferred);
+        channels.try_defer_events(deferred).unwrap();
         for index in 0..DEFERRED_EVENT_LIMIT {
             assert!(
                 matches!(channels.try_recv_event().unwrap(), NetEvent::Note(note) if note == index.to_string())

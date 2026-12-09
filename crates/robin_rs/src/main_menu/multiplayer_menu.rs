@@ -1938,7 +1938,9 @@ async fn prepare_direct_browser_launch(
         .session_metadata()
         .map(|metadata| metadata.mission_id);
     channels.attach_runtime(handle);
-    channels.defer_events(probe_events);
+    channels
+        .try_defer_events(probe_events)
+        .map_err(|error| error.to_string())?;
 
     let (mission_name, distributed_mod) = match authenticated_offer {
         Some(offer) => {
