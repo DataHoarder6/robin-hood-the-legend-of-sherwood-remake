@@ -1,10 +1,13 @@
 //! Persistent transport identity for multiplayer.
 //!
-//! Every install keeps one stable Ed25519 seed on disk. Iroh derives its
-//! [`SecretKey`] from that shared durable game identity. Its public
-//! half — the [`EndpointId`] — is the address other players use to
-//! connect, both directly (`--connect <endpoint-id>`) and through
-//! matchmaking (the hosted game advertises this id as its `connect_addr`).
+//! Every install keeps one root Ed25519 seed on disk. Each transport role
+//! derives its own iroh [`SecretKey`] from it with domain separation
+//! (`native_game_identity::IdentityRole`): the host endpoint, the joining
+//! client, and the leaderboard identity never share a public key.
+//! The host endpoint's public half — the [`EndpointId`] — is the address
+//! other players use to connect, both directly (`--connect <endpoint-id>`)
+//! and through matchmaking (the hosted game advertises this id as its
+//! `connect_addr`).
 //!
 //! Keeping the key persistent means the endpoint id is known *before*
 //! the game endpoint is actually bound: matchmaking can advertise the
@@ -14,6 +17,8 @@
 //! configuration is ever exchanged.
 
 use super::MultiplayerError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::native_game_identity::{IdentityRole, role_seed};
 use ed25519_dalek::Signer as _;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, endpoint::presets};
 #[cfg(not(target_arch = "wasm32"))]
@@ -23,11 +28,11 @@ use robin_run_protocol::Signature64;
 /// ALPN for game-session connections (`--server` / `--connect`).
 pub const GAME_ALPN: &[u8] = b"robinhood/game/0";
 
-/// The per-install game identity key (created on first use).
+/// The per-install host endpoint key (created on first use).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn game_secret_key() -> Result<SecretKey, MultiplayerError> {
     // The identity store reports its failures as text.
-    let seed = crate::native_game_identity::durable_game_identity_seed()
+    let seed = role_seed(IdentityRole::HostTransport)
         .map_err(|error| MultiplayerError::Identity(error.into()))?;
     Ok(secret_key_from_seed(seed))
 }
@@ -39,33 +44,28 @@ fn secret_key_from_seed(seed: [u8; 32]) -> SecretKey {
 
 /// Sign an already domain-separated claim with a game identity key.
 ///
-/// Iroh's secret key is the raw Ed25519 seed of the durable install identity
-/// (see the native test below), so the signature verifies with the public key
-/// carried by the same key's [`EndpointId`]. This is what lets a peer check an
-/// advertised game id without any out-of-band key exchange.
+/// Iroh's secret key wraps the same Ed25519 seed, so the signature verifies
+/// with the public key carried by the same key's [`EndpointId`]. This is what
+/// lets a peer check an advertised game id without any out-of-band key
+/// exchange.
 pub fn sign_game_identity_claim(key: &SecretKey, claim: &[u8]) -> Signature64 {
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&key.to_bytes());
     Signature64::from_bytes(signing_key.sign(claim).to_bytes())
 }
 
-/// The joining client's durable transport key, domain-separated from the
-/// host's key derived from the same install seed.
+/// The joining client's durable transport key, derived from the install seed
+/// under its own role.
 ///
 /// The host authenticates a native peer by its iroh endpoint id. A client that
 /// generated a fresh key per process presented a new owner on restart and was
-/// refused as a fresh seat while the roster was full. Both roles now derive
-/// from the install's one durable seed, with a domain tag so one install can
-/// host and join without the two endpoints colliding.
+/// refused as a fresh seat while the roster was full. Both roles derive from
+/// the install's one root seed, with a domain tag so one install can host and
+/// join without the two endpoints colliding.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn client_secret_key() -> Result<SecretKey, MultiplayerError> {
-    use sha2::{Digest, Sha256};
-    let seed = crate::native_game_identity::durable_game_identity_seed()
+    let seed = role_seed(IdentityRole::ClientTransport)
         .map_err(|error| MultiplayerError::Identity(error.into()))?;
-    let mut hasher = Sha256::new();
-    hasher.update(b"robinhood/joining-client-transport/v1");
-    hasher.update(seed);
-    let derived: [u8; 32] = hasher.finalize().into();
-    Ok(secret_key_from_seed(derived))
+    Ok(secret_key_from_seed(seed))
 }
 
 /// Browser gameplay uses an ephemeral iroh transport endpoint and the isolated
@@ -189,6 +189,31 @@ mod tests {
             key.public().as_bytes(),
             signing_key.verifying_key().as_bytes()
         );
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn no_identity_role_shares_a_public_key_with_another() {
+        use crate::native_game_identity::{IdentityRole, derive_role_seed};
+
+        let seed = [0x5A; 32];
+        let host = *secret_key_from_seed(derive_role_seed(&seed, IdentityRole::HostTransport))
+            .public()
+            .as_bytes();
+        let client = *secret_key_from_seed(derive_role_seed(&seed, IdentityRole::ClientTransport))
+            .public()
+            .as_bytes();
+        let leaderboard_seed = derive_role_seed(&seed, IdentityRole::Leaderboard);
+        let leaderboard = ed25519_dalek::SigningKey::from_bytes(&leaderboard_seed)
+            .verifying_key()
+            .to_bytes();
+
+        assert_ne!(host, client);
+        assert_ne!(host, leaderboard);
+        assert_ne!(client, leaderboard);
+        for public in [host, client, leaderboard] {
+            assert_ne!(public, seed, "a role must not expose the root seed");
+        }
     }
 
     #[test]

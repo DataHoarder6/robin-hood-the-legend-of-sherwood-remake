@@ -1,7 +1,9 @@
-//! Native durable identity: the persistent iroh game key signs in-process.
-//! Every operation completes without suspending.
+//! Native durable identity: a leaderboard-only key derived from the install
+//! identity seed signs in-process. Every operation completes without
+//! suspending.
 
 use super::{GameIdentitySigner, LeaderboardSigningError, assemble_signed_request};
+use crate::native_game_identity::{IdentityRole, role_seed};
 use ed25519_dalek::{Signer as _, SigningKey};
 use robin_run_protocol::{
     PublicKey32, Signature64, SignedRequestClaim, SignedRequestV2,
@@ -12,8 +14,7 @@ use robin_run_protocol::{
 pub struct NativeSigner;
 
 fn native_key() -> Result<SigningKey, LeaderboardSigningError> {
-    let seed = crate::native_game_identity::durable_game_identity_seed()
-        .map_err(LeaderboardSigningError::Identity)?;
+    let seed = role_seed(IdentityRole::Leaderboard).map_err(LeaderboardSigningError::Identity)?;
     Ok(SigningKey::from_bytes(&seed))
 }
 
@@ -131,5 +132,57 @@ mod tests {
             signature: signed.signature,
         };
         assert!(verify_signed_request_for_tests(&foreign).is_err());
+    }
+
+    #[test]
+    fn leaderboard_signing_key_is_distinct_from_every_transport_role() {
+        use crate::native_game_identity::derive_role_seed;
+
+        let seed = [0x43; 32];
+        let leaderboard =
+            SigningKey::from_bytes(&derive_role_seed(&seed, IdentityRole::Leaderboard));
+        let host = SigningKey::from_bytes(&derive_role_seed(&seed, IdentityRole::HostTransport));
+        let client =
+            SigningKey::from_bytes(&derive_role_seed(&seed, IdentityRole::ClientTransport));
+
+        assert_ne!(leaderboard.verifying_key(), host.verifying_key());
+        assert_ne!(leaderboard.verifying_key(), client.verifying_key());
+    }
+
+    #[test]
+    fn native_signer_reads_the_leaderboard_role_of_the_install_seed() {
+        use crate::native_game_identity::derive_role_seed;
+
+        let _guard = crate::install_home::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var_os("ROBINHOOD_INSTALL_HOME");
+        let home = tempfile::tempdir().unwrap();
+        let seed = [0x43; 32];
+        std::fs::write(
+            home.path().join("multiplayer_identity.key"),
+            hex::encode(seed),
+        )
+        .unwrap();
+        // Safety: ENV_LOCK is held for the duration of this test.
+        unsafe { std::env::set_var("ROBINHOOD_INSTALL_HOME", home.path()) };
+
+        let outcome = std::panic::catch_unwind(|| {
+            assert_eq!(
+                native_key().unwrap().to_bytes(),
+                derive_role_seed(&seed, IdentityRole::Leaderboard)
+            );
+        });
+        // Safety: restore before releasing ENV_LOCK.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("ROBINHOOD_INSTALL_HOME", value),
+                None => std::env::remove_var("ROBINHOOD_INSTALL_HOME"),
+            }
+        }
+        assert!(
+            outcome.is_ok(),
+            "the leaderboard signer must read its own role"
+        );
     }
 }

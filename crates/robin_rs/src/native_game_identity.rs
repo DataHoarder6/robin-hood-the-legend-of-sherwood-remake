@@ -1,11 +1,14 @@
 //! Durable native game-identity seed storage.
 //!
-//! The leaderboard signer and the optional iroh multiplayer transport both
-//! derive their Ed25519 keys from this one seed. Keeping persistence here,
-//! outside the multiplayer feature, prevents feature selection from creating
-//! a second player identity.
+//! One 32-byte seed is the install's root identity. No consumer uses it
+//! directly: each trust domain derives its own Ed25519 key from it with a
+//! frozen domain tag (`IdentityRole`), so a public key from one domain
+//! never identifies another. Keeping persistence here, outside the
+//! multiplayer feature, prevents feature selection from creating a second
+//! player identity.
 
 use fs2::FileExt;
+use sha2::{Digest as _, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +17,46 @@ const IDENTITY_KEY_FILE: &str = "multiplayer_identity.key";
 /// Load the per-install Ed25519 seed, creating it on first use.
 pub(crate) fn durable_game_identity_seed() -> Result<[u8; 32], String> {
     load_or_create_seed_at(&identity_key_path()?)
+}
+
+/// One independently derived Ed25519 key per trust domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum IdentityRole {
+    /// The iroh host endpoint. It is also the browser join-ticket signer and
+    /// the matchmaking announcement/start signer: the advertised endpoint id
+    /// *is* the verification key, so these are one role, not three.
+    HostTransport,
+    /// The joining client's iroh endpoint, which reclaims its seat after a
+    /// restart.
+    ClientTransport,
+    /// The player's leaderboard identity: username, submissions, owner status.
+    Leaderboard,
+}
+
+impl IdentityRole {
+    /// Frozen for the life of the key. Changing a tag silently rotates the
+    /// identity it names, so the golden-vector test pins every one. None is a
+    /// prefix of another, and the seed is always the final 32 bytes.
+    const fn domain(self) -> &'static [u8] {
+        match self {
+            Self::HostTransport => b"robinhood/host-transport/v1",
+            Self::ClientTransport => b"robinhood/joining-client-transport/v1",
+            Self::Leaderboard => b"robinhood/leaderboard-identity/v1",
+        }
+    }
+}
+
+/// The 32-byte seed for `role`, read from (or creating) the install seed file.
+pub(crate) fn role_seed(role: IdentityRole) -> Result<[u8; 32], String> {
+    Ok(derive_role_seed(&durable_game_identity_seed()?, role))
+}
+
+/// `SHA-256(domain || seed)`.
+pub(crate) fn derive_role_seed(seed: &[u8; 32], role: IdentityRole) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(role.domain());
+    hasher.update(seed);
+    hasher.finalize().into()
 }
 
 fn identity_key_path() -> Result<PathBuf, String> {
@@ -149,5 +192,72 @@ mod tests {
 
         assert!(error.contains("expected 64 hexadecimal characters"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "00");
+    }
+
+    #[test]
+    fn every_identity_role_is_stable_and_distinct_for_one_seed() {
+        let seed = [0x5A; 32];
+        let roles = [
+            IdentityRole::HostTransport,
+            IdentityRole::ClientTransport,
+            IdentityRole::Leaderboard,
+        ];
+
+        for role in roles {
+            let first = derive_role_seed(&seed, role);
+            let second = derive_role_seed(&seed, role);
+            assert_eq!(first, second, "{role:?} must be stable for one seed");
+            assert_ne!(first, seed, "{role:?} must not use the root seed itself");
+        }
+        for (index, role) in roles.iter().enumerate() {
+            for other in &roles[index + 1..] {
+                assert_ne!(
+                    derive_role_seed(&seed, *role),
+                    derive_role_seed(&seed, *other),
+                    "{role:?} and {other:?} must not share a seed"
+                );
+            }
+        }
+    }
+
+    /// A changed domain tag silently rotates an identity, so every derived
+    /// seed is pinned. The `0x57` client row is the joining-client key that
+    /// predates role separation.
+    #[test]
+    fn identity_role_domains_are_frozen() {
+        let zero = [0x00; 32];
+        let repeats = [0x57; 32];
+        assert_eq!(
+            hex::encode(derive_role_seed(&zero, IdentityRole::HostTransport)),
+            "f24b35450c89d131e3df81c55a7c7a1c4b1d43b583a8feb03dbc577e5f9a9cf8"
+        );
+        assert_eq!(
+            hex::encode(derive_role_seed(&zero, IdentityRole::ClientTransport)),
+            "4f2e6ef621bab9ac3bd98821e3847fcf3ff7a0c1b7047922b74db3a004ffd028"
+        );
+        assert_eq!(
+            hex::encode(derive_role_seed(&zero, IdentityRole::Leaderboard)),
+            "a0c19bccd9c35446dd7b087e131b94332da985375020f75418a6638bd2b9cf1a"
+        );
+        assert_eq!(
+            hex::encode(derive_role_seed(&repeats, IdentityRole::HostTransport)),
+            "b1a31fd76fcda01b6a7c1ad38a1017153061212cb990f1ea75e4b2073592b572"
+        );
+        assert_eq!(
+            hex::encode(derive_role_seed(&repeats, IdentityRole::ClientTransport)),
+            "916a78fa8656deb332fd962d0a3db035db7f28ef4f5df60291ece725c90cb550"
+        );
+        assert_eq!(
+            hex::encode(derive_role_seed(&repeats, IdentityRole::Leaderboard)),
+            "6cd4e26c11098cff9902dd93250125fb08144fb33d3534636812b8797d6cf9fe"
+        );
+    }
+
+    #[test]
+    fn client_transport_role_keeps_the_existing_joining_client_key() {
+        assert_eq!(
+            hex::encode(derive_role_seed(&[0x57; 32], IdentityRole::ClientTransport)),
+            "916a78fa8656deb332fd962d0a3db035db7f28ef4f5df60291ece725c90cb550"
+        );
     }
 }

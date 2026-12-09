@@ -55,8 +55,9 @@ pub fn save_root() -> Option<PathBuf> {
     install_root().map(|root| root.join("saves"))
 }
 
-/// Durable Ed25519 seed shared by the leaderboard signer and the multiplayer
-/// transport. `None` when no install root exists.
+/// Durable Ed25519 root identity seed. Every trust domain (host transport,
+/// joining client, leaderboard) derives its own key from it, so no public key
+/// links two domains. `None` when no install root exists.
 pub fn identity_key_path() -> Option<PathBuf> {
     install_root().map(|root| root.join("multiplayer_identity.key"))
 }

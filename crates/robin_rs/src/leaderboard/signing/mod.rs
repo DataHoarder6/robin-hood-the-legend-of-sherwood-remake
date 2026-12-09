@@ -1,9 +1,10 @@
 //! Closed, typed signing adapter for the durable game identity.
 //!
-//! Native builds reuse the persistent iroh game key (`native.rs`). Browser
-//! builds delegate to the isolated signer origin (`browser.rs`), whose
-//! IndexedDB record is shared with the Feature 38 multiplayer seat-proof
-//! protocol. Neither path exposes a raw or generic signing API to callers.
+//! Native builds derive a leaderboard-only key from the install identity seed
+//! (`native.rs`). Browser builds delegate to the isolated signer origin
+//! (`browser.rs`), whose IndexedDB record is shared with the Feature 38
+//! multiplayer seat-proof protocol. Neither path exposes a raw or generic
+//! signing API to callers.
 //!
 //! Both platforms implement the one async [`GameIdentitySigner`] surface.
 //! Native futures never suspend; browser futures complete on a later frame.
