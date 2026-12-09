@@ -130,8 +130,10 @@ pub const FRAME_TIME_MS: u32 = 40;
 /// Version 81 adds the unhorse command and the two non-lethal simulation
 /// options; earlier recordings are rejected rather than decoded with a
 /// shifted command/simulation layout.
-/// Version 82 keeps presentation-only display toggles out of the state hash
-/// and drops the unread door rally points from `AiGlobalState` (RH-026).
+/// Version 82 keeps presentation-only display toggles out of the state hash,
+/// drops the unread door rally points from `AiGlobalState` (RH-026), and
+/// keys AI houses by exact sector arena identity instead of the public
+/// sector number, which repeats across distinct arena objects.
 pub const REPLAY_SCHEMA_VERSION: u32 = 82;
 
 /// Wire-format protocol version shared by the engine and the leaderboard wire
@@ -196,7 +198,8 @@ pub const REPLAY_SCHEMA_VERSION: u32 = 82;
 /// Protocol 77 signs matchmaking announcements and start signals with the
 /// host's game identity key; unsigned or wrong-key listings are ignored.
 /// Protocol 78 carries the sender's deterministic state hash in every
-/// authoritative state transfer.
+/// authoritative state transfer, and keys AI houses by exact sector arena
+/// identity in authoritative snapshots and state hashes.
 /// Protocol 79 carries the unhorse command and the non-lethal options in
 /// authoritative snapshots and the deterministic command stream.
 pub const NET_PROTOCOL_VERSION: u32 = 79;

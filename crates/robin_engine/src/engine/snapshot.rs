@@ -21,7 +21,8 @@ const NATIVE_SNAPSHOT_MAGIC: &[u8; 4] = b"RHNS";
 /// Version 17 adds the authoritative extra-guards option to `SimConfig`.
 /// Version 18 adds the host-authoritative cooperative-pause gate state.
 /// Version 20 adds the non-lethal simulation options to `SimConfig`; older
-/// bitcode cannot be decoded safely after that layout change.
+/// bitcode cannot be decoded safely after that layout change, and keys AI
+/// houses by exact sector arena identity instead of the public sector number.
 const NATIVE_SNAPSHOT_VERSION: u32 = 20;
 const NATIVE_SNAPSHOT_HEADER_BYTES: usize = 8;
 
