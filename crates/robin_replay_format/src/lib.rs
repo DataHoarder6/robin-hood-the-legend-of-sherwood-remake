@@ -46,7 +46,7 @@ use std::io::Read as _;
 
 /// Short source provenance embedded in compact artifacts made by this build.
 /// It is not a compatibility gate: decoders accept any well-formed recorded
-/// hash and preserve it; replay schema and network protocol versions decide
+/// hash and preserve it; the replay schema version decides
 /// compatibility. The final artifact supplies it (`robin_build_info`), so a
 /// commit does not rebuild this crate or anything that depends on it.
 pub fn engine_version_hash() -> &'static str {
@@ -229,7 +229,7 @@ pub fn decode_compact(bytes: &[u8]) -> Result<(String, ReplayData), FormatError>
 ///
 /// The returned recorded source hash is provenance, not a compatibility gate;
 /// re-encoding with it reproduces the canonical bytes. Ranked admission
-/// additionally checks the signed replay schema and network protocol against
+/// additionally checks the signed replay schema against
 /// the selected verifier build manifest.
 ///
 /// Policies in use:

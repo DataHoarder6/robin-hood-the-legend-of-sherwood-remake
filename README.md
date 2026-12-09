@@ -250,11 +250,11 @@ falls back to the ordinary files for old browsers and local development. With
 replay schema during bounded admission; the recorded commit is provenance.
 An explicit `?replay=<hash>` still selects an archived runtime.
 
-Ranked replays are accepted by **replay schema and network protocol version**,
+Ranked replays are accepted by **replay schema version**,
 without requiring the recording client's Git commit or save-format version to
 match. The server re-simulates each uploaded replay against raw game content,
-checks its recorded state hashes and scores it. Bump the replay/network
-compatibility versions when engine changes make existing recordings
+checks its recorded state hashes and scores it. Bump the replay
+compatibility version when engine changes make existing recordings
 incompatible; matching schema numbers alone cannot repair a simulation
 divergence. A leaderboard run page links to `/?run=<run id>`: the shell fetches
 the run and its replay from `/api/v1/runs/<run id>` and boots

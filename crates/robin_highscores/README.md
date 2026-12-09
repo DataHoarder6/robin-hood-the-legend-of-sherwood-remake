@@ -236,8 +236,7 @@ The verifier itself checks, in order:
 
 1. bounded compact decode with canonical re-encoding; Spellforge/archive
    content is rejected;
-2. the replay schema and network protocol equal the verifier's compiled
-   versions;
+2. the replay schema equals the verifier's compiled version;
 3. the board simulation policy admits the replay `SimConfig` (a fixed preset
    exactly, solo configurations for `any_config`, or co-op configurations for
    `coop_any_config` boards);
