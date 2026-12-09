@@ -1831,6 +1831,64 @@ async fn early_handshake_waits_for_restored_host_frame_before_connect_command() 
     } if matches!(input.command, robin_engine::player_command::PlayerCommand::ConnectSeat { player_id, .. } if player_id == PlayerId(claim.seat))));
 }
 
+/// RH-013: a peer that handshook before the startup snapshot existed receives
+/// it from the outgoing pump, so its ready is validated against a frame this
+/// host really sent it - not refused as never sent.
+#[tokio::test]
+async fn snapshot_broadcast_records_the_frame_a_peer_may_ready_at() {
+    let (context, _events) = dispatch_test_context();
+    let (sender, mut wire) = unbounded_channel();
+    let claim = context
+        .peers
+        .lock()
+        .sessions
+        .claim_seat(PeerOwner::Native([8; 32]), "peer", sender)
+        .unwrap();
+    let context = Arc::new(context);
+    let (outgoing, receiver) = unbounded_channel();
+    outgoing
+        .send(NetOutbound::InitialSnapshot {
+            frame: 10,
+            engine_bytes: vec![1, 2, 3],
+        })
+        .unwrap();
+    drop(outgoing);
+    super::server_dispatch::run_server_outgoing_pump(Arc::clone(&context), receiver)
+        .await
+        .unwrap();
+    assert!(matches!(
+        wire.try_recv().unwrap(),
+        NetMsg::InitialSnapshot { frame: 10, .. }
+    ));
+
+    super::dispatch_server_peer_message(
+        &context,
+        PlayerId(claim.seat),
+        claim.generation,
+        super::NetMsg::ReadyToSim { frame: 10 },
+    )
+    .unwrap();
+    assert_eq!(
+        context.peers.lock().sessions.ready_frame(claim.seat),
+        Some(10)
+    );
+    let error = super::dispatch_server_peer_message(
+        &context,
+        PlayerId(claim.seat),
+        claim.generation,
+        super::NetMsg::ReadyToSim { frame: 11 },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("beyond the snapshot frame 10"),
+        "{error}"
+    );
+    assert_eq!(
+        context.peers.lock().sessions.ready_frame(claim.seat),
+        Some(10)
+    );
+}
+
 #[test]
 fn gameplay_input_requires_both_host_and_peer_snapshot_readiness() {
     for (host_frame, peer_frame) in [
