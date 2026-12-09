@@ -245,6 +245,21 @@ fn read_only_store_refuses_writes_before_touching_payloads() {
 }
 
 #[test]
+fn open_for_context_survives_a_corrupt_index() {
+    let (_engine, _assets, _profiles, host) = fresh_save_session("Corrupt index open");
+    let directory = host
+        .application_context()
+        .active_profile_save_directory()
+        .unwrap();
+    std::fs::create_dir_all(&directory).unwrap();
+    write_payload_header(&directory, "Savegame_000", &header(1, 100, "Only"));
+    std::fs::write(directory.join("saves.json"), b"broken").unwrap();
+
+    let manager = SaveGameManager::open_for_context(host.application_context()).unwrap();
+    assert_eq!(manager.count(), 1);
+}
+
+#[test]
 fn corrupt_autosave_manifest_is_rebuilt_from_payloads() {
     let root = tempfile::tempdir().unwrap();
     write_payload_header(root.path(), "Autosave_100_0000", &header(1, 100, "Older"));
