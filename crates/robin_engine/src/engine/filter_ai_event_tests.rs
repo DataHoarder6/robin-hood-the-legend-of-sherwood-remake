@@ -187,6 +187,16 @@ fn make_pc(robin: bool) -> Entity {
         .build()
 }
 
+/// A PC carrying a real (if minimal) sector identity: forecast extraction
+/// rejects an actor with no sector instead of inventing sector 0.
+fn make_sector_pc(robin: bool) -> Entity {
+    let mut actor = make_pc(robin);
+    actor
+        .element_data_mut()
+        .set_sector(crate::position_interface::SectorHandle::new(0));
+    actor
+}
+
 fn make_scripted_soldier(script_class: &str) -> Entity {
     TestActor::soldier(Posture::Upright)
         .camp(crate::element::Camp::Lacklandists)
@@ -5117,6 +5127,13 @@ fn install_unrelated_multi_exit_building_actor(
             crate::position_interface::SectorHandle::new(1),
             Some(probe_sector_index),
         );
+    // Forecast extraction requires a real sector identity. The door actor is
+    // passing into the building sector installed above, so carry it exactly.
+    engine.elem_mut(door_actor).set_sector(Some(
+        crate::position_interface::SectorHandle::from_number(building_sector).with_arena_index(
+            crate::fast_find_grid::SectorIndex::new(0).expect("building sector index"),
+        ),
+    ));
     door_actor
 }
 
@@ -5184,7 +5201,7 @@ fn resolve_test_actor_forecast(
 fn destination_forecast_requires_a_live_door() {
     use crate::gate::DoorIndex;
 
-    let mut actor = make_pc(true);
+    let mut actor = make_sector_pc(true);
     assert_eq!(
         super::ai::extract_forecast_input(&actor, true)
             .expect("actor has forecast state")
@@ -5220,7 +5237,7 @@ fn destination_forecast_uses_legacy_saved_live_door_without_runtime_pass() {
     use crate::gate::DoorIndex;
     use crate::sequence::SequenceElement;
 
-    let mut actor = make_pc(true);
+    let mut actor = make_sector_pc(true);
     let Entity::Pc(pc) = &mut actor else {
         unreachable!("PC fixture changed kind")
     };
@@ -5275,7 +5292,7 @@ fn destination_forecast_uses_legacy_saved_live_door_without_runtime_pass() {
 
 #[test]
 fn destination_forecast_retains_direct_passage_after_the_live_door_clears() {
-    let mut actor = make_pc(true);
+    let mut actor = make_sector_pc(true);
     let Entity::Pc(pc) = &mut actor else {
         unreachable!("PC fixture changed kind")
     };

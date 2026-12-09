@@ -245,6 +245,16 @@ pub(super) fn grid_sector_for_position_handle(
     }
 }
 
+/// The motion sector a path request is attributed to.
+///
+/// A request without a sector cannot be routed: sector 0 is a real motion
+/// area, so inventing it would silently pathfind as if the owner stood there.
+fn path_request_sector(owner: EntityId, elem: &crate::element::ElementData) -> u16 {
+    elem.sector()
+        .map(u16::from)
+        .unwrap_or_else(|| panic!("movement owner {owner:?} has no sector for its path request"))
+}
+
 pub(super) fn lift_endpoint_points_for_sector(
     sector: &crate::fast_find_grid::GridSector,
 ) -> (MapPoint, MapPoint) {
@@ -5206,7 +5216,7 @@ impl EngineInner {
             (
                 elem.position_map(),
                 elem.layer(),
-                elem.sector().map(u16::from).unwrap_or(0),
+                path_request_sector(owner, elem),
                 pf_idx,
                 *pi.get_move_box_map(),
                 pi.get_half_diagonal(),

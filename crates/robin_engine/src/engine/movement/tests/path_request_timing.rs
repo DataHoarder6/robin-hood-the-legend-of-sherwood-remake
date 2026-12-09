@@ -37,6 +37,24 @@ mod suite {
     }
 
     #[test]
+    #[should_panic(expected = "movement owner")]
+    fn path_request_rejects_an_owner_without_a_sector() {
+        let element = crate::element::ElementData::default();
+        assert!(element.sector().is_none());
+        let _ = path_request_sector(crate::entity_id::EntityId::Pc(PcId(0)), &element);
+    }
+
+    #[test]
+    fn path_request_returns_the_present_sector() {
+        let mut element = crate::element::ElementData::default();
+        element.set_sector(crate::position_interface::SectorHandle::new(42));
+        assert_eq!(
+            path_request_sector(crate::entity_id::EntityId::Pc(PcId(7)), &element),
+            42
+        );
+    }
+
+    #[test]
     fn reachable_postponed_move_resumes_directly_at_terminal_door_handoff() {
         let assets = LevelAssets::new();
         use crate::element::{

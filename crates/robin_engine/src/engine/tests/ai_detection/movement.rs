@@ -284,6 +284,14 @@ fn owner_tail_and_empty_common_drain_do_not_draw_unrelated_building_exit_gate() 
     };
     pc.element.active = true;
     pc.pc.life_points = 100;
+    // Forecast extraction requires a real sector identity; the door-passing
+    // actor heads into the building sector installed below.
+    pc.element.set_sector(Some(
+        crate::position_interface::SectorHandle::from_number(SectorNumber::new(8))
+            .with_arena_index(
+                crate::fast_find_grid::SectorIndex::new(0).expect("building sector index"),
+            ),
+    ));
 
     pc.actor.passing_door_directly = true;
     // Forecast preparation only treats the actor as mid door transit while
