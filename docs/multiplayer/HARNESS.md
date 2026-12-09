@@ -84,6 +84,18 @@ The remaining endgame decisions — continuous hash chain, two-session resume an
 the terminal matrix — are H41–H45; the older inventory is
 [CAMPAIGN_ENDGAME_PLAN.md](CAMPAIGN_ENDGAME_PLAN.md).
 
+Campaign rows depend on four session invariants. A repeated `BeginSim` is
+idempotent only for the barrier this generation already opened: a barrier cached
+for a seat join goes to the joining seat alone and is never mirrored to a running
+host, and a committed snapshot transition returns host admission to
+`HostWaitingForBegin`, so the replacement barrier is expected. Start-window
+commands (mission select, blazon mode, startup message) are held across every
+pre-start host admission and sent when the gate opens; a reconnect that replaces
+the start window drops them instead of replaying them. The campaign transport
+lease belongs to the mission transport owner (`ServerHandle`), not
+`ServerContext`. The host seat owns the campaign slot: a guest never writes
+campaign slot files under `saves/Profile_NNN/`.
+
 ### Corpus
 
 `baseline` runs first in every scenario of its row; `fault` is the cell's own
@@ -207,7 +219,10 @@ campaign it has no save for.
 row: the runner reads the host's published campaign facts and issues one
 decision at a time (`/mission-result`, a typed `/step-forward` dismissal, or the
 host's `CampaignSelectNextMission` command), committing only the game's
-`suggested_choice`. The host publishes `sherwood_mission_idx` from
+`suggested_choice`. At Sherwood HQ the script only walks the party to the
+deployment zone; the HUD `StartMission` control is the only exit, and the walk
+presses it using the rect published on `/host-debug`. The host publishes
+`sherwood_mission_idx` from
 `Campaign::get_sherwood_mission_idx()`; the walk reads that key to recognise the
 map-selection screen and never hardcodes an HQ index. Only a debriefing page
 (`Debriefing` or `FinalDebriefing`) is answered with a `DialogResult`; any other
@@ -349,6 +364,14 @@ limitation); the detail carrying the same limitation and the failing tick is
 written into `summary.json` with the check verdict. Fewer than two compared
 frames, an off-cadence tick, an unobservable step, or a desync increase fails
 the row.
+
+A held engine (simulation behind the timeline) never claims a hash for a frame
+it has not executed. Rollback reconstruction resolves pending speech with the
+seat's own capability (`SoundManager::is_ready`): a seat without a mixer drops
+the stale sound boundary instead of minting a live one, so a replay cannot
+mutate hashed sound state alone (the mission-30 `S01_Not_VL` peer desync class).
+`CampaignValues`, `SpellforgeJournal`, `geo::Rect` and the snapshot codecs
+round-trip hash-preserving.
 
 `transition.payload` is the `SnapshotTransitionPayload` variant the host
 committed — `"Save"` or `{"CampaignExit": "<GameCode wire name>"}` — because the exit code
