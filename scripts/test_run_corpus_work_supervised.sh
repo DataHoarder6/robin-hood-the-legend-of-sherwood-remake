@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Fixture tests for run_corpus_work_supervised.sh's corpus lease.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)

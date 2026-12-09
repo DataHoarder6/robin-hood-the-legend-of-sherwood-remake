@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Atomically rewrite one immutable snapshot of native parity traces with the runner's block geometry.
 set -euo pipefail
 
 # shellcheck source=scripts/lib/parity_common.sh

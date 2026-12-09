@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Run one corpus-wide operation under an authoritative SQLite lease.
 set -euo pipefail
 
 # Run one corpus-wide operation under an authoritative SQLite lease.  The

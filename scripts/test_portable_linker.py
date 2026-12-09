@@ -1,3 +1,4 @@
+"""Fixture tests for the portable linker driver, clang-wild-linker.sh."""
 import os
 from pathlib import Path
 import subprocess

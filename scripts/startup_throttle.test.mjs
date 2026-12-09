@@ -1,3 +1,4 @@
+// Tests for the shared startup throttle.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SharedBandwidth } from './startup_throttle.mjs';

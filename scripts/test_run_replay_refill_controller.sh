@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Fixture tests for run_replay_refill_controller.sh.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)

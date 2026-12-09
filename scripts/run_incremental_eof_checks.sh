@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Incrementally attest exact EOF for completed native recordings while capture is active.
 set -euo pipefail
 
 # shellcheck source=scripts/lib/parity_common.sh

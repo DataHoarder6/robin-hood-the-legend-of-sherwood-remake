@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Install the pinned wasm-tools into an absent absolute destination.
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then

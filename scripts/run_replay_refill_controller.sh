@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Keep a digest-bound distributed replay pool supplied as conversion publishes new native artifacts.
 set -euo pipefail
 
 # Keep a digest-bound distributed replay pool supplied as conversion publishes

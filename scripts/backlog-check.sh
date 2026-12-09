@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Print the live git state of every docs/BACKLOG.md entry, and flag drift:
+# Print the live git state of every docs/BACKLOG.md entry.
+#
+# Flags drift:
 #   - a [FROZEN] session with no BACKLOG entry  -> FAIL (breaks the freeze rule)
 #   - a [FROZEN] session with a pending tool   -> FAIL (a restart replays it)
 #   - an entry whose expected worktree is gone -> WARN (may be archived)

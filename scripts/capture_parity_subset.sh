@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Re-record a chosen subset of parity replays with an explicit input seed per replay.
 set -euo pipefail
 
 # Re-record a chosen subset of parity replays with an explicit input seed per

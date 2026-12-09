@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Fixture tests for run_distributed_replay_worker.sh's claim and attest paths.
 set -euo pipefail
 
 workspace=$(realpath -e -- "${0%/*}/..")

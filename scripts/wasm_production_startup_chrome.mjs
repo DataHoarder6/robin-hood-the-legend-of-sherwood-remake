@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Run `pnpm --dir wasm-www build:site` first. This serves that unchanged production
+// Production startup benchmark: run `pnpm --dir wasm-www build:site` first.
+// This serves that unchanged production
 // shell and the actual /wasm/<hash> and /datadirs/... URL layout locally.
 // Example: node scripts/wasm_production_startup_chrome.mjs --pkg /tmp/pkg \
 //   --datadir /tmp/corpus --output /tmp/startup --mbit 16

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Normalize one drained parity corpus to native bitcode with durable per-trace evidence.
 set -euo pipefail
 
 # shellcheck source=scripts/lib/parity_common.sh

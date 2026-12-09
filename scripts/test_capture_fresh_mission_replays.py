@@ -1,3 +1,4 @@
+"""Fixture tests for capture_fresh_mission_replays.py's capture gates."""
 import json
 from pathlib import Path
 import tempfile

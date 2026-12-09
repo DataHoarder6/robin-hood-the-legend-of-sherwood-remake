@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Fixture tests for run_native_conversion_prepass.sh.
 set -euo pipefail
 
 repository=$(pwd)

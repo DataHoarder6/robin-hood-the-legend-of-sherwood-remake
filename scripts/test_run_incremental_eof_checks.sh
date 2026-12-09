@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Fixture tests for run_incremental_eof_checks.sh.
 set -euo pipefail
 
 workspace=$(pwd)

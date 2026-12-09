@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Assert the replay-admission wasm exports one non-shared, bounded memory.
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then

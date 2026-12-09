@@ -3,6 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["jsonpatch>=1.33,<2", "Pillow>=10"]
 # ///
+"""Fixture tests for profile_patch_tools.py's patch authoring helpers."""
 import unittest
 
 import jsonpatch

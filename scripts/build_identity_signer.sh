@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Build the isolated browser identity-signing wasm module.
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then

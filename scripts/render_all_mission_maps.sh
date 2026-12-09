@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Render every mission map from external game data.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."

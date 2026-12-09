@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Claim and attest independent replay records against one SQLite authority.
 set -euo pipefail
 
 # shellcheck source=scripts/lib/parity_common.sh
