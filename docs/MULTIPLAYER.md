@@ -201,11 +201,18 @@ used for ranking and does not authorize reclamation of that parked native seat.
 The server stamps every input for:
 
 ```text
-max(server_frame, origin_frame) + INPUT_DELAY_FRAMES
+max(server_frame, min(origin_frame, server_frame + STATE_HASH_INTERVAL)) + INPUT_DELAY_FRAMES
 ```
 
-`INPUT_DELAY_FRAMES` is currently 2 (about 80 ms at 25 Hz). Each mission keeps
-future inputs grouped by target frame. Commands within a frame execute in
+`origin_frame` is the sender's own frame, so it may lower-bound the target (a
+slightly-ahead client must not receive its own input in the past), but it is
+accepted only within one `STATE_HASH_INTERVAL` of the host cursor: a paced
+client predicts no further ahead, and a larger claim is clamped instead of
+scheduling the host's future. `INPUT_DELAY_FRAMES` is currently 2 (about 80 ms
+at 25 Hz). Each mission keeps future inputs grouped by target frame, bounded
+per authoring seat (128 distinct frames and 512 commands); a command over the
+bound is dropped with a warning, and a seat's queued commands are purged when
+its `DisconnectSeat` announcement applies. Commands within a frame execute in
 ascending player-seat order, preserving each player's own command order. The
 complete frame is ordered after merging network drains, and late-input edits
 restore that same order in the retained journal before reconstruction.

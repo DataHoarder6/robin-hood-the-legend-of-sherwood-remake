@@ -571,7 +571,9 @@ pub enum NetMsg {
     /// tagged with the sender's local frame at dispatch time.  The
     /// server uses `origin_frame` as a lower bound when assigning the
     /// shared target frame so a slightly-ahead client does not receive
-    /// its own input in the past on localhost.
+    /// its own input in the past on localhost. It clamps the value to
+    /// [`STATE_HASH_INTERVAL`] past the host cursor: a sender cannot
+    /// schedule the host's future beyond the prediction lead.
     Input {
         origin_frame: u32,
         command: PlayerCommand,
@@ -581,7 +583,8 @@ pub enum NetMsg {
     BroadcastInput {
         /// Server/host sim frame observed when this input was stamped.
         server_frame: u32,
-        /// Sender's local sim frame at dispatch time.
+        /// Sender's local sim frame at dispatch time, clamped to the host's
+        /// accepted window (`server_frame + STATE_HASH_INTERVAL`).
         origin_frame: u32,
         target_frame: u32,
         input: PlayerInput,
