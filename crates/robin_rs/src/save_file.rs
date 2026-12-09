@@ -2491,6 +2491,15 @@ mod tests {
                 serde_json::Value::Object(map) => {
                     map.remove("prevent_victory_in_combat");
                     map.remove("cooperative_campaign");
+                    // The cooperative-pause aggregate postdates version 97;
+                    // its fields must load through `#[serde(default)]`.
+                    map.remove("coop_pause_active");
+                    map.remove("coop_pause_frame");
+                    map.remove("coop_pause_decision_id");
+                    // Off-map reinforcement bookkeeping postdates version 97
+                    // as well; an old save has neither field.
+                    map.remove("offmap_entries");
+                    map.remove("offmap_budget");
                     // The purchased-perk fields did not exist in the versions
                     // below; they must load through `#[serde(default)]`.
                     map.remove("keep_moving_in_combat");

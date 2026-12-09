@@ -522,8 +522,10 @@ pub struct AiGlobalState {
     /// Non-gate reinforcement points, used when a summon has no door to pass.
     /// Populated at level load.
     ///
-    /// Both offmap fields were added after save version 96; a v96 document
-    /// predates off-map reinforcements and defaults to an empty budget.
+    /// Both offmap fields were added after save versions 96 and 97: a v96
+    /// or v97 document written before them must decode with no off-map
+    /// bookkeeping, defaulting to an empty budget.
+    /// `SAVE_FORMAT_VERSION` is not bumped for additive fields.
     #[serde(default)]
     pub offmap_entries: Vec<OffmapEntry>,
     /// Per-mission budget for bodies summoned from outside the map.

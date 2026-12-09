@@ -198,6 +198,57 @@ mod tests {
     }
 
     #[test]
+    fn browser_autosave_written_before_coop_pause_fields_still_decodes() {
+        use super::super::{decode_browser_blob, encode_browser_blob};
+        use serde_json::Value;
+
+        fn remove_coop_pause_fields(value: &mut Value) {
+            match value {
+                Value::Object(map) => {
+                    for field in [
+                        "coop_pause_active",
+                        "coop_pause_frame",
+                        "coop_pause_decision_id",
+                    ] {
+                        map.remove(field);
+                    }
+                    for child in map.values_mut() {
+                        remove_coop_pause_fields(child);
+                    }
+                }
+                Value::Array(values) => {
+                    for child in values {
+                        remove_coop_pause_fields(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Autosave slot 2 from the report was written before the
+        // cooperative-pause aggregate existed, so its JSON has none of the
+        // gate fields. Rebuild that payload from a current fixture.
+        let save = fixture();
+        let encoded = encode_browser_blob(&save).unwrap();
+        let mut document: Value = decode_browser_blob(&encoded).unwrap();
+        remove_coop_pause_fields(&mut document);
+        let legacy = encode_browser_blob(&document).unwrap();
+
+        let store = MemoryStore::default();
+        let filename = "Autosave_1795546495_0000";
+        store
+            .write(&slot_key("browser-save", filename), &legacy)
+            .unwrap();
+        let loaded = read_payload(&store, "browser-save", filename)
+            .expect("a pre-coop-pause autosave must still decode");
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::to_value(&save).unwrap(),
+            "the defaulted gate fields restore the unpaused gate"
+        );
+    }
+
+    #[test]
     fn browser_quick_save_rotation_preserves_the_previous_payload() {
         let save = fixture();
         let store = MemoryStore::default();

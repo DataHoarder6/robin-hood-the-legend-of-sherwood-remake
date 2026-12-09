@@ -41,8 +41,10 @@ pub(crate) struct SimulationGateState {
     /// joiners inherit it with the authoritative state. It is distinct from
     /// the local-only `manual_pause` presentation flag.
     ///
-    /// Added after save version 96: a v96 document predates the pause gate, so
-    /// the fields default to "no pause" instead of rejecting the save.
+    /// These three fields were added after save versions 96 and 97: a v96
+    /// or v97 document written before them must still decode, so each
+    /// defaults to the unpaused gate instead of rejecting the save.
+    /// `SAVE_FORMAT_VERSION` is not bumped for additive fields.
     #[serde(default)]
     coop_pause_active: bool,
     #[serde(default)]
