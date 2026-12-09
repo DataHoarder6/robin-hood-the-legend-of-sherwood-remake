@@ -2608,13 +2608,19 @@ class ScenarioRun:
         required += [f"action={action}"
                      for action in deployment.get("required_actions") or []]
         chosen = []
+        chosen_set = set()
+        covered = set()
         for requirement in required:
             kind, _, value = requirement.partition("=")
             key = f"{kind}:{value}"
+            if key in covered:
+                continue
             for candidate in candidates:
                 if key in (candidate.get("satisfies") or []) \
-                        and candidate["pc_id"] not in chosen:
+                        and candidate["pc_id"] not in chosen_set:
                     chosen.append(candidate["pc_id"])
+                    chosen_set.add(candidate["pc_id"])
+                    covered.update(candidate.get("satisfies") or [])
                     break
             else:
                 self.events.event("hq_team_requirement_unavailable", peer=host.name,
@@ -2624,8 +2630,9 @@ class ScenarioRun:
         for candidate in candidates:
             if len(chosen) >= quota:
                 break
-            if candidate["pc_id"] not in chosen:
+            if candidate["pc_id"] not in chosen_set:
                 chosen.append(candidate["pc_id"])
+                chosen_set.add(candidate["pc_id"])
         if not chosen:
             return
         self.post(host, "hq_unselect", "/command", "UnselectAllPcs",

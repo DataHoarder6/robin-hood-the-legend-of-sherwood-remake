@@ -2132,6 +2132,66 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         self.assertEqual(len(selected), 1)
         self.assertEqual(selected[0]["pc_ids"], [51, 64, 70])
 
+    def test_hq_team_composition_reuses_a_pc_covering_two_requirements(self):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {
+                "mission_idx": 22,
+                "committed": True,
+                "beam_mes": 2,
+                "required_characters": [0],
+                "required_actions": ["Tie"],
+                "team_requirements_met": False,
+                "candidates": [
+                    {"pc_id": 51, "profile_index": 0, "selected": False,
+                     "satisfies": ["character:0", "action:Tie"]},
+                    {"pc_id": 64, "profile_index": 3, "selected": False,
+                     "satisfies": []},
+                ],
+            },
+        }})
+        posts = []
+        run.post = mock.Mock(
+            side_effect=lambda peer, name, path, body, description:
+            posts.append((name, path, body)) or {"ok": True})
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        run.compose_hq_mission_team(host, 22)
+
+        self.assertEqual(posts, [
+            ("hq_unselect", "/command", "UnselectAllPcs"),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": 51, "append": True}}),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": 64, "append": True}}),
+        ])
+        self.assertNotIn("hq_team_requirement_unavailable",
+                         [call.args[0] for call in run.events.event.call_args_list])
+
+    def test_hq_team_composition_records_an_unavailable_requirement(self):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {
+                "mission_idx": 22,
+                "committed": False,
+                "beam_mes": 2,
+                "required_characters": [9],
+                "required_actions": [],
+                "team_requirements_met": False,
+                "candidates": [
+                    {"pc_id": 51, "profile_index": 0, "selected": False,
+                     "satisfies": []},
+                ],
+            },
+        }})
+        run.post = mock.Mock(return_value={"ok": True})
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_team_requirement_unavailable", names)
+
     def test_hq_team_composition_is_a_no_op_without_a_matching_surface(self):
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         host = types.SimpleNamespace(seat=0, name="host")
