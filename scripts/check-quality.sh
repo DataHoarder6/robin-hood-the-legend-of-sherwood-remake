@@ -269,6 +269,9 @@ case "$1" in
         cargo test --locked -p robin_rs --lib --no-default-features --features hardware-info hardware::tests::native_memory_query_reports_real_total -- --ignored --exact
         ;;
     tooling)
+        # The scripts index is generated from every header under scripts/, so
+        # any scripts change can stale it; the check is fast and fixture-free.
+        python3 scripts/generate_scripts_readme.py --check
         # Curated fixture-free tests: never discover arbitrary scripts that may
         # capture real game sessions or operate a deployed service. They run
         # concurrently, and a landing runs only the ones its diff can affect
@@ -291,6 +294,7 @@ case "$1" in
             'python3 -m unittest discover -s scripts -p test_triage_bug_bundle.py' \
             'python3 -m unittest discover -s scripts -p test_defect_ledger.py' \
             'python3 -m unittest discover -s scripts -p test_markdown_links.py' \
+            'python3 -m unittest discover -s scripts -p test_generate_scripts_readme.py' \
             'test -f scripts/validation/save_load_live_test.py' \
             'python3 -m unittest discover -s scripts/validation -p save_load_live_test.py' \
             'python3 -m unittest discover -s scripts/validation -p capture_live_test.py' \

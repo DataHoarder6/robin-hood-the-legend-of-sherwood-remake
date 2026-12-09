@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Format the Rust files this commit touches, with the toolchain the repository
-# pins in rust-toolchain.toml.
+# pins in rust-toolchain.toml, and keep the scripts index current.
 #
 # Whole-tree `scripts/check-quality.sh format` is a CI gate; a commit hook that
 # ran it would block on anyone else's unformatted file in a shared tree. This
@@ -9,6 +9,12 @@ set -euo pipefail
 
 repository=$(git rev-parse --show-toplevel)
 cd -- "$repository"
+
+# The scripts index is generated from each script's header; a commit that
+# touches scripts/ must not leave it stale.
+if git diff --cached --name-only --diff-filter=ACMR -- scripts/ | grep -q .; then
+    python3 scripts/generate_scripts_readme.py --check
+fi
 
 mapfile -t files < <(git diff --cached --name-only --diff-filter=ACMR -- '*.rs')
 (( ${#files[@]} == 0 )) && exit 0
