@@ -4,6 +4,7 @@
 //! manager's serialized save_directory remains wire-compatible metadata and
 //! cannot redirect an already-created store.
 use robin_engine::player_profile::{DifficultyLevel, PlayerProfileManager};
+use serde::Deserializer as _;
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_arch = "wasm32")]
@@ -118,14 +119,14 @@ mod tests {
             manager.active_index = Some(active_index);
             let mut native = vec![b' '; 8193];
             native.extend(serde_json::to_vec(&manager).unwrap());
-            let browser = serde_json::to_string(&BrowserProfileEnvelope {
-                schema_version: BROWSER_PROFILE_SCHEMA_VERSION,
+            let browser = serde_json::to_string(&ProfileArchiveEnvelope {
+                schema_version: PROFILE_ARCHIVE_SCHEMA_VERSION,
                 manager: &manager,
             })
             .unwrap();
             let native =
                 decode_native_archive(std::io::BufReader::new(native.as_slice()), "selected");
-            let browser = decode_browser_profile_archive(&browser, "selected");
+            let browser = decode_profile_archive(&browser, "selected");
             if active_index == 0 {
                 let native = native.unwrap();
                 let browser = browser.unwrap();
@@ -464,40 +465,107 @@ mod tests {
         let mut manager = PlayerProfileManager::new("legacy".into());
         manager.create_profile("Robin".into(), DifficultyLevel::Medium);
         manager.set_active(0);
-        let encoded = encode_browser_profile_archive(&manager).unwrap();
-        let legacy = serde_json::to_string(&BrowserProfileEnvelope {
-            schema_version: BROWSER_PROFILE_SCHEMA_VERSION,
+        let encoded = encode_profile_archive(&manager).unwrap();
+        let legacy = serde_json::to_string(&ProfileArchiveEnvelope {
+            schema_version: PROFILE_ARCHIVE_SCHEMA_VERSION,
             manager: manager.clone(),
         })
         .unwrap();
         assert_eq!(encoded, legacy);
-        let decoded = decode_browser_profile_archive(&encoded, "selected").unwrap();
+        let decoded = decode_profile_archive(&encoded, "selected").unwrap();
         assert_eq!(decoded.save_directory, "selected");
         assert_eq!(decoded.profiles[0].name, "Robin");
         let mut document: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         document["schema_version"] = 999.into();
-        assert!(decode_browser_profile_archive(&document.to_string(), "selected").is_err());
+        assert!(decode_profile_archive(&document.to_string(), "selected").is_err());
         document["schema_version"] = 1.into();
         document["manager"]["active_index"] = 99.into();
-        assert!(decode_browser_profile_archive(&document.to_string(), "selected").is_err());
+        assert!(decode_profile_archive(&document.to_string(), "selected").is_err());
         document["manager"]["active_index"] = 0.into();
         document["manager"]["profiles"][0]
             .as_object_mut()
             .unwrap()
             .remove("campaign_history");
-        assert!(decode_browser_profile_archive(&document.to_string(), "selected").is_err());
-        assert!(decode_browser_profile_archive("not JSON", "selected").is_err());
+        assert!(decode_profile_archive(&document.to_string(), "selected").is_err());
+        assert!(decode_profile_archive("not JSON", "selected").is_err());
         assert!(
-            decode_browser_profile_archive(&"x".repeat(BROWSER_PROFILE_BYTE_LIMIT + 1), "selected")
-                .is_err()
+            decode_profile_archive(
+                &"x".repeat(crate::persistence_input::PROFILE_ARCHIVE_BYTES + 1),
+                "selected"
+            )
+            .is_err()
         );
     }
-}
 
-#[cfg(any(test, target_arch = "wasm32"))]
-const BROWSER_PROFILE_SCHEMA_VERSION: u32 = 1;
-#[cfg(any(test, target_arch = "wasm32"))]
-const BROWSER_PROFILE_BYTE_LIMIT: usize = 4 * 1024 * 1024;
+    #[test]
+    fn native_profile_archive_is_bounded() {
+        let oversized = vec![b'x'; crate::persistence_input::PROFILE_ARCHIVE_BYTES + 1];
+        let error = decode_native_archive(oversized.as_slice(), "selected").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<ProfileArchiveError>()),
+            Some(ProfileArchiveError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn native_profile_archive_rejects_an_unknown_envelope_field() {
+        let mut manager = PlayerProfileManager::new("obsolete".into());
+        manager.create_profile("Robin".into(), DifficultyLevel::Medium);
+        manager.set_active(0);
+        let mut document: serde_json::Value =
+            serde_json::from_str(&encode_profile_archive(&manager).unwrap()).unwrap();
+        document["extra"] = true.into();
+        let error = decode_native_archive(document.to_string().as_bytes(), "selected").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn native_profile_archive_rejects_an_unsupported_schema() {
+        let mut manager = PlayerProfileManager::new("obsolete".into());
+        manager.create_profile("Robin".into(), DifficultyLevel::Medium);
+        manager.set_active(0);
+        let mut document: serde_json::Value =
+            serde_json::from_str(&encode_profile_archive(&manager).unwrap()).unwrap();
+        document["schema_version"] = 999.into();
+        let error = decode_native_archive(document.to_string().as_bytes(), "selected").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("unsupported"), "{error}");
+    }
+
+    #[test]
+    fn native_profile_publication_writes_the_shared_envelope() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_str().unwrap();
+        PlayerProfileStore::for_directory(root).load().unwrap();
+        let document: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.path().join("profiles.json")).unwrap())
+                .unwrap();
+        assert_eq!(document["schema_version"], serde_json::json!(1));
+        assert!(document["manager"].is_object());
+    }
+
+    #[test]
+    fn pre_envelope_profile_archive_still_loads() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_str().unwrap();
+        let mut manager = PlayerProfileManager::new("obsolete".into());
+        manager.create_profile("Robin".into(), DifficultyLevel::Medium);
+        manager.set_active(0);
+        manager.validate_archive().unwrap();
+        fs::write(
+            directory.path().join("profiles.json"),
+            serde_json::to_vec(&manager).unwrap(),
+        )
+        .unwrap();
+        let loaded = PlayerProfileStore::for_directory(root).load().unwrap();
+        assert_eq!(loaded.save_directory, root);
+        assert_eq!(loaded.profiles[0].name, "Robin");
+    }
+}
 
 /// The browser save directory is a label, not a path: the profile archive,
 /// key configs and saves live in page storage keyed by this string, and
@@ -505,57 +573,111 @@ const BROWSER_PROFILE_BYTE_LIMIT: usize = 4 * 1024 * 1024;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub const BROWSER_SAVE_DIRECTORY: &str = "browser-save";
 
-#[cfg(any(test, target_arch = "wasm32"))]
+/// Schema version of the one profile archive envelope, shared by both
+/// platforms.
+pub(crate) const PROFILE_ARCHIVE_SCHEMA_VERSION: u32 = 1;
+
+/// One envelope for the profile archive on every platform.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BrowserProfileEnvelope<T = PlayerProfileManager> {
+struct ProfileArchiveEnvelope<T = PlayerProfileManager> {
     schema_version: u32,
     manager: T,
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
-fn encode_browser_profile_archive(manager: &PlayerProfileManager) -> std::io::Result<String> {
+/// Why one profile archive was refused before it was trusted.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProfileArchiveError {
+    #[error("player-profile archive is {actual} bytes; limit is {limit}")]
+    TooLarge { actual: usize, limit: usize },
+    #[error("unsupported player-profile schema {version}; expected {expected}")]
+    UnsupportedSchema { version: u32, expected: u32 },
+    #[error("player-profile archive is malformed: {0}")]
+    Malformed(#[from] serde_json::Error),
+}
+
+impl From<ProfileArchiveError> for std::io::Error {
+    fn from(error: ProfileArchiveError) -> Self {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+    }
+}
+
+/// Encode the one archive document, refusing it before publication when it
+/// exceeds the shared limit.
+pub(crate) fn encode_profile_archive(manager: &PlayerProfileManager) -> std::io::Result<String> {
     manager
         .validate_archive()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let serialized = serde_json::to_string(&BrowserProfileEnvelope {
-        schema_version: BROWSER_PROFILE_SCHEMA_VERSION,
+    let serialized = serde_json::to_string(&ProfileArchiveEnvelope {
+        schema_version: PROFILE_ARCHIVE_SCHEMA_VERSION,
         manager,
     })
-    .map_err(std::io::Error::other)?;
-    if serialized.len() > BROWSER_PROFILE_BYTE_LIMIT {
-        return Err(std::io::Error::other(format!(
-            "browser player-profile archive is {} bytes; limit is {BROWSER_PROFILE_BYTE_LIMIT}",
-            serialized.len()
-        )));
+    .map_err(|error| std::io::Error::other(ProfileArchiveError::Malformed(error)))?;
+    if serialized.len() > crate::persistence_input::PROFILE_ARCHIVE_BYTES {
+        return Err(ProfileArchiveError::TooLarge {
+            actual: serialized.len(),
+            limit: crate::persistence_input::PROFILE_ARCHIVE_BYTES,
+        }
+        .into());
     }
     Ok(serialized)
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
-fn decode_browser_profile_archive(
+/// Whether the top-level document carries the envelope's `manager` field.
+///
+/// A bare manager is the pre-envelope document and reads as implicit schema 1;
+/// the shape is decided explicitly instead of by a failed parse.
+fn archive_has_manager_field(serialized: &str) -> Result<bool, serde_json::Error> {
+    struct ManagerProbe;
+
+    impl<'de> serde::de::Visitor<'de> for ManagerProbe {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a player-profile archive")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "manager" {
+                    return Ok(true);
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            Ok(false)
+        }
+    }
+
+    serde_json::Deserializer::from_str(serialized).deserialize_map(ManagerProbe)
+}
+
+/// Decode one archive document: the shared envelope, or the bare
+/// pre-envelope manager. Then validate it and bind the selected directory.
+pub(crate) fn decode_profile_archive(
     serialized: &str,
     directory: &str,
 ) -> std::io::Result<PlayerProfileManager> {
-    if serialized.len() > BROWSER_PROFILE_BYTE_LIMIT {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "browser player-profile archive is {} bytes; limit is {BROWSER_PROFILE_BYTE_LIMIT}",
-                serialized.len()
-            ),
-        ));
+    if serialized.len() > crate::persistence_input::PROFILE_ARCHIVE_BYTES {
+        return Err(ProfileArchiveError::TooLarge {
+            actual: serialized.len(),
+            limit: crate::persistence_input::PROFILE_ARCHIVE_BYTES,
+        }
+        .into());
     }
-    let envelope: BrowserProfileEnvelope = serde_json::from_str(serialized)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    if envelope.schema_version != BROWSER_PROFILE_SCHEMA_VERSION {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "unsupported browser player-profile schema {}; expected {BROWSER_PROFILE_SCHEMA_VERSION}",
-                envelope.schema_version
-            ),
-        ));
-    }
-    finish_loading_archive(envelope.manager, directory)
+    let manager =
+        if archive_has_manager_field(serialized).map_err(ProfileArchiveError::Malformed)? {
+            let envelope: ProfileArchiveEnvelope =
+                serde_json::from_str(serialized).map_err(ProfileArchiveError::Malformed)?;
+            if envelope.schema_version != PROFILE_ARCHIVE_SCHEMA_VERSION {
+                return Err(ProfileArchiveError::UnsupportedSchema {
+                    version: envelope.schema_version,
+                    expected: PROFILE_ARCHIVE_SCHEMA_VERSION,
+                }
+                .into());
+            }
+            envelope.manager
+        } else {
+            serde_json::from_str(serialized).map_err(ProfileArchiveError::Malformed)?
+        };
+    finish_loading_archive(manager, directory)
 }

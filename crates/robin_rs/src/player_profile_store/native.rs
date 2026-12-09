@@ -1,8 +1,9 @@
 //! Native profile archive: `profiles.json` inside the selected save directory;
 //! deleted profiles' save directories are renamed aside, never removed.
 
-use super::{PlayerProfileStore, finish_loading_archive};
+use super::{PlayerProfileStore, decode_profile_archive, encode_profile_archive};
 use robin_engine::player_profile::PlayerProfileManager;
+use std::io::Read as _;
 
 impl PlayerProfileStore {
     pub fn for_directory(directory: &str) -> Self {
@@ -46,10 +47,11 @@ impl PlayerProfileStore {
     pub(super) fn publish(&self, manager: &PlayerProfileManager) -> std::io::Result<()> {
         match self {
             Self::Native { directory } => {
-                manager
-                    .validate_archive()
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-                crate::desktop_persistence::write_json(&directory.join("profiles.json"), manager)
+                let serialized = encode_profile_archive(manager)?;
+                crate::desktop_persistence::write_bytes(
+                    &directory.join("profiles.json"),
+                    serialized.as_bytes(),
+                )
             }
             Self::Unavailable { .. } => unreachable!("directory checked authority"),
         }
@@ -110,13 +112,17 @@ pub(super) fn decode_native_archive(
     input: impl std::io::Read,
     directory: &str,
 ) -> std::io::Result<PlayerProfileManager> {
-    let manager = serde_json::from_reader(input).map_err(|error| {
+    // One byte over the limit is enough to refuse the archive, and the read
+    // never buffers more than that regardless of the file's real size.
+    let mut bytes = Vec::new();
+    input
+        .take(crate::persistence_input::PROFILE_ARCHIVE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let serialized = std::str::from_utf8(&bytes).map_err(|_| {
         std::io::Error::new(
-            error
-                .io_error_kind()
-                .unwrap_or(std::io::ErrorKind::InvalidData),
-            error,
+            std::io::ErrorKind::InvalidData,
+            "player-profile archive is not UTF-8",
         )
     })?;
-    finish_loading_archive(manager, directory)
+    decode_profile_archive(serialized, directory)
 }

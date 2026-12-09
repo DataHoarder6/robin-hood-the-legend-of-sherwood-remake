@@ -1,6 +1,6 @@
 //! Browser profile archive: one versioned envelope in page-global localStorage.
 
-use super::{PlayerProfileStore, decode_browser_profile_archive, encode_browser_profile_archive};
+use super::{PlayerProfileStore, decode_profile_archive, encode_profile_archive};
 use crate::blob_store::{BlobStore as _, BrowserLocalStorage};
 use robin_engine::player_profile::PlayerProfileManager;
 
@@ -29,7 +29,7 @@ impl PlayerProfileStore {
             Self::Browser { .. } => BrowserLocalStorage::open()
                 .and_then(|storage| storage.read_text(BROWSER_PROFILE_STORE_KEY))
                 .map_err(|error| error.into_io("read browser player profiles"))?
-                .map(|serialized| decode_browser_profile_archive(&serialized, directory))
+                .map(|serialized| decode_profile_archive(&serialized, directory))
                 .transpose(),
             Self::Unavailable { .. } => unreachable!("directory checked authority"),
         }
@@ -38,7 +38,7 @@ impl PlayerProfileStore {
     pub(super) fn publish(&self, manager: &PlayerProfileManager) -> std::io::Result<()> {
         match self {
             Self::Browser { .. } => {
-                let serialized = encode_browser_profile_archive(manager)?;
+                let serialized = encode_profile_archive(manager)?;
                 BrowserLocalStorage::open()
                     .and_then(|storage| storage.write_text(BROWSER_PROFILE_STORE_KEY, &serialized))
                     .map_err(|error| error.into_io("persist browser player profiles"))
@@ -61,8 +61,8 @@ impl PlayerProfileStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::BROWSER_PROFILE_BYTE_LIMIT;
     use super::*;
+    use crate::persistence_input::PROFILE_ARCHIVE_BYTES;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
@@ -101,13 +101,10 @@ mod tests {
                 .is_err()
         );
         assert!(
-            decode_browser_profile_archive(
-                &"x".repeat(BROWSER_PROFILE_BYTE_LIMIT + 1),
-                "browser-save"
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("limit")
+            decode_profile_archive(&"x".repeat(PROFILE_ARCHIVE_BYTES + 1), "browser-save")
+                .unwrap_err()
+                .to_string()
+                .contains("limit")
         );
         storage.remove(BROWSER_PROFILE_STORE_KEY).unwrap();
     }
@@ -164,7 +161,7 @@ mod tests {
         storage
             .write_text(
                 BROWSER_PROFILE_STORE_KEY,
-                &"x".repeat(BROWSER_PROFILE_BYTE_LIMIT + 1),
+                &"x".repeat(PROFILE_ARCHIVE_BYTES + 1),
             )
             .unwrap();
         let probe = crate::campaign_persistence::probe();
