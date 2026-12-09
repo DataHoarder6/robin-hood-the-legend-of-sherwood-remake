@@ -588,12 +588,13 @@ impl NetDrain<'_> {
                         .record();
                     }
                     PlayerCommand::DisconnectSeat { player_id } => {
-                        // The server ordered every broadcast from this seat
-                        // before this command, so nothing left for it may
-                        // apply after it leaves.
+                        // A leaving seat must not keep queued future commands:
+                        // the server ordered every broadcast from it before
+                        // this command, so none can arrive later. Late inputs
+                        // are not purged - they are past-frame commands the
+                        // seat legitimately authored while present, and the
+                        // rollback below still owes them to the journal.
                         self.network.discard_seat_inputs(*player_id);
-                        self.late_inputs
-                            .retain(|(_, input)| input.player_id != *player_id);
                         self.host.frontend.remote_cursors.forget(*player_id);
                         let name = self
                             .manager
@@ -2550,6 +2551,67 @@ mod tests {
                 .take_inputs(super::TimelineFrame::from_wire(current + 3))
                 .is_empty(),
             "the disconnected seat's later frame is gone"
+        );
+    }
+
+    #[test]
+    fn late_disconnect_keeps_that_seats_in_flight_late_input() {
+        use robin_engine::engine::SimulationFrameInput;
+
+        // A seat's late input arrives in the same batch as its (also late)
+        // DisconnectSeat. The input is a past-frame command the seat authored
+        // while present, so the rollback must still splice it: dropping it
+        // would diverge this client from one that received it a batch earlier.
+        let (mut host, mut manager, mut assets, incoming, _outgoing) = network_drain_fixture();
+        let late = PlayerInput::new(PlayerId(2), PlayerCommand::SetLockAlt(true));
+        let disconnect = PlayerInput::host(PlayerCommand::DisconnectSeat {
+            player_id: PlayerId(2),
+        });
+
+        // `expected` is a seat that applied both commands on their frames.
+        let mut expected = manager.engine.clone();
+        let mut rewind = RewindBuffer::new();
+        for frame in 0..3 {
+            rewind.begin_frame(frame, &manager.engine);
+            let input = SimulationFrameInput::default();
+            manager
+                .engine
+                .advance_frame(&assets, input.clone())
+                .unwrap();
+            rewind.end_frame_input(input);
+            let authoritative = match frame {
+                1 => SimulationFrameInput::new(vec![late.clone().into()]),
+                2 => SimulationFrameInput::new(vec![disconnect.clone().into()]),
+                _ => SimulationFrameInput::default(),
+            };
+            expected.advance_frame(&assets, authoritative).unwrap();
+        }
+
+        for (target_frame, input) in [(1, late), (2, disconnect)] {
+            incoming
+                .send(NetEvent::Input {
+                    server_frame: 2,
+                    origin_frame: target_frame,
+                    target_frame,
+                    input,
+                })
+                .unwrap();
+        }
+
+        let _drain = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            3,
+            &mut super::super::runtime::reconciliation::NetworkReconciliation::default(),
+            &mut assets,
+            &mut rewind,
+        )
+        .expect("late disconnect drain succeeds");
+
+        assert_eq!(
+            robin_engine::replay::state_hash(&manager.engine),
+            robin_engine::replay::state_hash(&expected),
+            "the in-flight late input of the disconnecting seat must still be spliced"
         );
     }
 
