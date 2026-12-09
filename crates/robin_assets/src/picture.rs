@@ -12,6 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::binary_reader::Reader;
+use crate::decode_budget::{DecodeFormat, decode_budget};
 use robin_data_io::sbfile::SbFile;
 
 // ---------------------------------------------------------------------------
@@ -633,24 +634,24 @@ impl Picture {
     }
 
     fn rgb565_layout(width: u16, height: u16) -> Result<(u16, usize)> {
+        let budget = decode_budget(
+            DecodeFormat::Rgb565,
+            usize::from(width),
+            usize::from(height),
+        )
+        .context("RGB565 picture dimensions")?;
         let pitch = width
             .checked_mul(2)
             .context("RGB565 row pitch exceeds u16")?;
-        let length = usize::from(pitch)
-            .checked_mul(usize::from(height))
-            .context("RGB565 pixel byte length exceeds address space")?;
-        Ok((pitch, length))
+        Ok((pitch, budget.bytes()))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn jxl_rgb565_layout(w: usize, h: usize) -> Result<(u16, u16, u16)> {
-        if w == 0 || h == 0 {
-            bail!("jxl: decoded image has zero dimensions");
-        }
+    fn jxl_rgb565_layout(w: usize, h: usize) -> Result<(u16, u16, u16, usize)> {
         let width = u16::try_from(w).context("jxl picture width exceeds u16")?;
         let height = u16::try_from(h).context("jxl picture height exceeds u16")?;
-        let (pitch, _) = Self::rgb565_layout(width, height)?;
-        Ok((width, height, pitch))
+        let (pitch, length) = Self::rgb565_layout(width, height)?;
+        Ok((width, height, pitch, length))
     }
 
     fn decode_sixteen_payload(
@@ -768,7 +769,7 @@ impl Picture {
             .context("jxl: decoder reported BasicInfo without basic info")?;
         let (w, h) = info.size;
         let extras = info.extra_channels.len();
-        let (width, height, pitch) = Self::jxl_rgb565_layout(w, h)?;
+        let (width, height, pitch, rgb565_bytes) = Self::jxl_rgb565_layout(w, h)?;
 
         // Maps are 3-channel by construction (see `transcode_sixteen_to_jxl`
         // in the converter — it feeds cjxl an RGB-only PNG). Anything with
@@ -798,11 +799,10 @@ impl Picture {
             "reading frame header",
         )?;
 
+        let rgb_budget =
+            decode_budget(DecodeFormat::Rgb8, w, h).context("jxl RGB buffer dimensions")?;
         let stride = w * 3;
-        let byte_length = stride
-            .checked_mul(h)
-            .context("jxl RGB buffer size overflow")?;
-        let mut rgb = vec![0u8; byte_length];
+        let mut rgb = vec![0u8; rgb_budget.bytes()];
         let mut output_bufs = vec![JxlOutputBuffer::new(&mut rgb, h, stride)];
         let mut runner = rayon_jxl_runner(parallel);
         let runner_ref = runner
@@ -823,8 +823,7 @@ impl Picture {
         // Collapse RGB888 → RGB565. Chunked writes into a preallocated
         // buffer — the per-pixel `Vec` growth path was a measurable slice
         // of map decode on wasm (single-threaded, no vectorizer at -Oz).
-        let pixel_count = w * h;
-        let mut data = vec![0u8; pixel_count * 2];
+        let mut data = vec![0u8; rgb565_bytes];
         let collapse_row = |dst_row: &mut [u8], src_row: &[u8]| {
             for (dst, src) in dst_row
                 .as_chunks_mut::<2>()
@@ -882,7 +881,7 @@ impl Picture {
             .context("jxl: decoder reported BasicInfo without basic info")?;
         let (w, h) = info.size;
         let has_alpha = !info.extra_channels.is_empty();
-        let (width, height, pitch) = Self::jxl_rgb565_layout(w, h)?;
+        let (width, height, pitch, _) = Self::jxl_rgb565_layout(w, h)?;
         if !has_alpha {
             bail!("jxl: keyed interface picture has no alpha channel");
         }
@@ -904,11 +903,10 @@ impl Picture {
             "reading frame header",
         )?;
 
+        let rgba_budget =
+            decode_budget(DecodeFormat::Rgba8, w, h).context("jxl RGBA buffer dimensions")?;
         let stride = w * 4;
-        let byte_length = stride
-            .checked_mul(h)
-            .context("jxl RGBA buffer size overflow")?;
-        let mut rgba = vec![0u8; byte_length];
+        let mut rgba = vec![0u8; rgba_budget.bytes()];
         let mut output_bufs = vec![JxlOutputBuffer::new(&mut rgba, h, stride)];
         jxl_process_expect(
             &mut dec,
@@ -951,6 +949,8 @@ impl Picture {
         let packing = SixteenPacking::from_u32(read_u32(file)?)?;
         let packed_size = read_u32(file)? as usize;
 
+        // Refuse an over-budget picture before its payload is read.
+        Self::rgb565_layout(x_size, y_size)?;
         let remaining = file.get_size().saturating_sub(file.tell());
         if packed_size as u64 > remaining {
             bail!("Sixteen packed payload exceeds remaining stream bytes");
@@ -1385,10 +1385,11 @@ mod tests {
 
     #[test]
     fn jxl_rgb565_layout_rejects_unrepresentable_dimensions() {
-        assert_eq!(Picture::jxl_rgb565_layout(2, 3).unwrap(), (2, 3, 4));
+        assert_eq!(Picture::jxl_rgb565_layout(2, 3).unwrap(), (2, 3, 4, 12));
+        // Exactly the shared decode limit: 16384 x 4096 = 64 Mi pixels.
         assert_eq!(
-            Picture::jxl_rgb565_layout(32_767, 65_535).unwrap(),
-            (32_767, 65_535, 65_534)
+            Picture::jxl_rgb565_layout(16_384, 4_096).unwrap(),
+            (16_384, 4_096, 32_768, 134_217_728)
         );
         for (width, height) in [
             (0, 1),
@@ -1396,6 +1397,8 @@ mod tests {
             (32_768, 1),
             (65_536, 1),
             (1, 65_536),
+            (16_384, 4_097),
+            (32_767, 65_535),
             (usize::MAX, usize::MAX),
         ] {
             assert!(
@@ -1403,6 +1406,31 @@ mod tests {
                 "{width}x{height} must not fit an RGB565 Picture"
             );
         }
+    }
+
+    #[test]
+    fn sixteen_dimensions_are_budgeted_before_the_payload_is_read() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&16_384u16.to_le_bytes());
+        bytes.extend_from_slice(&4_096u16.to_le_bytes());
+        bytes.extend_from_slice(&(SixteenPacking::None as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        // Exactly at the shared limit: the budget passes and the missing
+        // payload is what fails.
+        let error = format!(
+            "{:#}",
+            Picture::load_sixteen_from_bytes(&bytes).unwrap_err()
+        );
+        assert!(error.contains("expected 134217728 bytes"), "{error}");
+        // One row more is over the limit: the budget fails first, so the
+        // payload is never sized.
+        bytes[2..4].copy_from_slice(&4_097u16.to_le_bytes());
+        let error = format!(
+            "{:#}",
+            Picture::load_sixteen_from_bytes(&bytes).unwrap_err()
+        );
+        assert!(error.contains("decode budget"), "{error}");
+        assert!(error.contains("pixel decode limit"), "{error}");
     }
 
     #[test]
