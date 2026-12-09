@@ -712,6 +712,16 @@ mod tests {
     }
 
     #[test]
+    fn skipped_field_marker_is_pinned() {
+        let mut hasher = StableHasher::default();
+        hash_skipped_field(&mut hasher);
+        assert_eq!(
+            hasher.finish(),
+            xxhash_rust::xxh3::xxh3_64(&0x0044_4c46_5049_4b53_u64.to_le_bytes())
+        );
+    }
+
+    #[test]
     fn vec_length_prefix_disambiguates() {
         // [1, 23] and [12, 3] would otherwise hash to the same bytes
         // without a length prefix or per-element separator.

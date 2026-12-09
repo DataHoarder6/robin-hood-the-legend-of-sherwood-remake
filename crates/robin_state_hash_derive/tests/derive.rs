@@ -20,10 +20,21 @@ struct WithFloat {
 #[derive(StateHash, Serialize)]
 struct WithSerdeSkip {
     a: u32,
-    // Field exists solely to verify `#[serde(skip)]` is honored by StateHash;
-    // it's set with different values in the test but never read.
+    // Runtime-only for saves; `#[state_hash(skip)]` records that the value
+    // never participates in the hash either.
     #[allow(dead_code)]
     #[serde(skip)]
+    #[state_hash(skip)]
+    b: u32,
+    c: u32,
+}
+
+#[derive(StateHash, Serialize)]
+struct WithSerdeSkipHashed {
+    a: u32,
+    // Runtime-only for saves but hashed: the field steers a decision.
+    #[serde(skip)]
+    #[state_hash(include)]
     b: u32,
     c: u32,
 }
@@ -37,13 +48,31 @@ struct WithExplicitHashSkip {
 
 #[derive(StateHash, Serialize)]
 enum WithSkippedEnumFields {
-    Tuple(u32, #[serde(skip)] u32, u32),
+    Tuple(
+        u32,
+        #[serde(skip)]
+        #[state_hash(skip)]
+        u32,
+        u32,
+    ),
     Named {
         a: u32,
         #[serde(skip_serializing)]
+        #[state_hash(skip)]
         transient: u32,
         c: u32,
     },
+}
+
+#[derive(StateHash, Serialize)]
+enum WithIncludedEnumField {
+    Tuple(
+        u32,
+        #[serde(skip)]
+        #[state_hash(include)]
+        u32,
+        u32,
+    ),
 }
 
 #[derive(StateHash)]
@@ -119,7 +148,7 @@ fn float_fields_via_to_bits() {
 }
 
 #[test]
-fn serde_skip_excluded_from_hash() {
+fn serde_skip_with_hash_skip_stays_out_of_the_hash() {
     let a = WithSerdeSkip { a: 1, b: 99, c: 3 };
     let b = WithSerdeSkip { a: 1, b: 100, c: 3 };
     assert_eq!(
@@ -127,6 +156,28 @@ fn serde_skip_excluded_from_hash() {
         serde_json::to_value(&b).unwrap()
     );
     assert_eq!(compute(&a), compute(&b));
+}
+
+#[test]
+fn serde_skip_with_hash_include_participates_in_the_hash() {
+    let a = WithSerdeSkipHashed { a: 1, b: 99, c: 3 };
+    let b = WithSerdeSkipHashed { a: 1, b: 100, c: 3 };
+    assert_eq!(
+        serde_json::to_value(&a).unwrap(),
+        serde_json::to_value(&b).unwrap()
+    );
+    assert_ne!(compute(&a), compute(&b));
+}
+
+#[test]
+fn enum_included_field_participates_in_the_hash() {
+    let a = WithIncludedEnumField::Tuple(1, 10, 3);
+    let b = WithIncludedEnumField::Tuple(1, 20, 3);
+    assert_eq!(
+        serde_json::to_value(&a).unwrap(),
+        serde_json::to_value(&b).unwrap()
+    );
+    assert_ne!(compute(&a), compute(&b));
 }
 
 #[test]
