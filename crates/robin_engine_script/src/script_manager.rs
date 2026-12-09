@@ -40,6 +40,21 @@ pub enum ScriptError {
     /// The VM stopped abnormally during execution.
     #[error("VM stopped abnormally: {0:?}")]
     Vm(StopReason),
+    /// A symbol operand addresses memory outside the region its class
+    /// provides.
+    #[error("invalid symbol in class {class} at instruction {address}: {fault}")]
+    InvalidSymbol {
+        class: String,
+        address: usize,
+        fault: crate::interp::VmFault,
+    },
+    /// A class declares a storage size the VM cannot represent.
+    #[error("class {class} declares a negative {field}: {value}")]
+    InvalidClassLayout {
+        class: String,
+        field: &'static str,
+        value: i32,
+    },
 }
 
 // ───────────────────────── ScriptProgram ─────────────────────────
@@ -96,11 +111,22 @@ impl ScriptProgram {
     }
 
     /// Decode a parsed `.scb` file into a reusable `ScriptProgram`.
+    ///
+    /// Besides decoding, this rejects instructions whose symbol operands
+    /// address past the shared static area or the class heap, so malformed
+    /// bytecode fails at preparation instead of during a mission callback.
     pub fn from_scb(scb: ScbFile) -> Result<Self, ScriptError> {
         let programs = scb
             .classes
             .iter()
             .map(|class| {
+                let heap_bytes = usize::try_from(class.size_of_member_variables).map_err(|_| {
+                    ScriptError::InvalidClassLayout {
+                        class: class.class_name.clone(),
+                        field: "member storage size",
+                        value: class.size_of_member_variables,
+                    }
+                })?;
                 class
                     .quads
                     .iter()
@@ -122,6 +148,12 @@ impl ScriptProgram {
                                 index,
                             });
                         }
+                        crate::interp::validate_prepared_instruction(instruction, heap_bytes)
+                            .map_err(|fault| ScriptError::InvalidSymbol {
+                                class: class.class_name.clone(),
+                                address,
+                                fault,
+                            })?;
                         Ok(instruction)
                     })
                     .collect::<Result<Vec<_>, _>>()
@@ -534,6 +566,60 @@ mod preparation_tests {
             Err(ScriptError::UnknownNative {
                 address: 0,
                 index: u32::MAX,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn symbol_past_the_static_area_is_rejected_before_execution() {
+        // Static offset 4094 leaves only two bytes of the 4 KiB area.
+        let mut scb = program(&[vm::Opcode::Aff0IConstant as u8]);
+        scb.classes[0].quads[0].operands[..2].copy_from_slice(&0x0FFEu16.to_le_bytes());
+        assert!(matches!(
+            ScriptProgram::from_scb(scb),
+            Err(ScriptError::InvalidSymbol {
+                address: 0,
+                fault: crate::interp::VmFault::SymbolOutOfRange {
+                    symbol: 0x0FFE,
+                    region: "static",
+                    offset: 4094,
+                    region_len: 4096,
+                },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn symbol_past_the_class_heap_is_rejected_before_execution() {
+        let mut scb = program(&[vm::Opcode::Aff0IConstant as u8]);
+        scb.classes[0].size_of_member_variables = 4;
+        scb.classes[0].quads[0].operands[..2].copy_from_slice(&0x4004u16.to_le_bytes());
+        assert!(matches!(
+            ScriptProgram::from_scb(scb),
+            Err(ScriptError::InvalidSymbol {
+                address: 0,
+                fault: crate::interp::VmFault::SymbolOutOfRange {
+                    symbol: 0x4004,
+                    region: "heap",
+                    offset: 4,
+                    region_len: 4,
+                },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn negative_class_storage_is_rejected() {
+        let mut scb = program(&[0]);
+        scb.classes[0].size_of_member_variables = -4;
+        assert!(matches!(
+            ScriptProgram::from_scb(scb),
+            Err(ScriptError::InvalidClassLayout {
+                field: "member storage size",
+                value: -4,
                 ..
             })
         ));
