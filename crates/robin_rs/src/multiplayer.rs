@@ -11,7 +11,7 @@ mod clock;
 mod error;
 
 pub use clock::{ClockError, current_epoch_ms};
-pub use error::{MessageError, MultiplayerError, SharedError};
+pub use error::{MessageError, MultiplayerError, PeerLimit, SharedError};
 use robin_engine::multiplayer::NetChannels as EngineNetChannels;
 pub(crate) use robin_engine::multiplayer::{
     FrameCursor, InitialSnapshot, NetEvent, NetOutbound, STATE_HASH_INTERVAL,

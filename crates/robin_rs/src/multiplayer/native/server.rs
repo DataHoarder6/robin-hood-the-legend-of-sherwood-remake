@@ -148,7 +148,14 @@ async fn run_campaign_accept_loop(
             tracing::warn!("multiplayer: incoming connection with no active mission dispatch");
             continue;
         };
+        // Admission is bounded: one permit per live peer task, held for the
+        // whole connection. Waiting here is the backpressure; iroh's own
+        // connection backlog handles the rest.
+        let Ok(permit) = Arc::clone(&context.peer_tasks).acquire_owned().await else {
+            return;
+        };
         tokio::spawn(async move {
+            let _permit = permit;
             let cancelled = context.cancellation.load(Ordering::Acquire);
             if let Err(e) = handle_incoming_peer(Arc::clone(&context), incoming).await
                 && !cancelled
@@ -308,6 +315,9 @@ pub(super) struct ServerPeers {
     pub(super) readiness: ReadyBarrier,
     pub(super) transitions: SnapshotTransitions,
     pub(super) modals: robin_engine::multiplayer::ModalRecoveryState,
+    /// Per-seat inbound budgets, created with a seat claim and removed with
+    /// the generation that owns it.
+    pub(super) budgets: HashMap<u8, PeerBudget>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -396,6 +406,7 @@ impl ServerPeers {
             readiness: ReadyBarrier::default(),
             transitions: SnapshotTransitions::default(),
             modals: Default::default(),
+            budgets: HashMap::new(),
         }
     }
 
@@ -405,6 +416,7 @@ impl ServerPeers {
             readiness: ReadyBarrier::default(),
             transitions: SnapshotTransitions::default(),
             modals: Default::default(),
+            budgets: HashMap::new(),
         }
     }
 
@@ -452,7 +464,7 @@ pub(super) fn take_committed_snapshot_transition(
     peers: &mut ServerPeers,
 ) -> Option<(
     robin_engine::multiplayer::SnapshotTransitionId,
-    Vec<(u8, UnboundedSender<NetMsg>)>,
+    Vec<(u8, PeerWriter)>,
 )> {
     let id = peers.transitions.take_completed()?;
     let senders = peers.sessions.detach_all_writers_with_seats();
@@ -467,7 +479,7 @@ pub(super) fn commit_snapshot_transition(
     context: &ServerContext,
     committed: Option<(
         robin_engine::multiplayer::SnapshotTransitionId,
-        Vec<(u8, UnboundedSender<NetMsg>)>,
+        Vec<(u8, PeerWriter)>,
     )>,
 ) {
     let Some((id, senders)) = committed else {
@@ -489,12 +501,17 @@ pub(super) fn commit_snapshot_transition(
         senders: senders.clone(),
         written,
     });
-    for (_, sender) in &senders {
-        sender
-            .send(NetMsg::CommitSnapshotTransition { id })
-            .unwrap_or_else(|_| {
-                panic!("snapshot transition commit queue closed before peer delivery")
-            });
+    for (seat, writer) in &senders {
+        if writer
+            .try_send(NetMsg::CommitSnapshotTransition { id })
+            .is_err()
+        {
+            tracing::warn!(
+                seat,
+                "multiplayer: commit frame could not be queued to a detached writer"
+            );
+            notify_commit_frame_written(context, *seat);
+        }
     }
     context
         .incoming_tx
@@ -513,7 +530,7 @@ pub(super) fn commit_snapshot_transition(
 pub(super) struct CommitDrain {
     /// Detached writer queues held open so each peer can finish writing its
     /// commit frame. Released by the runtime after the bounded drain.
-    pub(super) senders: Vec<(u8, UnboundedSender<NetMsg>)>,
+    pub(super) senders: Vec<(u8, PeerWriter)>,
     /// One signal per seat, fired once its commit frame is on the wire (or the
     /// writer ends). `Notify` stores a permit, so a signal arriving before the
     /// runtime starts awaiting is still observed.
@@ -575,7 +592,7 @@ pub(super) fn elapsed_ms(context: &ServerContext) -> u64 {
 pub(super) fn maybe_begin_sim_locked(
     peers: &mut ServerPeers,
     now_ms: u64,
-) -> Result<Option<(u32, u64, Vec<UnboundedSender<NetMsg>>)>, MultiplayerError> {
+) -> Result<Option<(u32, u64, Vec<PeerWriter>)>, MultiplayerError> {
     if peers.transitions.pending().is_some() {
         return Ok(None);
     }
@@ -639,13 +656,60 @@ pub(super) struct ServerContext {
     pub(super) cancellation: Arc<AtomicBool>,
     pub(super) shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub(super) host_left: AtomicBool,
-    pub(super) connections: Mutex<std::collections::HashMap<u8, iroh::endpoint::Connection>>,
+    pub(super) connections: Mutex<std::collections::HashMap<u8, PeerConnection>>,
     /// Writers detached at commit, held open until every commit frame is
     /// written (or the bounded drain deadline fires) before endpoint close.
     pub(super) commit_drain: Mutex<Option<CommitDrain>>,
+    /// Bounds concurrent peer tasks (handshakes, connections and their
+    /// buffers) at [`MAX_CONCURRENT_PEER_TASKS`].
+    pub(super) peer_tasks: Arc<tokio::sync::Semaphore>,
     /// Monotonic anchor for barrier deadlines. Never serialized; deadlines
     /// stored in peer state are elapsed milliseconds from this instant.
     pub(super) started: std::time::Instant,
+}
+
+/// One admitted peer's live QUIC connection, stamped with the stream
+/// generation that owns it: an overflow reported by a stale queue must never
+/// close a successor's connection.
+pub(super) struct PeerConnection {
+    pub(super) generation: u64,
+    pub(super) connection: iroh::endpoint::Connection,
+}
+
+/// Evict one peer whose writer queue overflowed. The peer, never the host,
+/// pays for its own queue: only the reported generation's writer is detached,
+/// its connection is closed and its seat is published as left. It recovers
+/// through the snapshot reconnect; nothing here fails the session.
+pub(super) fn evict_peer(context: &ServerContext, error: &PeerSendError, reason: &'static str) {
+    let detached = {
+        let mut peers = context.peers.lock();
+        peers
+            .sessions
+            .detach_writer_if_generation(error.seat, error.generation)
+    };
+    // Drop the detached writer outside the lock: its queued frames hold byte
+    // permits, and releasing them must not run under peer state.
+    drop(detached);
+    {
+        let mut connections = context.connections.lock();
+        if let Some(connection) = connections.get(&error.seat)
+            && connection.generation == error.generation
+        {
+            connection
+                .connection
+                .close(CLOSE_PEER_OVERFLOW.into(), reason.as_bytes());
+            connections.remove(&error.seat);
+        }
+    }
+    tracing::warn!(
+        seat = error.seat,
+        generation = error.generation,
+        cause = ?error.cause,
+        %reason,
+        "multiplayer: evicted a peer whose writer queue overflowed"
+    );
+    publish_session_seats(context);
+    notify_commit_frame_written(context, error.seat);
 }
 
 pub(super) fn fail_server(context: &ServerContext, error: MultiplayerError) {
@@ -870,6 +934,7 @@ pub(super) fn start_server_inner(
         host_left: AtomicBool::new(false),
         connections: Mutex::new(std::collections::HashMap::new()),
         commit_drain: Mutex::new(None),
+        peer_tasks: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PEER_TASKS)),
         relay_url: Mutex::new(
             endpoint_addr
                 .relay_urls()
@@ -992,7 +1057,7 @@ pub(super) async fn run_mission_runtime(
     }
     if context.host_left.load(Ordering::Acquire) {
         for connection in context.connections.lock().values() {
-            connection.close(
+            connection.connection.close(
                 crate::multiplayer::client_session::HOST_LEFT_CLOSE_CODE.into(),
                 b"The host has left the game.",
             );
@@ -1057,14 +1122,14 @@ pub(super) fn finish_seat_connections(context: &ServerContext, seats: &[u8]) {
             return;
         }
         peers.readiness.begun.map(|(frame, start_epoch_ms)| {
-            let senders = seats
+            let writers = seats
                 .iter()
                 .filter_map(|seat| peers.sessions.sender(seat).cloned())
                 .collect::<Vec<_>>();
-            (frame, start_epoch_ms, senders)
+            (frame, start_epoch_ms, writers)
         })
     };
-    let Some((frame, start_epoch_ms, senders)) = cached_begin else {
+    let Some((frame, start_epoch_ms, writers)) = cached_begin else {
         retry_begin_sim(context);
         return;
     };
@@ -1095,8 +1160,8 @@ pub(super) fn finish_seat_connections(context: &ServerContext, seats: &[u8]) {
     } else {
         start_epoch_ms
     };
-    for sender in senders {
-        server_dispatch::queue_cached_begin(&sender, begin_frame, begin_start_epoch_ms);
+    for writer in writers {
+        server_dispatch::queue_cached_begin(context, &writer, begin_frame, begin_start_epoch_ms);
     }
 }
 
@@ -1262,10 +1327,13 @@ pub(super) async fn handle_incoming_peer(
     };
     let session_generation = seat_claim.generation;
     let assigned_seat = PlayerId(seat_claim.seat);
-    context
-        .connections
-        .lock()
-        .insert(assigned_seat.0, conn.clone());
+    context.connections.lock().insert(
+        assigned_seat.0,
+        PeerConnection {
+            generation: session_generation,
+            connection: conn.clone(),
+        },
+    );
 
     // Writer half: drain the peer's queue onto the stream.  Reader
     // half: every Input received gets stamped with the peer's
@@ -1276,9 +1344,10 @@ pub(super) async fn handle_incoming_peer(
     // either side ending tears the peer down.
     let result = {
         let writer = async {
-            while let Some(msg) = write_rx.recv().await {
-                let is_commit = matches!(&msg, NetMsg::CommitSnapshotTransition { .. });
-                write_frame(&mut send, &msg).await?;
+            while let Some(frame) = write_rx.recv().await {
+                let is_commit = matches!(&frame.msg, NetMsg::CommitSnapshotTransition { .. });
+                write_frame(&mut send, &frame.msg).await?;
+                drop(frame);
                 if is_commit {
                     notify_commit_frame_written(&context, assigned_seat.0);
                 }
@@ -1294,7 +1363,16 @@ pub(super) async fn handle_incoming_peer(
     // bounded drain: nothing more can be delivered on this connection.
     notify_commit_frame_written(&context, assigned_seat.0);
     release_peer_session(&context, assigned_seat, owner, session_generation);
-    conn.close(CLOSE_GRACEFUL.into(), b"session over");
+    let (close_code, close_reason): (u32, &[u8]) = match &result {
+        Err(MultiplayerError::PeerBudgetExceeded { .. }) => {
+            (CLOSE_PEER_BUDGET, b"peer inbound budget exceeded")
+        }
+        Err(MultiplayerError::PeerInputFrameCapExceeded { .. }) => {
+            (CLOSE_PEER_BUDGET, b"peer per-frame input cap exceeded")
+        }
+        _ => (CLOSE_GRACEFUL, b"session over"),
+    };
+    conn.close(close_code.into(), close_reason);
 
     result
 }
@@ -1305,7 +1383,7 @@ pub(super) fn prepare_peer_session(
     context: &ServerContext,
     owner: PeerOwner,
     nickname: &str,
-) -> Result<(SeatClaim, UnboundedReceiver<NetMsg>), MultiplayerError> {
+) -> Result<(SeatClaim, tokio::sync::mpsc::Receiver<QueuedFrame>), MultiplayerError> {
     // A connection that was in flight when shutdown retired this generation
     // must not claim a seat on a mission whose accept loop is already closed
     // to new admissions. Live generations are unaffected (H17 reconnect).
@@ -1316,7 +1394,7 @@ pub(super) fn prepare_peer_session(
     }
     let _authority = context.session_dispatch.lock();
     // Claim/reclaim a seat by authenticated owner, never by editable nickname.
-    let seat_claim = {
+    let (seat_claim, write_rx) = {
         let mut p = context.peers.lock();
         let returning_seat = p.sessions.owner_seat(owner);
         if let Some(transition) = p.transitions.pending()
@@ -1326,12 +1404,13 @@ pub(super) fn prepare_peer_session(
                 "host is changing missions; only pending participants may reconnect".into(),
             ));
         }
-        let (write_tx, write_rx) = unbounded_channel::<NetMsg>();
-        p.sessions
-            .claim_seat(owner, nickname, write_tx)
-            .map(|claim| (claim, write_rx))
+        let (write_tx, write_rx) =
+            tokio::sync::mpsc::channel::<QueuedFrame>(PEER_WRITER_QUEUE_FRAMES);
+        let claim = p.sessions.claim_seat(owner, nickname, write_tx)?;
+        p.budgets
+            .insert(claim.seat, PeerBudget::new(elapsed_ms(context)));
+        (claim, write_rx)
     };
-    let (seat_claim, write_rx) = seat_claim?;
     let assigned_seat_u8 = seat_claim.seat;
     let session_generation = seat_claim.generation;
     let assigned_seat = PlayerId(assigned_seat_u8);
@@ -1351,7 +1430,7 @@ pub(super) fn prepare_peer_session(
     let opening_result = (|| -> Result<(), MultiplayerError> {
         let mut p = context.peers.lock();
         {
-            let sender = p
+            let writer = p
                 .sessions
                 .sender(&assigned_seat_u8)
                 .cloned()
@@ -1360,8 +1439,8 @@ pub(super) fn prepare_peer_session(
                         format!("claimed peer {assigned_seat:?} has no writer for Welcome").into(),
                     )
                 })?;
-            sender
-                .send(NetMsg::Welcome {
+            writer
+                .try_send(NetMsg::Welcome {
                     your_seat: assigned_seat,
                     session_id: context.session_id,
                     mission_id: context.mission_id.clone(),
@@ -1387,8 +1466,8 @@ pub(super) fn prepare_peer_session(
                     bytes = bytes.len(),
                     "sending initial snapshot to peer"
                 );
-                sender
-                    .send(NetMsg::InitialSnapshot {
+                writer
+                    .try_send(NetMsg::InitialSnapshot {
                         frame,
                         engine_bytes: bytes,
                     })
@@ -1402,13 +1481,13 @@ pub(super) fn prepare_peer_session(
             // In particular, a scroll may open or close while this engine
             // snapshot remains frozen at the same frame.
             for message in p.modals.messages() {
-                sender
-                    .send(message)
+                writer
+                    .try_send(message)
                     .map_err(|_| writer_closed("writer queue closed before modal recovery"))?;
             }
             if let Some(transition) = p.transitions.pending() {
-                sender
-                    .send(NetMsg::PrepareSnapshotTransition {
+                writer
+                    .try_send(NetMsg::PrepareSnapshotTransition {
                         id: transition.id,
                         payload: transition.payload.clone(),
                     })
@@ -1440,8 +1519,8 @@ pub(super) fn prepare_peer_session(
                 } else {
                     start_epoch_ms
                 };
-                sender
-                    .send(NetMsg::BeginSim {
+                writer
+                    .try_send(NetMsg::BeginSim {
                         frame: begin_frame,
                         start_epoch_ms: begin_start_epoch_ms,
                     })
@@ -1454,6 +1533,7 @@ pub(super) fn prepare_peer_session(
         let mut p = context.peers.lock();
         p.sessions
             .release_seat_if_owner(assigned_seat_u8, owner, session_generation);
+        p.budgets.remove(&assigned_seat_u8);
         return Err(error);
     }
 
@@ -1479,6 +1559,7 @@ pub(super) fn release_peer_session(
             .sessions
             .release_seat_if_owner(assigned_seat_u8, owner, session_generation);
         if release.is_some() {
+            p.budgets.remove(&assigned_seat_u8);
             retain_transition_peer_for_reconnect(&mut p, assigned_seat_u8);
         }
         release
@@ -1487,6 +1568,15 @@ pub(super) fn release_peer_session(
     let Some(was_sim_connected) = release else {
         return;
     };
+    {
+        let mut connections = context.connections.lock();
+        if connections
+            .get(&assigned_seat_u8)
+            .is_some_and(|connection| connection.generation == session_generation)
+        {
+            connections.remove(&assigned_seat_u8);
+        }
+    }
     // The seat left this session's simulation: no shared page may await it.
     publish_session_seats(context);
     if was_sim_connected && !context.cancellation.load(Ordering::Acquire) {
@@ -1724,29 +1814,33 @@ pub(super) async fn run_server_peer_reader(
     recv: &mut RecvStream,
 ) -> Result<PeerReaderExit, MultiplayerError> {
     loop {
-        let message = match read_frame(recv, InboundFramePolicy::ClientToServer).await {
-            Ok(Some(message)) => message,
-            ended => {
-                // A half-close/read error must not cancel a terminal write
-                // already queued by the host while this read was suspended.
-                let _authority = context.session_dispatch.lock();
-                if let Some(exit) = peer_reader_dispatch_result(
-                    context
-                        .peers
-                        .lock()
-                        .sessions
-                        .authorize_session(seat, session_generation),
-                )? {
-                    return Ok(exit);
+        let (message, wire_bytes) =
+            match super::framing::read_frame_with_len(recv, InboundFramePolicy::ClientToServer)
+                .await
+            {
+                Ok(Some(frame)) => frame,
+                ended => {
+                    // A half-close/read error must not cancel a terminal write
+                    // already queued by the host while this read was suspended.
+                    let _authority = context.session_dispatch.lock();
+                    if let Some(exit) = peer_reader_dispatch_result(
+                        context
+                            .peers
+                            .lock()
+                            .sessions
+                            .authorize_session(seat, session_generation),
+                    )? {
+                        return Ok(exit);
+                    }
+                    return ended.map(|_| PeerReaderExit::Closed);
                 }
-                return ended.map(|_| PeerReaderExit::Closed);
-            }
-        };
+            };
         if let Some(exit) = peer_reader_dispatch_result(dispatch_server_peer_message(
             context,
             seat,
             session_generation,
             message,
+            wire_bytes,
         ))? {
             return Ok(exit);
         }
@@ -1761,13 +1855,23 @@ pub(super) fn dispatch_server_peer_message(
     seat: PlayerId,
     session_generation: u64,
     message: NetMsg,
+    wire_bytes: usize,
 ) -> Result<(), PeerDispatchFailure> {
     let _authority = context.session_dispatch.lock();
-    context
-        .peers
-        .lock()
-        .sessions
-        .authorize_session(seat, session_generation)?;
+    {
+        let mut peers = context.peers.lock();
+        peers.sessions.authorize_session(seat, session_generation)?;
+        let budget = peers.budgets.get_mut(&seat.0).ok_or_else(|| {
+            PeerDispatchFailure::Protocol(MultiplayerError::LocalState(
+                format!("admitted peer {seat:?} has no inbound budget").into(),
+            ))
+        })?;
+        budget
+            .charge(elapsed_ms(context), wire_bytes as u64)
+            .map_err(|limit| {
+                PeerDispatchFailure::Protocol(MultiplayerError::PeerBudgetExceeded { seat, limit })
+            })?;
+    }
     apply_authenticated_peer_message(context, seat, session_generation, message)
         .map_err(PeerDispatchFailure::Protocol)
 }
@@ -1813,6 +1917,20 @@ pub(super) fn apply_authenticated_peer_message(
             let now = context.frame_cursor.load(Ordering::Relaxed);
             let (scheduled_origin, target) =
                 super::server_dispatch::schedule_input(now, origin_frame);
+            {
+                let mut peers = context.peers.lock();
+                let budget = peers.budgets.get_mut(&seat.0).ok_or_else(|| {
+                    MultiplayerError::LocalState(
+                        format!("admitted peer {seat:?} has no inbound budget").into(),
+                    )
+                })?;
+                budget.charge_input(target).map_err(|_| {
+                    MultiplayerError::PeerInputFrameCapExceeded {
+                        seat,
+                        frame: target,
+                    }
+                })?;
+            }
             if scheduled_origin != origin_frame {
                 tracing::debug!(
                     ?seat,

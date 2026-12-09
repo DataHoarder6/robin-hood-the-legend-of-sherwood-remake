@@ -2,13 +2,16 @@
 //!
 //! A writer may detach while its generation still owns the seat. Only a
 //! matching owner/generation may release that seat into a reconnect reservation.
+use super::peer_limits::PeerWriter;
 use super::server_protocol::ReadyFrameError;
 use super::{
     HostSessionContinuation, InactivePeerSession, MultiplayerError, NetMsg, PeerDispatchFailure,
     PeerOwner, PlayerId, SeatClaim, SeatClaimKind,
 };
 use std::collections::{HashMap, HashSet};
-use tokio::sync::mpsc::UnboundedSender;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tokio::sync::mpsc::Sender;
 
 /// Runtime authority cannot be restored from diagnostic serialization.
 #[derive(serde::Serialize)]
@@ -40,7 +43,7 @@ robin_util::deny_deserialize!(
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ServerSeat {
     #[serde(skip)]
-    sender: Option<UnboundedSender<NetMsg>>,
+    sender: Option<PeerWriter>,
     nickname: String,
     owner: PeerOwner,
     claim_kind: SeatClaimKind,
@@ -85,11 +88,11 @@ impl PeerSessions {
         Ok(())
     }
 
-    pub(super) fn sender(&self, seat: &u8) -> Option<&UnboundedSender<NetMsg>> {
+    pub(super) fn sender(&self, seat: &u8) -> Option<&PeerWriter> {
         self.seats.get(seat)?.sender.as_ref()
     }
 
-    pub(super) fn senders(&self) -> impl Iterator<Item = (&u8, &UnboundedSender<NetMsg>)> {
+    pub(super) fn senders(&self) -> impl Iterator<Item = (&u8, &PeerWriter)> {
         self.seats
             .iter()
             .filter_map(|(seat, session)| session.sender.as_ref().map(|sender| (seat, sender)))
@@ -98,13 +101,26 @@ impl PeerSessions {
     /// Host-directed reconnect invalidates new reader effects while returning
     /// the old FIFO writer for draining. Ownership and readiness remain until
     /// generation-matched release or replacement.
-    pub(super) fn detach_writer(&mut self, seat: &u8) -> Option<UnboundedSender<NetMsg>> {
+    pub(super) fn detach_writer(&mut self, seat: &u8) -> Option<PeerWriter> {
         self.seats.get_mut(seat)?.sender.take()
+    }
+
+    /// Detach only the writer of `generation`: an overflow reported by a stale
+    /// queue must never take a successor's writer.
+    pub(super) fn detach_writer_if_generation(
+        &mut self,
+        seat: u8,
+        generation: u64,
+    ) -> Option<PeerWriter> {
+        let session = self.seats.get_mut(&seat)?;
+        (session.generation == generation)
+            .then(|| session.sender.take())
+            .flatten()
     }
 
     /// Snapshot commit detaches every writer without dropping authenticated
     /// ownership needed to publish the replacement mission's continuation.
-    pub(super) fn detach_all_writers(&mut self) -> Vec<UnboundedSender<NetMsg>> {
+    pub(super) fn detach_all_writers(&mut self) -> Vec<PeerWriter> {
         self.seats
             .values_mut()
             .filter_map(|session| session.sender.take())
@@ -113,7 +129,7 @@ impl PeerSessions {
 
     /// Snapshot commit detaches every writer together with its seat so the
     /// host can track commit-frame delivery per participant.
-    pub(super) fn detach_all_writers_with_seats(&mut self) -> Vec<(u8, UnboundedSender<NetMsg>)> {
+    pub(super) fn detach_all_writers_with_seats(&mut self) -> Vec<(u8, PeerWriter)> {
         self.seats
             .iter_mut()
             .filter_map(|(seat, session)| session.sender.take().map(|sender| (*seat, sender)))
@@ -341,7 +357,7 @@ impl PeerSessions {
         &mut self,
         owner: PeerOwner,
         nickname: &str,
-        sender: UnboundedSender<NetMsg>,
+        tx: Sender<super::peer_limits::QueuedFrame>,
     ) -> Result<SeatClaim, MultiplayerError> {
         // Prepare all fallible counters before consuming a retained reservation
         // or advancing allocation. Failed claims must leave ownership intact.
@@ -389,7 +405,12 @@ impl PeerSessions {
         self.seats.insert(
             seat,
             ServerSeat {
-                sender: Some(sender),
+                sender: Some(PeerWriter::new(
+                    seat,
+                    generation,
+                    tx,
+                    Arc::new(Semaphore::new(super::peer_limits::PEER_WRITER_QUEUE_BYTES)),
+                )),
                 nickname: nickname.to_owned(),
                 owner,
                 claim_kind: kind,
@@ -449,10 +470,15 @@ impl PeerSessions {
 
 #[cfg(test)]
 mod tests {
+    use super::super::peer_limits::{PEER_WRITER_QUEUE_FRAMES, QueuedFrame};
     use super::super::{ServerPeers, maybe_begin_sim_locked};
     use super::*;
-    use tokio::sync::mpsc::unbounded_channel;
-    fn claim_test_seat(peers: &mut ServerPeers, seat: u8, sender: UnboundedSender<NetMsg>) {
+    use tokio::sync::mpsc::{Receiver as FrameReceiver, Sender as FrameSender, channel};
+    fn test_writer() -> (FrameSender<QueuedFrame>, FrameReceiver<QueuedFrame>) {
+        channel(PEER_WRITER_QUEUE_FRAMES)
+    }
+    fn claim_test_seat(peers: &mut ServerPeers, seat: u8) {
+        let (sender, _receiver) = test_writer();
         let claim = peers
             .sessions
             .claim_seat(PeerOwner::Native([seat; 32]), "test peer", sender)
@@ -464,13 +490,13 @@ mod tests {
     fn stale_admission_and_readiness_cannot_mutate_a_replacement_session() {
         let mut sessions = PeerSessions::new(2);
         let owner = PeerOwner::Native([7; 32]);
-        let (sender, _receiver) = unbounded_channel();
+        let (sender, _receiver) = test_writer();
         let first = sessions.claim_seat(owner, "first", sender).unwrap();
         sessions.record_snapshot_sent(first.seat, 10);
         sessions
             .record_ready(first.seat, first.generation, 10, None)
             .unwrap();
-        let (sender, _replacement_receiver) = unbounded_channel();
+        let (sender, _replacement_receiver) = test_writer();
         let replacement = sessions.claim_seat(owner, "replacement", sender).unwrap();
 
         assert!(matches!(
@@ -526,7 +552,7 @@ mod tests {
         let mut claims = Vec::new();
         let mut receivers = Vec::new();
         for byte in 1..=3 {
-            let (sender, receiver) = unbounded_channel();
+            let (sender, receiver) = test_writer();
             receivers.push(receiver);
             claims.push(
                 sessions
@@ -552,7 +578,7 @@ mod tests {
     fn session_diagnostics_cannot_restore_live_or_reserved_authority() {
         let mut sessions = PeerSessions::new(2);
         let owner = PeerOwner::Browser([7; 32]);
-        let (sender, _receiver) = unbounded_channel();
+        let (sender, _receiver) = test_writer();
         let claim = sessions.claim_seat(owner, "peer", sender).unwrap();
         for release in [false, true] {
             if release {
@@ -577,8 +603,7 @@ mod tests {
         use super::super::server_protocol::ReadyDecision;
         let mut peers = ServerPeers::new(3);
         for seat in [1, 2] {
-            let (sender, _receiver) = unbounded_channel();
-            claim_test_seat(&mut peers, seat, sender);
+            claim_test_seat(&mut peers, seat);
             peers.sessions.connect_sim_seat(seat);
         }
         let generation = *peers.sessions.generation(&1).unwrap();
@@ -620,7 +645,7 @@ mod tests {
     fn registry_detachment_and_replacement_preserve_ownership_but_reset_readiness() {
         let mut peers = ServerPeers::new(2);
         let owner = PeerOwner::Native([7; 32]);
-        let (sender, _receiver) = unbounded_channel();
+        let (sender, _receiver) = test_writer();
         let first = peers.sessions.claim_seat(owner, "first", sender).unwrap();
         peers.sessions.connect_sim_seat(first.seat);
         peers
@@ -634,7 +659,7 @@ mod tests {
         assert_eq!(peers.sessions.owner_seats().get(&owner), Some(&first.seat));
         assert!(maybe_begin_sim_locked(&mut peers, 0).unwrap().is_none());
 
-        let (sender, _replacement_receiver) = unbounded_channel();
+        let (sender, _replacement_receiver) = test_writer();
         let replacement = peers
             .sessions
             .claim_seat(owner, "replacement", sender)
@@ -682,7 +707,7 @@ mod tests {
         );
         assert!(peers.sessions.seats.is_empty());
         assert_eq!(peers.sessions.owner_seats().get(&owner), Some(&first.seat));
-        let (sender, _reconnect_receiver) = unbounded_channel();
+        let (sender, _reconnect_receiver) = test_writer();
         let reconnect = peers
             .sessions
             .claim_seat(owner, "reconnect", sender)
@@ -698,8 +723,7 @@ mod tests {
         let mut peers = ServerPeers::new(3);
         peers.readiness.host_frame = Some(12);
         for seat in [1, 2] {
-            let (sender, _receiver) = unbounded_channel();
-            claim_test_seat(&mut peers, seat, sender);
+            claim_test_seat(&mut peers, seat);
             peers.sessions.record_snapshot_sent(seat, 12);
             peers
                 .sessions
@@ -731,7 +755,7 @@ mod tests {
     #[test]
     fn ready_frame_beyond_the_sent_snapshot_is_refused_and_leaves_readiness_unset() {
         let mut sessions = PeerSessions::new(2);
-        let (sender, _receiver) = unbounded_channel();
+        let (sender, _receiver) = test_writer();
         let claim = sessions
             .claim_seat(PeerOwner::Native([1; 32]), "peer", sender)
             .unwrap();
@@ -754,7 +778,7 @@ mod tests {
     #[test]
     fn ready_frame_above_the_host_ceiling_is_refused_until_the_barrier_releases() {
         let mut sessions = PeerSessions::new(2);
-        let (sender, _receiver) = unbounded_channel();
+        let (sender, _receiver) = test_writer();
         let claim = sessions
             .claim_seat(PeerOwner::Native([2; 32]), "peer", sender)
             .unwrap();
@@ -777,7 +801,7 @@ mod tests {
     #[test]
     fn ready_frame_before_any_snapshot_is_refused() {
         let mut sessions = PeerSessions::new(2);
-        let (sender, _receiver) = unbounded_channel();
+        let (sender, _receiver) = test_writer();
         let claim = sessions
             .claim_seat(PeerOwner::Native([3; 32]), "peer", sender)
             .unwrap();
@@ -804,7 +828,7 @@ mod tests {
                 .to_string()
                 .contains("has no active authenticated session")
         );
-        let (sender, _receiver) = unbounded_channel();
+        let (sender, _receiver) = test_writer();
         claim_test_seat(&mut peers, 1, sender);
         peers.sessions.record_snapshot_sent(1, 20);
         peers.sessions.record_ready(1, 1, 20, None).unwrap();
@@ -831,7 +855,7 @@ mod tests {
         for release in [false, true] {
             let mut peers = ServerPeers::new(3);
             let owner = PeerOwner::Native([7; 32]);
-            let (sender, _receiver) = unbounded_channel();
+            let (sender, _receiver) = test_writer();
             let first = peers.sessions.claim_seat(owner, "first", sender).unwrap();
             if release {
                 assert_eq!(
@@ -845,7 +869,7 @@ mod tests {
             let next_seat = peers.sessions.next_seat;
             peers.sessions.next_session_generation = u64::MAX;
             for candidate in [owner, PeerOwner::Native([8; 32])] {
-                let (sender, _receiver) = unbounded_channel();
+                let (sender, _receiver) = test_writer();
                 assert!(
                     peers
                         .sessions
@@ -868,8 +892,7 @@ mod tests {
     #[test]
     fn registry_serialization_cannot_restore_a_writer() {
         let mut peers = ServerPeers::new(2);
-        let (sender, _receiver) = unbounded_channel();
-        claim_test_seat(&mut peers, 1, sender);
+        claim_test_seat(&mut peers, 1);
         let encoded = serde_json::to_string(&peers.sessions.seats[&1]).unwrap();
         let decoded: ServerSeat = serde_json::from_str(&encoded).unwrap();
         assert!(decoded.sender.is_none());

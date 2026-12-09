@@ -171,6 +171,17 @@ pub(super) async fn read_frame(
     recv: &mut iroh::endpoint::RecvStream,
     policy: InboundFramePolicy,
 ) -> Result<Option<NetMsg>, MultiplayerError> {
+    Ok(read_frame_with_len(recv, policy)
+        .await?
+        .map(|(message, _)| message))
+}
+
+/// Read one frame and report the wire bytes its header and body declared, so
+/// per-seat budgets charge what the sender actually spent.
+pub(super) async fn read_frame_with_len(
+    recv: &mut iroh::endpoint::RecvStream,
+    policy: InboundFramePolicy,
+) -> Result<Option<(NetMsg, usize)>, MultiplayerError> {
     let mut header = [0u8; 5];
     match recv.read_exact(&mut header).await {
         Ok(()) => {}
@@ -182,7 +193,10 @@ pub(super) async fn read_frame(
     recv.read_exact(&mut buf)
         .await
         .map_err(|e| MultiplayerError::transport("read frame body", e))?;
-    Ok(Some(super::client_protocol::decode_body(class, &buf)?))
+    Ok(Some((
+        super::client_protocol::decode_body(class, &buf)?,
+        header.len() + len,
+    )))
 }
 
 #[cfg(test)]

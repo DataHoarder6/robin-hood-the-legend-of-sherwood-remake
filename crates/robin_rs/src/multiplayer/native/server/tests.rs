@@ -18,6 +18,13 @@ use tokio::sync::mpsc::unbounded_channel;
 
 // No socket/runtime is needed: tests drive the exact synchronous dispatcher
 // called by run_server_peer_reader after bounded frame decoding.
+fn writer_pair() -> (
+    tokio::sync::mpsc::Sender<super::super::peer_limits::QueuedFrame>,
+    tokio::sync::mpsc::Receiver<super::super::peer_limits::QueuedFrame>,
+) {
+    tokio::sync::mpsc::channel(super::super::peer_limits::PEER_WRITER_QUEUE_FRAMES)
+}
+
 fn dispatch_test_context() -> (super::ServerContext, Receiver<NetEvent>) {
     let campaign = super::MultiplayerCampaignSession::default();
     let (incoming_tx, incoming_rx) = channel();
@@ -26,6 +33,9 @@ fn dispatch_test_context() -> (super::ServerContext, Receiver<NetEvent>) {
         host_left: super::AtomicBool::new(false),
         connections: super::Mutex::new(std::collections::HashMap::new()),
         commit_drain: super::Mutex::new(None),
+        peer_tasks: Arc::new(tokio::sync::Semaphore::new(
+            super::super::peer_limits::MAX_CONCURRENT_PEER_TASKS,
+        )),
         _campaign_lease: campaign.reserve_server().unwrap(),
         campaign: Arc::clone(campaign.state()),
         session_dispatch: super::Mutex::new(()),
@@ -61,7 +71,7 @@ fn multiplayer_relay_preserves_each_players_order_for_every_peer() {
         let mut claims = Vec::new();
         let mut receivers = Vec::new();
         for peer in 1..players {
-            let (sender, receiver) = unbounded_channel();
+            let (sender, receiver) = writer_pair();
             let mut peers = context.peers.lock();
             let claim = peers
                 .sessions
@@ -88,6 +98,7 @@ fn multiplayer_relay_preserves_each_players_order_for_every_peer() {
                         origin_frame: 10,
                         command: PlayerCommand::SetLockAlt(value),
                     },
+                    0,
                 )
                 .unwrap();
             }
@@ -109,12 +120,12 @@ fn multiplayer_relay_preserves_each_players_order_for_every_peer() {
         assert_eq!(host_inputs.len(), 2 * usize::from(players - 1));
         for receiver in &mut receivers {
             let mut forwarded = Vec::new();
-            while let Ok(message) = receiver.try_recv() {
+            while let Ok(frame) = receiver.try_recv() {
                 let NetEvent::Input {
                     target_frame,
                     input,
                     ..
-                } = crate::multiplayer::client_gameplay::decode(message).unwrap()
+                } = crate::multiplayer::client_gameplay::decode(frame.msg).unwrap()
                 else {
                     panic!("expected forwarded input")
                 };
@@ -171,14 +182,14 @@ fn stale_peer_dispatch_rejects_every_effect_before_touching_successor_state() {
     for invalidation in ["replacement", "detachment", "release"] {
         let (context, events) = dispatch_test_context();
         let owner = PeerOwner::Native([1; 32]);
-        let (sender, mut old_wire) = unbounded_channel();
+        let (sender, mut old_wire) = writer_pair();
         let first = context
             .peers
             .lock()
             .sessions
             .claim_seat(owner, "first", sender)
             .unwrap();
-        let (replacement_sender, mut replacement_wire) = unbounded_channel();
+        let (replacement_sender, mut replacement_wire) = writer_pair();
         {
             let mut peers = context.peers.lock();
             match invalidation {
@@ -251,6 +262,7 @@ fn stale_peer_dispatch_rejects_every_effect_before_touching_successor_state() {
                 PlayerId(first.seat),
                 first.generation,
                 message,
+                0,
             )
             .unwrap_err();
             assert!(
@@ -292,7 +304,7 @@ fn stale_peer_dispatch_rejects_every_effect_before_touching_successor_state() {
 #[test]
 fn current_peer_dispatch_publishes_input_and_ready_but_old_generation_cannot() {
     let (context, events) = dispatch_test_context();
-    let (sender, mut wire) = unbounded_channel();
+    let (sender, mut wire) = writer_pair();
     let claim = {
         let mut peers = context.peers.lock();
         let claim = peers
@@ -309,6 +321,7 @@ fn current_peer_dispatch_publishes_input_and_ready_but_old_generation_cannot() {
         PlayerId(claim.seat),
         claim.generation,
         super::NetMsg::ReadyToSim { frame: 10 },
+        0,
     )
     .unwrap();
     assert!(matches!(
@@ -316,7 +329,7 @@ fn current_peer_dispatch_publishes_input_and_ready_but_old_generation_cannot() {
         NetEvent::BeginSim { frame: 10, .. }
     ));
     assert!(matches!(
-        wire.try_recv().unwrap(),
+        wire.try_recv().unwrap().msg,
         super::NetMsg::BeginSim { frame: 10, .. }
     ));
     assert_eq!(
@@ -331,13 +344,14 @@ fn current_peer_dispatch_publishes_input_and_ready_but_old_generation_cannot() {
             origin_frame: 10,
             command: super::PlayerCommand::Noop,
         },
+        0,
     )
     .unwrap();
     assert!(
         matches!(events.try_recv().unwrap(), NetEvent::Input { input, .. } if input.player_id == PlayerId(1))
     );
     assert!(matches!(
-        wire.try_recv().unwrap(),
+        wire.try_recv().unwrap().msg,
         super::NetMsg::BroadcastInput { .. }
     ));
 }
@@ -356,7 +370,9 @@ fn hostile_peer_ready_frame_is_refused_and_the_session_still_begins_at_the_host_
     context.peers.lock().readiness.host_frame = Some(10);
     let (claim, mut wire) = super::prepare_peer_session(&context, owner, "hostile").unwrap();
     assert_eq!(claim.seat, 1);
-    let queued = std::iter::from_fn(|| wire.try_recv().ok()).collect::<Vec<_>>();
+    let queued = std::iter::from_fn(|| wire.try_recv().ok())
+        .map(|frame| frame.msg)
+        .collect::<Vec<_>>();
     assert!(
         queued
             .iter()
@@ -374,6 +390,7 @@ fn hostile_peer_ready_frame_is_refused_and_the_session_still_begins_at_the_host_
         PlayerId(claim.seat),
         claim.generation,
         super::NetMsg::ReadyToSim { frame: u32::MAX },
+        0,
     )
     .unwrap_err();
     assert!(
@@ -392,7 +409,9 @@ fn hostile_peer_ready_frame_is_refused_and_the_session_still_begins_at_the_host_
             .any(|event| matches!(event, NetEvent::BeginSim { .. })),
         "{seen:?}"
     );
-    let queued = std::iter::from_fn(|| wire.try_recv().ok()).collect::<Vec<_>>();
+    let queued = std::iter::from_fn(|| wire.try_recv().ok())
+        .map(|frame| frame.msg)
+        .collect::<Vec<_>>();
     assert!(
         !queued
             .iter()
@@ -411,6 +430,7 @@ fn hostile_peer_ready_frame_is_refused_and_the_session_still_begins_at_the_host_
         PlayerId(reclaimed.seat),
         reclaimed.generation,
         super::NetMsg::ReadyToSim { frame: 10 },
+        0,
     )
     .unwrap();
     let seen = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
@@ -419,7 +439,9 @@ fn hostile_peer_ready_frame_is_refused_and_the_session_still_begins_at_the_host_
             .any(|event| matches!(event, NetEvent::BeginSim { frame: 10, .. })),
         "{seen:?}"
     );
-    let queued = std::iter::from_fn(|| wire.try_recv().ok()).collect::<Vec<_>>();
+    let queued = std::iter::from_fn(|| wire.try_recv().ok())
+        .map(|frame| frame.msg)
+        .collect::<Vec<_>>();
     assert!(
         queued
             .iter()
@@ -435,7 +457,7 @@ fn hostile_peer_ready_frame_is_refused_and_the_session_still_begins_at_the_host_
 #[test]
 fn prepared_transition_suppresses_new_and_cached_simulation_barriers() {
     let (context, events) = dispatch_test_context();
-    let (sender, mut wire) = unbounded_channel();
+    let (sender, mut wire) = writer_pair();
     let claim = context
         .peers
         .lock()
@@ -467,6 +489,7 @@ fn prepared_transition_suppresses_new_and_cached_simulation_barriers() {
         PlayerId(claim.seat),
         claim.generation,
         super::NetMsg::ReadyToSim { frame: 10 },
+        0,
     )
     .unwrap();
     assert!(context.peers.lock().readiness.begun.is_none());
@@ -489,7 +512,7 @@ fn prepared_transition_suppresses_new_and_cached_simulation_barriers() {
 fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
     let (context, _events) = dispatch_test_context();
     let owner = PeerOwner::Native([21; 32]);
-    let (old_writer, _old_rx) = unbounded_channel();
+    let (old_writer, _old_rx) = writer_pair();
     let first = {
         let mut peers = context.peers.lock();
         let claim = peers
@@ -522,7 +545,7 @@ fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
     assert_eq!(claim.kind, super::SeatClaimKind::Reconnect);
 
     let begins = std::iter::from_fn(|| writer.try_recv().ok())
-        .filter_map(|message| match message {
+        .filter_map(|frame| match frame.msg {
             NetMsg::BeginSim {
                 frame,
                 start_epoch_ms,
@@ -560,7 +583,7 @@ fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
 fn active_replacement_queues_cached_begin_from_the_opening_path() {
     let (context, _events) = dispatch_test_context();
     let owner = PeerOwner::Native([22; 32]);
-    let (first_writer, _first_rx) = unbounded_channel();
+    let (first_writer, _first_rx) = writer_pair();
     let first = {
         let mut peers = context.peers.lock();
         let claim = peers
@@ -594,7 +617,7 @@ fn active_replacement_queues_cached_begin_from_the_opening_path() {
     assert!(context.peers.lock().sessions.is_sim_connected(&claim.seat));
 
     let begins = std::iter::from_fn(|| writer.try_recv().ok())
-        .filter_map(|message| match message {
+        .filter_map(|frame| match frame.msg {
             NetMsg::BeginSim {
                 frame,
                 start_epoch_ms,
@@ -631,7 +654,7 @@ fn active_replacement_queues_cached_begin_from_the_opening_path() {
 fn evicted_owner_reclaim_sends_exactly_one_cached_begin() {
     let (context, _events) = dispatch_test_context();
     let owner = PeerOwner::Native([23; 32]);
-    let (first_writer, _first_rx) = unbounded_channel();
+    let (first_writer, _first_rx) = writer_pair();
     let first = {
         let mut peers = context.peers.lock();
         let claim = peers
@@ -664,7 +687,7 @@ fn evicted_owner_reclaim_sends_exactly_one_cached_begin() {
     assert_eq!(claim.seat, first.seat);
 
     let begins = std::iter::from_fn(|| writer.try_recv().ok())
-        .filter_map(|message| match message {
+        .filter_map(|frame| match frame.msg {
             NetMsg::BeginSim {
                 frame,
                 start_epoch_ms,
@@ -694,7 +717,7 @@ fn evicted_owner_reclaim_sends_exactly_one_cached_begin() {
 #[test]
 fn current_snapshot_ack_commits_once_and_detaches_authority() {
     let (context, events) = dispatch_test_context();
-    let (sender, mut wire) = unbounded_channel();
+    let (sender, mut wire) = writer_pair();
     let claim = context
         .peers
         .lock()
@@ -725,10 +748,11 @@ fn current_snapshot_ack_commits_once_and_detaches_authority() {
         PlayerId(claim.seat),
         claim.generation,
         super::NetMsg::SnapshotTransitionReady { id },
+        0,
     )
     .unwrap();
     assert!(
-        matches!(wire.try_recv().unwrap(), super::NetMsg::CommitSnapshotTransition { id: actual } if actual == id)
+        matches!(wire.try_recv().unwrap().msg, super::NetMsg::CommitSnapshotTransition { id: actual } if actual == id)
     );
     assert!(
         matches!(events.try_recv().unwrap(), NetEvent::CommitSnapshotTransition { id: actual } if actual == id)
@@ -738,6 +762,7 @@ fn current_snapshot_ack_commits_once_and_detaches_authority() {
         PlayerId(claim.seat),
         claim.generation,
         super::NetMsg::SnapshotTransitionReady { id },
+        0,
     )
     .unwrap_err();
     assert!(error.to_string().contains("detached writer"));
@@ -840,8 +865,8 @@ fn ready_barrier_expires_after_its_budget_and_extends_once_for_a_joiner() {
 fn expired_barrier_releases_at_the_host_frame() {
     let (context, events) = dispatch_test_context();
     *context.peers.lock() = ServerPeers::new(3);
-    let (ready_tx, mut ready_wire) = unbounded_channel();
-    let (unready_tx, _unready_wire) = unbounded_channel();
+    let (ready_tx, mut ready_wire) = writer_pair();
+    let (unready_tx, _unready_wire) = writer_pair();
     {
         let mut peers = context.peers.lock();
         let ready = peers
@@ -877,7 +902,7 @@ fn expired_barrier_releases_at_the_host_frame() {
     super::super::server_dispatch::announce_begin_sim(&context, Some(begin));
     assert!(
         matches!(
-            ready_wire.try_recv().unwrap(),
+            ready_wire.try_recv().unwrap().msg,
             NetMsg::BeginSim { frame: 10, .. }
         ),
         "the ready peer is released at the host frame"
@@ -892,14 +917,14 @@ fn expired_barrier_releases_at_the_host_frame() {
 fn superseded_reader_teardown_cannot_connect_or_admit_successor() {
     let (context, events) = dispatch_test_context();
     let owner = PeerOwner::Native([1; 32]);
-    let (sender, _old_wire) = unbounded_channel();
+    let (sender, _old_wire) = writer_pair();
     let first = context
         .peers
         .lock()
         .sessions
         .claim_seat(owner, "old", sender)
         .unwrap();
-    let (sender, mut next_wire) = unbounded_channel();
+    let (sender, mut next_wire) = writer_pair();
     let next = context
         .peers
         .lock()
@@ -922,7 +947,7 @@ async fn inactive_reader_drains_terminal_frames_after_buffered_input_without_res
     for mode in ["commit", "reconnect", "replacement", "release"] {
         let (context, events) = dispatch_test_context();
         let owner = PeerOwner::Native([1; 32]);
-        let (sender, mut wire) = unbounded_channel();
+        let (sender, mut wire) = writer_pair();
         let claim = context
             .peers
             .lock()
@@ -961,7 +986,7 @@ async fn inactive_reader_drains_terminal_frames_after_buffered_input_without_res
                 // original writer was already waiting on its queue before
                 // authority loss; this is not a partial-QUIC-write test.
                 tokio::task::yield_now().await;
-                delivered.push(message);
+                delivered.push(message.msg);
             }
             Ok(())
         };
@@ -973,6 +998,7 @@ async fn inactive_reader_drains_terminal_frames_after_buffered_input_without_res
                     PlayerId(claim.seat),
                     claim.generation,
                     NetMsg::SnapshotTransitionReady { id },
+                    0,
                 )
                 .unwrap();
                 // The runtime releases the retained commit queues once the
@@ -985,7 +1011,7 @@ async fn inactive_reader_drains_terminal_frames_after_buffered_input_without_res
                     .sessions
                     .sender(&claim.seat)
                     .unwrap()
-                    .send(NetMsg::ReconnectRequired {
+                    .try_send(NetMsg::ReconnectRequired {
                         reason: "test terminal reconnect".into(),
                     })
                     .unwrap();
@@ -994,7 +1020,7 @@ async fn inactive_reader_drains_terminal_frames_after_buffered_input_without_res
                         peers.sessions.detach_writer(&claim.seat).unwrap();
                     }
                     "replacement" => {
-                        let (sender, _replacement_wire) = unbounded_channel();
+                        let (sender, _replacement_wire) = writer_pair();
                         peers
                             .sessions
                             .claim_seat(owner, "successor", sender)
@@ -1020,6 +1046,7 @@ async fn inactive_reader_drains_terminal_frames_after_buffered_input_without_res
                     origin_frame: 99,
                     command: super::PlayerCommand::Noop,
                 },
+                0,
             );
             assert!(matches!(
                 outcome,
@@ -1088,17 +1115,17 @@ async fn commit_frames_are_drained_before_the_endpoint_closes() {
         session_id: context.session_id,
         sequence: 1,
     };
-    let (tx1, mut rx1) = unbounded_channel();
-    let (tx2, mut rx2) = unbounded_channel();
+    let (tx1, mut rx1) = writer_pair();
+    let (tx2, mut rx2) = writer_pair();
     // The host committed: queues are detached with a queued commit frame, but
     // the runtime has not closed the endpoint yet.
     super::commit_snapshot_transition(&context, Some((id, vec![(1, tx1), (2, tx2)])));
     assert!(matches!(
-        rx1.try_recv(),
+        rx1.try_recv().map(|frame| frame.msg),
         Ok(super::NetMsg::CommitSnapshotTransition { .. })
     ));
     assert!(matches!(
-        rx2.try_recv(),
+        rx2.try_recv().map(|frame| frame.msg),
         Ok(super::NetMsg::CommitSnapshotTransition { .. })
     ));
     assert!(!rx1.is_closed(), "writer queue stayed open through commit");
@@ -1132,7 +1159,7 @@ async fn commit_frames_are_drained_before_the_endpoint_closes() {
 #[tokio::test]
 async fn commit_drain_deadline_releases_a_peer_that_never_writes() {
     let (context, _events) = dispatch_test_context();
-    let (tx, _rx) = unbounded_channel();
+    let (tx, _rx) = writer_pair();
     *context.commit_drain.lock() = Some(super::CommitDrain {
         senders: vec![(1, tx)],
         written: HashMap::from([(1, Arc::new(tokio::sync::Notify::new()))]),
@@ -1150,7 +1177,7 @@ async fn commit_drain_deadline_releases_a_peer_that_never_writes() {
 #[tokio::test]
 async fn disconnected_peer_does_not_stall_the_commit_drain() {
     let (context, _events) = dispatch_test_context();
-    let (tx, rx) = unbounded_channel();
+    let (tx, rx) = writer_pair();
     *context.commit_drain.lock() = Some(super::CommitDrain {
         senders: vec![(1, tx)],
         written: HashMap::from([(1, Arc::new(tokio::sync::Notify::new()))]),
@@ -1173,7 +1200,7 @@ async fn disconnected_peer_does_not_stall_the_commit_drain() {
 async fn independent_writer_failure_releases_generation_and_allows_snapshot_reconnect() {
     let (context, _events) = dispatch_test_context();
     let owner = PeerOwner::Native([1; 32]);
-    let (sender, mut receiver) = unbounded_channel();
+    let (sender, mut receiver) = writer_pair();
     let claim = context
         .peers
         .lock()
@@ -1204,7 +1231,7 @@ async fn independent_writer_failure_releases_generation_and_allows_snapshot_reco
     // after either half ends. The reader has never produced an EOF.
     super::release_peer_session(&context, PlayerId(claim.seat), owner, claim.generation);
     assert!(context.peers.lock().sessions.sender(&claim.seat).is_none());
-    let (replacement, _replacement_rx) = unbounded_channel();
+    let (replacement, _replacement_rx) = writer_pair();
     let reconnect = context
         .peers
         .lock()
@@ -1335,11 +1362,8 @@ fn recv_matching(
     }
 }
 
-fn claim_test_seat(
-    peers: &mut ServerPeers,
-    seat: u8,
-    sender: tokio::sync::mpsc::UnboundedSender<robin_engine::multiplayer::NetMsg>,
-) {
+fn claim_test_seat(peers: &mut ServerPeers, seat: u8) {
+    let (sender, _receiver) = writer_pair();
     let claim = peers
         .sessions
         .claim_seat(PeerOwner::Native([seat; 32]), "test peer", sender)
@@ -1481,12 +1505,12 @@ fn replacement_transport_seeds_exact_authenticated_seats() {
     };
     let mut peers = ServerPeers::from_continuation(&continuation);
 
-    let (browser_tx, _browser_rx) = unbounded_channel();
+    let (browser_tx, _browser_rx) = writer_pair();
     let browser_claim = peers
         .sessions
         .claim_seat(browser, "renamed browser", browser_tx)
         .unwrap();
-    let (native_tx, _native_rx) = unbounded_channel();
+    let (native_tx, _native_rx) = writer_pair();
     let native_claim = peers
         .sessions
         .claim_seat(native, "renamed native", native_tx)
@@ -1496,7 +1520,7 @@ fn replacement_transport_seeds_exact_authenticated_seats() {
     assert_eq!(browser_claim.kind, SeatClaimKind::Reconnect);
     assert_eq!(native_claim.seat, 2);
     assert_eq!(native_claim.kind, SeatClaimKind::Reconnect);
-    let (intruder_tx, _intruder_rx) = unbounded_channel();
+    let (intruder_tx, _intruder_rx) = writer_pair();
     assert!(
         peers
             .sessions
@@ -1515,8 +1539,7 @@ fn snapshot_transition_waits_for_every_current_peer() {
     };
     let mut peers = ServerPeers::new(3);
     for seat in [1, 2] {
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-        claim_test_seat(&mut peers, seat, sender);
+        claim_test_seat(&mut peers, seat);
     }
     peers.transitions.begin(PendingSnapshotTransition {
         id,
@@ -1571,7 +1594,7 @@ fn authenticated_owner_reclaims_and_replaces_only_its_original_seat() {
     let mut peers = ServerPeers::new(3);
     let owner = PeerOwner::Browser([7; 32]);
     let other = PeerOwner::Browser([8; 32]);
-    let (first_tx, _first_rx) = unbounded_channel();
+    let (first_tx, _first_rx) = writer_pair();
     let first = peers.sessions.claim_seat(owner, "Robin", first_tx).unwrap();
     let seat = first.seat;
     let generation = first.generation;
@@ -1579,7 +1602,7 @@ fn authenticated_owner_reclaims_and_replaces_only_its_original_seat() {
     assert_eq!(first.kind, SeatClaimKind::Fresh);
     assert!(peers.sessions.connect_sim_seat(seat));
 
-    let (replacement_tx, _replacement_rx) = unbounded_channel();
+    let (replacement_tx, _replacement_rx) = writer_pair();
     let replacement = peers
         .sessions
         .claim_seat(owner, "Robin renamed", replacement_tx)
@@ -1603,7 +1626,7 @@ fn authenticated_owner_reclaims_and_replaces_only_its_original_seat() {
             .release_seat_if_owner(seat, owner, replacement_generation),
         Some(true)
     );
-    let (other_tx, _other_rx) = unbounded_channel();
+    let (other_tx, _other_rx) = writer_pair();
     let other_claim = peers
         .sessions
         .claim_seat(other, "Robin renamed", other_tx)
@@ -1614,7 +1637,7 @@ fn authenticated_owner_reclaims_and_replaces_only_its_original_seat() {
         "a matching nickname grants no seat authority"
     );
 
-    let (rejoin_tx, _rejoin_rx) = unbounded_channel();
+    let (rejoin_tx, _rejoin_rx) = writer_pair();
     let rejoined = peers
         .sessions
         .claim_seat(owner, "New name", rejoin_tx)
@@ -1807,7 +1830,7 @@ fn five_player_coop_routes_chat_and_peer_latency() {
 async fn early_handshake_waits_for_restored_host_frame_before_connect_command() {
     let (context, events) = dispatch_test_context();
     context.frame_cursor.store(0, super::Ordering::Relaxed);
-    let (sender, _wire) = unbounded_channel();
+    let (sender, _wire) = writer_pair();
     let claim = context
         .peers
         .lock()
@@ -1837,7 +1860,7 @@ async fn early_handshake_waits_for_restored_host_frame_before_connect_command() 
 #[tokio::test]
 async fn snapshot_broadcast_records_the_frame_a_peer_may_ready_at() {
     let (context, _events) = dispatch_test_context();
-    let (sender, mut wire) = unbounded_channel();
+    let (sender, mut wire) = writer_pair();
     let claim = context
         .peers
         .lock()
@@ -1857,7 +1880,7 @@ async fn snapshot_broadcast_records_the_frame_a_peer_may_ready_at() {
         .await
         .unwrap();
     assert!(matches!(
-        wire.try_recv().unwrap(),
+        wire.try_recv().unwrap().msg,
         NetMsg::InitialSnapshot { frame: 10, .. }
     ));
 
@@ -1866,6 +1889,7 @@ async fn snapshot_broadcast_records_the_frame_a_peer_may_ready_at() {
         PlayerId(claim.seat),
         claim.generation,
         super::NetMsg::ReadyToSim { frame: 10 },
+        0,
     )
     .unwrap();
     assert_eq!(
@@ -1877,6 +1901,7 @@ async fn snapshot_broadcast_records_the_frame_a_peer_may_ready_at() {
         PlayerId(claim.seat),
         claim.generation,
         super::NetMsg::ReadyToSim { frame: 11 },
+        0,
     )
     .unwrap_err();
     assert!(
@@ -1898,7 +1923,7 @@ fn gameplay_input_requires_both_host_and_peer_snapshot_readiness() {
         (Some(133), Some(133)),
     ] {
         let (context, events) = dispatch_test_context();
-        let (sender, _wire) = unbounded_channel();
+        let (sender, _wire) = writer_pair();
         let claim = {
             let mut peers = context.peers.lock();
             let claim = peers
@@ -1926,6 +1951,7 @@ fn gameplay_input_requires_both_host_and_peer_snapshot_readiness() {
                 origin_frame: peer_frame.unwrap_or(0),
                 command: super::PlayerCommand::Noop,
             },
+            0,
         )
         .unwrap();
         if host_frame.is_some() && peer_frame.is_some() {
@@ -1948,7 +1974,7 @@ fn gameplay_input_requires_both_host_and_peer_snapshot_readiness() {
 fn hostile_origin_frame_is_clamped_before_broadcast() {
     let (context, events) = dispatch_test_context();
     context.frame_cursor.store(100, super::Ordering::Relaxed);
-    let (sender, _wire) = unbounded_channel();
+    let (sender, _wire) = writer_pair();
     let claim = {
         let mut peers = context.peers.lock();
         let claim = peers
@@ -1971,6 +1997,7 @@ fn hostile_origin_frame_is_clamped_before_broadcast() {
             origin_frame: u32::MAX,
             command: super::PlayerCommand::Noop,
         },
+        0,
     )
     .unwrap();
     let limit = super::server_dispatch::PEER_INPUT_ORIGIN_LEAD_LIMIT_FRAMES;
@@ -1991,7 +2018,7 @@ fn story_modal_progress_recovers_authenticated_names_before_sim_seat_admission()
     use robin_engine::multiplayer::{ModalInstanceId, ModalProgress, NetMsg};
     use robin_engine::player_command::ModalKind;
     let (context, events) = dispatch_test_context();
-    let (sender, mut peer_wire) = unbounded_channel();
+    let (sender, mut peer_wire) = writer_pair();
     let seat = context
         .peers
         .lock()
@@ -2016,7 +2043,7 @@ fn story_modal_progress_recovers_authenticated_names_before_sim_seat_admission()
     let NetEvent::ModalProgress(local) = events.try_recv().unwrap() else {
         panic!("missing host progress")
     };
-    let NetMsg::ModalProgress(remote) = peer_wire.try_recv().unwrap() else {
+    let NetMsg::ModalProgress(remote) = peer_wire.try_recv().unwrap().msg else {
         panic!("missing peer progress")
     };
     assert_eq!(local, remote);
@@ -2060,7 +2087,7 @@ fn seat_facts(context: &super::ServerContext) -> String {
 fn session_seat_mask_withholds_a_seat_until_the_start_barrier_releases_it() {
     let (context, _events) = dispatch_test_context();
     let owner = PeerOwner::Native([11; 32]);
-    let (sender, mut writer) = unbounded_channel();
+    let (sender, mut writer) = writer_pair();
     let claim = {
         let mut peers = context.peers.lock();
         peers.readiness.host_frame = Some(0);
@@ -2104,7 +2131,9 @@ fn session_seat_mask_withholds_a_seat_until_the_start_barrier_releases_it() {
     );
     // Admission also broadcast the seat's `ConnectSeat` input down the same
     // writer, so look for the release among the messages it queued.
-    let queued = std::iter::from_fn(|| writer.try_recv().ok()).collect::<Vec<_>>();
+    let queued = std::iter::from_fn(|| writer.try_recv().ok())
+        .map(|frame| frame.msg)
+        .collect::<Vec<_>>();
     assert!(
         queued
             .iter()
@@ -2120,7 +2149,7 @@ fn session_seat_mask_withholds_a_seat_until_the_start_barrier_releases_it() {
 fn session_seat_mask_shrinks_when_the_seat_leaves() {
     let (context, _events) = dispatch_test_context();
     let owner = PeerOwner::Native([12; 32]);
-    let (sender, _writer) = unbounded_channel();
+    let (sender, _writer) = writer_pair();
     let claim = {
         let mut peers = context.peers.lock();
         peers.readiness.host_frame = Some(0);
@@ -2159,7 +2188,7 @@ fn session_seat_mask_shrinks_when_the_seat_leaves() {
 fn session_seat_mask_drops_every_seat_when_the_session_resynchronizes() {
     let (context, _events) = dispatch_test_context();
     let owner = PeerOwner::Native([13; 32]);
-    let (sender, _writer) = unbounded_channel();
+    let (sender, _writer) = writer_pair();
     let claim = {
         let mut peers = context.peers.lock();
         peers.readiness.host_frame = Some(0);
@@ -2321,4 +2350,275 @@ fn retired_generation_refuses_stale_admission() {
     let error = super::prepare_peer_session(&context, PeerOwner::Native([3; 32]), "stale")
         .expect_err("a retired generation admits no new seats");
     assert!(error.to_string().contains("shutting down"));
+}
+
+// ─── Peer-driven queue bounds ───────────────────────────────────────
+//
+// The policy under test is the one recorded in `native/peer_limits.rs`: one
+// peer's full queue costs that peer (eviction, reconnect) or its diagnostic
+// traffic, never the host or another seat.
+
+use super::super::peer_limits::{
+    MAX_INPUTS_PER_SEAT_FRAME, PEER_BYTE_BUDGET, PEER_MESSAGE_BUDGET, PEER_WRITER_QUEUE_FRAMES,
+    PeerBudget,
+};
+use crate::multiplayer::{MultiplayerError, PeerLimit};
+
+/// Admit one authenticated, ready, simulating seat with a live writer queue.
+fn ready_seat(
+    context: &super::ServerContext,
+    seat: u8,
+) -> (
+    super::SeatClaim,
+    tokio::sync::mpsc::Receiver<super::super::peer_limits::QueuedFrame>,
+) {
+    let (sender, receiver) = writer_pair();
+    let mut peers = context.peers.lock();
+    let claim = peers
+        .sessions
+        .claim_seat(PeerOwner::Native([seat; 32]), "peer", sender)
+        .unwrap();
+    peers
+        .budgets
+        .insert(claim.seat, PeerBudget::new(super::elapsed_ms(context)));
+    peers.readiness.host_frame = Some(10);
+    peers.sessions.record_snapshot_sent(claim.seat, 10);
+    peers
+        .sessions
+        .record_ready(claim.seat, claim.generation, 10, Some(10))
+        .unwrap();
+    peers.sessions.connect_sim_seat(claim.seat);
+    (claim, receiver)
+}
+
+fn note() -> NetMsg {
+    NetMsg::Note("queue test".into())
+}
+
+fn dispatch(
+    context: &super::ServerContext,
+    seat: u8,
+    generation: u64,
+    message: NetMsg,
+    wire_bytes: usize,
+) -> Result<(), super::PeerDispatchFailure> {
+    super::dispatch_server_peer_message(&context, PlayerId(seat), generation, message, wire_bytes)
+}
+
+#[test]
+fn peer_message_budget_disconnects_only_the_flooding_seat() {
+    let (context, events) = dispatch_test_context();
+    *context.peers.lock() = ServerPeers::new(3);
+    let (flood, _flood_wire) = ready_seat(&context, 1);
+    let (quiet, _quiet_wire) = ready_seat(&context, 2);
+    let mut result = Ok(());
+    // Time may refill a few tokens while the loop runs; the cap is still
+    // reached long before twice the budget can.
+    for _ in 0..PEER_MESSAGE_BUDGET * 2 {
+        result = dispatch(&context, flood.seat, flood.generation, note(), 1);
+        if result.is_err() {
+            break;
+        }
+    }
+    match result.expect_err("the flooding seat exhausts its message budget") {
+        super::PeerDispatchFailure::Protocol(MultiplayerError::PeerBudgetExceeded {
+            seat,
+            limit,
+        }) => {
+            assert_eq!(seat, PlayerId(flood.seat));
+            assert_eq!(limit, PeerLimit::Messages);
+        }
+        other => panic!("unexpected failure {other:?}"),
+    }
+    assert!(!context.cancellation.load(super::Ordering::Acquire));
+    assert!(
+        events
+            .try_iter()
+            .all(|event| !matches!(event, NetEvent::Fatal(_))),
+        "a peer budget violation must not fail the host"
+    );
+    assert!(
+        context.peers.lock().sessions.sender(&quiet.seat).is_some(),
+        "another seat's writer is untouched"
+    );
+}
+
+#[test]
+fn peer_byte_budget_counts_the_declared_wire_length() {
+    let (context, _events) = dispatch_test_context();
+    let (claim, _wire) = ready_seat(&context, 1);
+    let full = usize::try_from(PEER_BYTE_BUDGET).unwrap();
+    dispatch(&context, claim.seat, claim.generation, note(), full).unwrap();
+    match dispatch(&context, claim.seat, claim.generation, note(), full)
+        .expect_err("a second full budget of bytes does not fit")
+    {
+        super::PeerDispatchFailure::Protocol(MultiplayerError::PeerBudgetExceeded {
+            limit,
+            ..
+        }) => assert_eq!(limit, PeerLimit::Bytes),
+        other => panic!("unexpected failure {other:?}"),
+    }
+}
+
+#[test]
+fn per_frame_input_cap_rejects_a_burst_from_one_seat() {
+    let (context, events) = dispatch_test_context();
+    let (claim, _wire) = ready_seat(&context, 1);
+    let input = || NetMsg::Input {
+        origin_frame: 10,
+        command: super::PlayerCommand::Noop,
+    };
+    for _ in 0..MAX_INPUTS_PER_SEAT_FRAME {
+        dispatch(&context, claim.seat, claim.generation, input(), 1).unwrap();
+    }
+    match dispatch(&context, claim.seat, claim.generation, input(), 1)
+        .expect_err("one more input at the same target frame is refused")
+    {
+        super::PeerDispatchFailure::Protocol(MultiplayerError::PeerInputFrameCapExceeded {
+            seat,
+            frame,
+        }) => {
+            assert_eq!(seat, PlayerId(claim.seat));
+            assert_eq!(frame, 10 + super::INPUT_DELAY_FRAMES);
+        }
+        other => panic!("unexpected failure {other:?}"),
+    }
+    assert!(!context.cancellation.load(super::Ordering::Acquire));
+    assert!(
+        events
+            .try_iter()
+            .all(|event| !matches!(event, NetEvent::Fatal(_)))
+    );
+}
+
+fn required_control(context: &super::ServerContext) -> NetMsg {
+    NetMsg::ModalDecision(robin_engine::multiplayer::ModalDecision {
+        instance: robin_engine::multiplayer::ModalInstanceId {
+            session_id: context.session_id,
+            opened_frame: 0,
+            occurrence: 1,
+        },
+        kind: robin_engine::player_command::ModalKind::SherwoodReport,
+        result: robin_engine::player_command::DialogResult::Completed,
+        decision_frame: 0,
+    })
+}
+
+#[test]
+fn full_writer_queue_evicts_the_slow_peer_not_the_host() {
+    let (context, events) = dispatch_test_context();
+    *context.peers.lock() = ServerPeers::new(3);
+    let (slow, _slow_wire) = ready_seat(&context, 1);
+    let (fast, mut fast_wire) = ready_seat(&context, 2);
+    let mut delivered = 0;
+    for _ in 0..=PEER_WRITER_QUEUE_FRAMES {
+        super::server_dispatch::broadcast_msg_required(&context, required_control(&context));
+        while fast_wire.try_recv().is_ok() {
+            delivered += 1;
+        }
+    }
+    assert!(
+        context.peers.lock().sessions.sender(&slow.seat).is_none(),
+        "the overflowing peer is detached"
+    );
+    assert!(
+        context.peers.lock().sessions.sender(&fast.seat).is_some(),
+        "the draining peer keeps its writer"
+    );
+    assert_eq!(
+        delivered,
+        PEER_WRITER_QUEUE_FRAMES + 1,
+        "every required message reached the healthy peer"
+    );
+    assert!(!context.cancellation.load(super::Ordering::Acquire));
+    assert!(
+        events
+            .try_iter()
+            .all(|event| !matches!(event, NetEvent::Fatal(_)))
+    );
+    // The host's own event path still works after a peer was evicted.
+    context
+        .incoming_tx
+        .send(NetEvent::Note("host still here".into()))
+        .unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(NetEvent::Note(note)) if note == "host still here"
+    ));
+}
+
+#[test]
+fn diagnostic_overflow_is_dropped_without_eviction() {
+    let (context, _events) = dispatch_test_context();
+    let (claim, mut wire) = ready_seat(&context, 1);
+    let cursor = || robin_engine::multiplayer::CursorWireState {
+        map_x: 1.0,
+        map_y: 2.0,
+        sprite_id: 3,
+    };
+    for _ in 0..=PEER_WRITER_QUEUE_FRAMES {
+        super::server_dispatch::broadcast_teammate_cursor(&context, PlayerId(1), cursor()).unwrap();
+    }
+    assert!(
+        context.peers.lock().sessions.sender(&claim.seat).is_some(),
+        "diagnostic overflow drops traffic, it does not evict"
+    );
+    assert_eq!(
+        std::iter::from_fn(|| wire.try_recv().ok()).count(),
+        PEER_WRITER_QUEUE_FRAMES,
+        "the peer received exactly the frames that fit"
+    );
+}
+
+#[test]
+fn recoverable_overflow_forces_that_peer_to_reconnect() {
+    let (context, events) = dispatch_test_context();
+    *context.peers.lock() = ServerPeers::new(3);
+    let (slow, _slow_wire) = ready_seat(&context, 1);
+    let (fast, mut fast_wire) = ready_seat(&context, 2);
+    let input = || super::PlayerInput::new(PlayerId::HOST, super::PlayerCommand::Noop);
+    for _ in 0..=PEER_WRITER_QUEUE_FRAMES {
+        super::server_dispatch::broadcast_input(
+            &context,
+            10,
+            10,
+            10 + super::INPUT_DELAY_FRAMES,
+            input(),
+        );
+        while fast_wire.try_recv().is_ok() {}
+    }
+    assert!(
+        context.peers.lock().sessions.sender(&slow.seat).is_none(),
+        "a full recoverable queue forces that peer to reconnect"
+    );
+    assert!(context.peers.lock().sessions.sender(&fast.seat).is_some());
+    assert!(!context.cancellation.load(super::Ordering::Acquire));
+    assert!(
+        events
+            .try_iter()
+            .all(|event| !matches!(event, NetEvent::Fatal(_)))
+    );
+}
+
+#[test]
+fn peer_budget_is_released_with_its_seat() {
+    let (context, _events) = dispatch_test_context();
+    let owner = PeerOwner::Native([1; 32]);
+    let (claim, _wire) = ready_seat(&context, 1);
+    while dispatch(&context, claim.seat, claim.generation, note(), 1).is_ok() {}
+    super::release_peer_session(&context, PlayerId(claim.seat), owner, claim.generation);
+    assert!(
+        context.peers.lock().budgets.get(&claim.seat).is_none(),
+        "the budget goes with the generation that owned it"
+    );
+    let (reclaimed, _wire) = super::prepare_peer_session(&context, owner, "again").unwrap();
+    assert_eq!(reclaimed.seat, claim.seat);
+    let mut admitted = 0;
+    while dispatch(&context, reclaimed.seat, reclaimed.generation, note(), 1).is_ok() {
+        admitted += 1;
+    }
+    assert!(
+        admitted >= PEER_MESSAGE_BUDGET as usize,
+        "a reclaimed seat starts with a full budget again, got {admitted}"
+    );
 }

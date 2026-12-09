@@ -16,6 +16,12 @@
 mod peer_sessions;
 use peer_sessions::PeerSessions;
 
+mod peer_limits;
+use peer_limits::{
+    CLOSE_PEER_BUDGET, CLOSE_PEER_OVERFLOW, MAX_CONCURRENT_PEER_TASKS, PEER_WRITER_QUEUE_FRAMES,
+    PeerBudget, PeerSendError, PeerWriter, QueuedFrame,
+};
+
 mod server_dispatch;
 #[cfg(test)]
 use server_dispatch::validate_server_gameplay_outbound;
@@ -28,7 +34,7 @@ use server_protocol::{
 
 #[cfg(test)]
 use super::encode_msg;
-use super::framing::{read_frame, write_frame};
+use super::framing::write_frame;
 use super::identity::{
     GAME_ALPN, bind_endpoint, bind_endpoint_with_relay, game_secret_key, parse_connect_addr,
 };
@@ -55,7 +61,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 

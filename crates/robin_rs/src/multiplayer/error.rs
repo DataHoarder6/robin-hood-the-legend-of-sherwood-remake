@@ -12,6 +12,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
+use robin_engine::player_command::PlayerId;
+
 /// An underlying error kept as a shared trait object so [`MultiplayerError`]
 /// stays `Clone` (startup errors are published to several observers) and can
 /// be downcast to the original type.
@@ -119,6 +121,15 @@ pub enum MultiplayerError {
     #[cfg(feature = "multiplayer")]
     #[error(transparent)]
     Protocol(#[from] super::client_outgoing::ClientProtocolError),
+    /// An admitted peer exceeded its inbound message/byte budget.
+    #[error("peer {seat:?} exceeded its {limit} budget")]
+    PeerBudgetExceeded { seat: PlayerId, limit: PeerLimit },
+    /// An admitted peer scheduled more inputs than one frame admits.
+    #[error("peer {seat:?} scheduled more than the per-frame input cap at frame {frame}")]
+    PeerInputFrameCapExceeded { seat: PlayerId, frame: u32 },
+    /// The event queue a producer must reach was full.
+    #[error("{producer} event queue is full")]
+    EventQueueFull { producer: &'static str },
     /// `source` with the operation that failed, as `"{context}: {source}"`.
     #[error("{context}: {source}")]
     Context {
@@ -178,6 +189,24 @@ impl MultiplayerError {
             context: context.into(),
             source: Arc::new(self),
         }
+    }
+}
+
+/// Which per-peer admission budget a peer exhausted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerLimit {
+    Messages,
+    Bytes,
+    InputsPerFrame,
+}
+
+impl std::fmt::Display for PeerLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Messages => "message",
+            Self::Bytes => "byte",
+            Self::InputsPerFrame => "per-frame input",
+        })
     }
 }
 

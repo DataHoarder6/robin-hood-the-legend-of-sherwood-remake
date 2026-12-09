@@ -4,6 +4,7 @@
 //! Recoverable sends rely on the existing snapshot/reconnect protocol. Required
 //! control sends cannot be dropped without splitting authoritative decisions.
 
+use super::peer_limits::{PeerSendCause, PeerSendError, PeerWriter};
 use super::*;
 
 /// Delivery is a protocol decision, not a property of the socket API.
@@ -34,31 +35,53 @@ impl Delivery {
     }
 }
 
+/// Queue one message for one peer and decide what its failure means.
+///
+/// `Some(error)` means that peer must be evicted: a full required or
+/// reconnect-recoverable queue, or a closed required one. A closed
+/// recoverable queue and every diagnostic failure return `None` (drop). The
+/// host is never failed by one peer's queue.
 fn queue_peer_message(
-    sender: &UnboundedSender<NetMsg>,
+    writer: &PeerWriter,
     message: NetMsg,
     delivery: Delivery,
-) -> Result<(), MultiplayerError> {
-    if sender.send(message).is_ok() {
-        return Ok(());
-    }
-    match delivery {
-        Delivery::Required => Err(MultiplayerError::ChannelClosed(
-            "authoritative multiplayer writer queue is closed".into(),
-        )),
-        Delivery::ReconnectRecoverable => {
+) -> Option<PeerSendError> {
+    let Err(error) = writer.try_send(message) else {
+        return None;
+    };
+    match (delivery, error.cause) {
+        (Delivery::Diagnostic, _) => {
+            tracing::debug!(
+                seat = error.seat,
+                cause = ?error.cause,
+                "multiplayer diagnostic skipped for an unavailable peer writer"
+            );
+            None
+        }
+        (Delivery::ReconnectRecoverable, PeerSendCause::Closed) => {
             // The writer is owned by drive_server_peer_io, which races it
             // against the reader and releases this generation even if the
             // reader remains open. Recovery does not depend on reader EOF.
             tracing::warn!(
+                seat = error.seat,
                 "multiplayer writer closed; peer teardown will require snapshot recovery"
             );
-            Ok(())
+            None
         }
-        Delivery::Diagnostic => {
-            tracing::debug!("multiplayer diagnostic skipped for closed peer writer");
-            Ok(())
-        }
+        (Delivery::Required | Delivery::ReconnectRecoverable, _) => Some(error),
+    }
+}
+
+/// [`queue_peer_message`] plus the eviction its policy names.
+fn queue_peer_message_for(
+    context: &ServerContext,
+    writer: &PeerWriter,
+    message: NetMsg,
+    delivery: Delivery,
+    reason: &'static str,
+) {
+    if let Some(error) = queue_peer_message(writer, message, delivery) {
+        super::evict_peer(context, &error, reason);
     }
 }
 
@@ -66,19 +89,21 @@ fn queue_peer_message(
 /// closure is recoverable through generation-safe teardown and the next
 /// handshake; unlike initial handshake queuing it must not fail the host.
 pub(super) fn queue_cached_begin(
-    sender: &UnboundedSender<NetMsg>,
+    context: &ServerContext,
+    writer: &PeerWriter,
     frame: u32,
     start_epoch_ms: u64,
 ) {
-    queue_peer_message(
-        sender,
+    queue_peer_message_for(
+        context,
+        writer,
         NetMsg::BeginSim {
             frame,
             start_epoch_ms,
         },
         Delivery::ReconnectRecoverable,
-    )
-    .expect("reconnect-recoverable delivery cannot fail the host");
+        "cached BeginSim overflowed a peer queue",
+    );
 }
 
 /// Take locally-produced messages from the game loop, stamp them with
@@ -183,23 +208,13 @@ pub(super) async fn run_server_outgoing_pump(
                     .lock()
                     .modals
                     .observe_decision(decision.clone());
-                if let Err(error) =
-                    broadcast_msg_required(&context, NetMsg::ModalDecision(decision))
-                {
-                    tracing::error!(%error, "authoritative modal broadcast failed");
-                    super::fail_server(&context, error);
-                }
+                broadcast_msg_required(&context, NetMsg::ModalDecision(decision));
             }
             NetOutbound::CoopPauseDecision(decision) => {
                 // Only the host drives this channel; clients are refused in
                 // `client_outgoing::prepare`. Broadcast the exact decision so
                 // every seat commits it at the same sim frame.
-                if let Err(error) =
-                    broadcast_msg_required(&context, NetMsg::CoopPauseDecision(decision))
-                {
-                    tracing::error!(%error, "authoritative coop-pause broadcast failed");
-                    super::fail_server(&context, error);
-                }
+                broadcast_msg_required(&context, NetMsg::CoopPauseDecision(decision));
             }
             NetOutbound::CoopPauseAck(ack) => {
                 // The host authors its own ack into this pump after adopting
@@ -245,8 +260,8 @@ fn drop_peer_for_snapshot(context: &Arc<ServerContext>, player_id: PlayerId, rea
         PlayerId::HOST,
         "authoritative host cannot reconnect itself for a stale input"
     );
-    let sender = context.peers.lock().sessions.detach_writer(&player_id.0);
-    if let Some(sender) = sender {
+    let writer = context.peers.lock().sessions.detach_writer(&player_id.0);
+    if let Some(writer) = writer {
         tracing::warn!(
             ?player_id,
             %reason,
@@ -255,10 +270,18 @@ fn drop_peer_for_snapshot(context: &Arc<ServerContext>, player_id: PlayerId, rea
         // Tell the peer why this otherwise-graceful stream close
         // requires reconnecting. The queue drains this message
         // before observing that its last sender was dropped.
-        let _ = sender.send(NetMsg::ReconnectRequired {
-            reason: reason.clone(),
-        });
-        drop(sender);
+        if writer
+            .try_send(NetMsg::ReconnectRequired {
+                reason: reason.clone(),
+            })
+            .is_err()
+        {
+            tracing::warn!(
+                ?player_id,
+                "multiplayer: reconnect notice could not be queued to the detached writer"
+            );
+        }
+        drop(writer);
         // The seat has no writer until it reconnects, so no shared page may
         // await it in the meantime.
         super::publish_session_seats(context);
@@ -285,10 +308,17 @@ pub(super) fn drop_all_peers_for_snapshot(context: &ServerContext, reason: Strin
         %reason,
         "multiplayer: dropping every peer for full-snapshot resynchronization"
     );
-    for sender in &senders {
-        let _ = sender.send(NetMsg::ReconnectRequired {
-            reason: reason.clone(),
-        });
+    for writer in &senders {
+        if writer
+            .try_send(NetMsg::ReconnectRequired {
+                reason: reason.clone(),
+            })
+            .is_err()
+        {
+            tracing::warn!(
+                "multiplayer: reconnect notice could not be queued to a detached writer"
+            );
+        }
     }
     drop(senders);
     // Every seat left the simulation until the replacement mission releases
@@ -307,7 +337,7 @@ fn begin_host_snapshot_transition(
         id.session_id, context.session_id,
         "host snapshot transition belongs to another multiplayer session"
     );
-    let committed = {
+    let (committed, overflowed) = {
         let mut peers = context.peers.lock();
         assert!(
             peers.transitions.pending().is_none(),
@@ -337,14 +367,24 @@ fn begin_host_snapshot_transition(
             deadline_ms,
         });
         let prepare = NetMsg::PrepareSnapshotTransition { id, payload };
-        // Keep the peer-state lock until every current writer has
-        // queued Prepare. Otherwise its reader could disconnect,
-        // empty the readiness set, and queue Commit first.
-        for sender in peers.sessions.senders().map(|(_, sender)| sender) {
-            queue_peer_message(sender, prepare.clone(), Delivery::Required)?;
-        }
-        take_committed_snapshot_transition(&mut peers)
+        // Keep the peer-state lock until every current writer has had its
+        // Prepare queued. Otherwise its reader could disconnect, empty the
+        // readiness set, and queue Commit first. Overflow is only collected
+        // here: eviction takes this same lock, so it runs after the release.
+        let overflowed = peers
+            .sessions
+            .senders()
+            .filter_map(|(_, writer)| writer.try_send(prepare.clone()).err())
+            .collect::<Vec<_>>();
+        (take_committed_snapshot_transition(&mut peers), overflowed)
     };
+    for error in overflowed {
+        super::evict_peer(
+            context,
+            &error,
+            "snapshot transition Prepare overflowed a peer queue",
+        );
+    }
     commit_snapshot_transition(context, committed);
     Ok(())
 }
@@ -378,7 +418,7 @@ pub(super) fn broadcast_modal_progress(
         .map_err(|_| {
             MultiplayerError::ChannelClosed("host modal progress channel closed".into())
         })?;
-    broadcast_msg_required(context, NetMsg::ModalProgress(progress))?;
+    broadcast_msg_required(context, NetMsg::ModalProgress(progress));
     Ok(())
 }
 
@@ -413,9 +453,9 @@ pub(super) fn validate_server_gameplay_outbound(
 
 pub(super) fn announce_begin_sim(
     context: &ServerContext,
-    begin: Option<(u32, u64, Vec<UnboundedSender<NetMsg>>)>,
+    begin: Option<(u32, u64, Vec<PeerWriter>)>,
 ) {
-    if let Some((begin_frame, start_epoch_ms, senders)) = begin {
+    if let Some((begin_frame, start_epoch_ms, writers)) = begin {
         tracing::info!(
             frame = begin_frame,
             start_epoch_ms,
@@ -425,82 +465,80 @@ pub(super) fn announce_begin_sim(
             frame: begin_frame,
             start_epoch_ms,
         });
-        for sender in senders {
-            queue_peer_message(
-                &sender,
+        for writer in writers {
+            queue_peer_message_for(
+                context,
+                &writer,
                 NetMsg::BeginSim {
                     frame: begin_frame,
                     start_epoch_ms,
                 },
                 Delivery::ReconnectRecoverable,
-            )
-            .expect("recoverable delivery cannot fail the session");
+                "begin-sim broadcast overflowed a peer queue",
+            );
         }
     }
 }
 
 /// Send one message to every connected peer's writer queue.
 pub(super) fn broadcast_recoverable(context: &ServerContext, msg: NetMsg) {
-    broadcast_with_delivery(context, msg, Delivery::ReconnectRecoverable)
-        .expect("recoverable delivery cannot fail the session");
+    broadcast_with_delivery(context, msg, Delivery::ReconnectRecoverable);
 }
 
 fn broadcast_diagnostic(context: &ServerContext, msg: NetMsg) {
-    broadcast_with_delivery(context, msg, Delivery::Diagnostic)
-        .expect("diagnostic delivery cannot fail the session");
+    broadcast_with_delivery(context, msg, Delivery::Diagnostic);
 }
 
-fn broadcast_with_delivery(
-    context: &ServerContext,
-    msg: NetMsg,
-    delivery: Delivery,
-) -> Result<(), MultiplayerError> {
+fn broadcast_with_delivery(context: &ServerContext, msg: NetMsg, delivery: Delivery) {
     assert_eq!(
         Delivery::for_message(&msg),
         delivery,
         "incorrect multiplayer delivery policy"
     );
-    let to_send: Vec<UnboundedSender<NetMsg>> = {
+    let to_send: Vec<PeerWriter> = {
         let p = context.peers.lock();
         p.sessions
             .senders()
-            .map(|(_, sender)| sender)
-            .cloned()
+            .map(|(_, writer)| writer.clone())
             .collect()
     };
-    for sender in to_send {
-        queue_peer_message(&sender, msg.clone(), delivery)?;
+    for writer in to_send {
+        queue_peer_message_for(
+            context,
+            &writer,
+            msg.clone(),
+            delivery,
+            "broadcast overflowed a peer queue",
+        );
     }
-    Ok(())
 }
 
-/// Queue an authoritative message for every currently connected peer. A
-/// closed writer queue is a fatal session split, not a best-effort diagnostic.
-pub(super) fn broadcast_msg_required(
-    context: &ServerContext,
-    msg: NetMsg,
-) -> Result<(), MultiplayerError> {
+/// Queue an authoritative message for every currently connected peer. A peer
+/// whose queue overflows is evicted and recovers through the snapshot
+/// reconnect; the host is never failed by one peer's queue.
+pub(super) fn broadcast_msg_required(context: &ServerContext, msg: NetMsg) {
     assert_eq!(
         Delivery::for_message(&msg),
         Delivery::Required,
         "required broadcast must contain an authoritative control"
     );
-    let to_send: Vec<(u8, UnboundedSender<NetMsg>)> = {
+    let to_send: Vec<PeerWriter> = {
         let peers = context.peers.lock();
         peers
             .sessions
             .senders()
-            .map(|(seat, sender)| (*seat, sender.clone()))
+            .map(|(_, writer)| writer.clone())
             .collect()
     };
-    for (seat, sender) in to_send {
-        queue_peer_message(&sender, msg.clone(), Delivery::Required).map_err(|_| {
-            MultiplayerError::ChannelClosed(
-                format!("authoritative multiplayer send queue for seat {seat} is closed").into(),
-            )
-        })?;
+    for writer in to_send {
+        queue_peer_message_for(
+            context,
+            &writer,
+            msg.clone(),
+            Delivery::Required,
+            "authoritative broadcast overflowed a peer queue",
+        );
     }
-    Ok(())
 }
 
 /// How far ahead of the host cursor a peer's `origin_frame` may claim to be.
@@ -604,7 +642,8 @@ pub(super) fn broadcast_teammate_cursor(
         context,
         teammate_cursor_msg(seat, state),
         Delivery::Diagnostic,
-    )
+    );
+    Ok(())
 }
 
 pub(super) fn route_latency(
@@ -620,20 +659,22 @@ pub(super) fn route_latency(
             .send(NetEvent::Latency { from, nonce, reply })
             .map_err(|_| MultiplayerError::ChannelClosed("latency receiver closed".into()))?;
     } else {
-        let sender = context
+        let writer = context
             .peers
             .lock()
             .sessions
             .senders()
             .find(|(seat, _)| **seat == to.0)
-            .map(|(_, sender)| sender.clone());
-        if let Some(sender) = sender {
-            let _ = sender.send(NetMsg::Latency {
+            .map(|(_, writer)| writer.clone());
+        if let Some(writer) = writer
+            && let Err(error) = writer.try_send(NetMsg::Latency {
                 from,
                 to,
                 nonce,
                 reply,
-            });
+            })
+        {
+            super::evict_peer(context, &error, "latency relay overflowed a peer queue");
         }
     }
     Ok(())
@@ -732,20 +773,27 @@ mod tests {
 
     #[test]
     fn closed_writer_delivery_distinguishes_controls_from_recovery_and_diagnostics() {
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = super::super::peer_limits::test_writer(1, 1, 8, 1024 * 1024);
         drop(receiver);
         let message = || NetMsg::Note("test".into());
-        assert!(queue_peer_message(&sender, message(), Delivery::Required).is_err());
-        assert!(queue_peer_message(&sender, message(), Delivery::ReconnectRecoverable).is_ok());
-        assert!(queue_peer_message(&sender, message(), Delivery::Diagnostic).is_ok());
+        assert!(queue_peer_message(&sender, message(), Delivery::Required).is_some());
+        assert!(queue_peer_message(&sender, message(), Delivery::ReconnectRecoverable).is_none());
+        assert!(queue_peer_message(&sender, message(), Delivery::Diagnostic).is_none());
     }
 
     #[test]
     fn cached_begin_preserves_payload_and_allows_disconnected_peer_recovery() {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        queue_cached_begin(&sender, 41, 73);
+        let (sender, mut receiver) = super::super::peer_limits::test_writer(1, 1, 8, 1024 * 1024);
+        queue_peer_message(
+            &sender,
+            NetMsg::BeginSim {
+                frame: 41,
+                start_epoch_ms: 73,
+            },
+            Delivery::ReconnectRecoverable,
+        );
         assert!(matches!(
-            receiver.try_recv().unwrap(),
+            receiver.try_recv().unwrap().msg,
             NetMsg::BeginSim {
                 frame: 41,
                 start_epoch_ms: 73
@@ -754,6 +802,16 @@ mod tests {
         drop(receiver);
         // Cached BeginSim is reconstructible at the next admission, unlike
         // a live-session irreversible control. It must not stop the host.
-        queue_cached_begin(&sender, 42, 74);
+        assert!(
+            queue_peer_message(
+                &sender,
+                NetMsg::BeginSim {
+                    frame: 42,
+                    start_epoch_ms: 74,
+                },
+                Delivery::ReconnectRecoverable,
+            )
+            .is_none()
+        );
     }
 }
