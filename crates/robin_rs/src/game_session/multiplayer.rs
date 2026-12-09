@@ -144,6 +144,11 @@ pub(crate) enum SessionProtocolFailure {
         state: super::runtime::MultiplayerAdmission,
         event: MultiplayerAdmissionEvent,
     },
+    /// A `BeginSim` tried to move the authoritative host off its own frame.
+    #[error(
+        "fatal multiplayer session error: host BeginSim announced frame {announced} but the host is at frame {host}"
+    )]
+    HostBeginFrame { announced: u32, host: u32 },
 }
 
 /// Why a multiplayer session could not be established. Each `Display` is
@@ -765,6 +770,15 @@ impl NetDrain<'_> {
                         "multiplayer: holding BeginSim for a prepared snapshot transition"
                     );
                     return Ok(());
+                }
+                if self.host.transport.local_seat() == robin_engine::player_command::PlayerId::HOST
+                    && frame != self.effective_frame
+                {
+                    return Err(SessionProtocolFailure::HostBeginFrame {
+                        announced: frame,
+                        host: self.effective_frame,
+                    }
+                    .into());
                 }
                 self.host.transport.begin_simulation();
                 crate::observability::event(
@@ -2500,6 +2514,61 @@ mod tests {
         .expect("remote fault must fail the drain");
         assert!(error.to_string().contains("test transport failure"));
         assert!(matches!(error, MultiplayerSessionError::Protocol(_)));
+    }
+
+    /// RH-013: the host is the authority for its own cursor. A `BeginSim` that
+    /// announces another frame is refused before it can move the host.
+    #[test]
+    fn host_rejects_a_begin_frame_it_did_not_announce() {
+        let (mut host, mut manager, mut assets, incoming, _outgoing) = network_drain_fixture();
+        host.transport.test_local_seat(PlayerId::HOST);
+        let mut pending = super::super::runtime::reconciliation::NetworkReconciliation::default();
+        let mut rewind = RewindBuffer::new();
+        incoming
+            .send(NetEvent::BeginSim {
+                frame: 99,
+                start_epoch_ms: 0,
+            })
+            .unwrap();
+        let error = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            0,
+            &mut pending,
+            &mut assets,
+            &mut rewind,
+        )
+        .err()
+        .expect("a host BeginSim must not move the host off its own frame");
+        assert!(
+            error
+                .to_string()
+                .contains("host BeginSim announced frame 99"),
+            "{error}"
+        );
+
+        incoming
+            .send(NetEvent::BeginSim {
+                frame: 0,
+                start_epoch_ms: 0,
+            })
+            .unwrap();
+        let drain = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            0,
+            &mut pending,
+            &mut assets,
+            &mut rewind,
+        )
+        .expect("the host's own frame releases the barrier");
+        assert_eq!(
+            drain.admission_events,
+            [MultiplayerAdmissionEvent::BeginSim {
+                frame: 0,
+                start_epoch_ms: 0,
+            }]
+        );
     }
 
     #[test]
