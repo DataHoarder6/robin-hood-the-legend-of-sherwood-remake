@@ -208,9 +208,9 @@ the message or ends with the session. The behaviour is stated once in
    watchdog tick even when no `ReadyToSim` ever arrives. On expiry the host
    evicts the admitted seats that are unattached or not readiness-complete
    (`peer_sessions.rs:180-201`), logs one warning naming those seats, the
-   budget and the waited time (`server.rs:316-327`), and releases with the
-   host frame plus every ready frame that did arrive, quorum ignored
-   (`server_protocol.rs:115-126`). A seat admitted after the wait began
+   budget and the waited time (`server.rs:316-327`), and releases at the
+   host frame, quorum ignored
+   (`server_protocol.rs:142-150`). A seat admitted after the wait began
    refreshes the budget exactly once (`:91-95`), so a late joiner still gets a
    full load window and a second joiner cannot extend it again. The release is
    still single: `commit` asserts `begun.is_none()` (`:128-131`) and a begun
