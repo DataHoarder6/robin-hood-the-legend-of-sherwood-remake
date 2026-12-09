@@ -471,12 +471,22 @@ impl SectorHandle {
     pub fn arena_index(self) -> Option<crate::fast_find_grid::SectorIndex> {
         self.arena
     }
+
+    /// Compare only the script-facing public number.
+    ///
+    /// This is the explicit lossy comparison for parity boundaries that
+    /// mirror Original's numeric serialization; identity comparisons use
+    /// [`Self::reference`].
+    #[inline]
+    pub fn same_public_number(self, other: impl Into<crate::sector::SectorNumber>) -> bool {
+        self.public == other.into()
+    }
 }
 
 impl PartialEq for SectorHandle {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.public == other.public
+        self.same_public_number(*other)
     }
 }
 
@@ -539,6 +549,13 @@ impl From<SectorHandle> for u16 {
     #[inline]
     fn from(h: SectorHandle) -> u16 {
         h.get()
+    }
+}
+
+impl From<SectorHandle> for crate::sector::SectorNumber {
+    #[inline]
+    fn from(h: SectorHandle) -> Self {
+        h.number()
     }
 }
 
@@ -2488,6 +2505,11 @@ mod tests {
         let second = number_only.with_arena_index(SectorIndex::new(9).unwrap());
         // Legacy number equality is unchanged for script-facing callers.
         assert_eq!(first, second);
+        // The lossy comparison is explicit, while the identity view stays exact.
+        assert!(first.same_public_number(second));
+        assert!(first.same_public_number(number_only));
+        assert!(first.same_public_number(crate::sector::SectorNumber::new(23)));
+        assert!(!first.same_public_number(crate::sector::SectorNumber::new(24)));
         assert_ne!(first.reference(), second.reference());
         assert_ne!(first.reference(), number_only.reference());
         assert_eq!(

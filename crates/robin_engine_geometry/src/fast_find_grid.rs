@@ -907,6 +907,12 @@ pub struct LevelGrid {
 
     /// Lookup from sector_number (i16) to index in `sectors` vec.
     /// Populated during level loading for O(1) sector lookups by number.
+    ///
+    /// This is a legacy O(1) lookup, never an identity: public sector numbers
+    /// repeat in shipped levels, and [`FastFindGrid::add_sector`] inserts
+    /// last-wins, so the map keeps only the most recently added object for a
+    /// number. Code that needs one sector uses
+    /// [`LevelGrid::resolve_position_sector`] instead.
     pub sector_number_map: std::collections::HashMap<crate::sector::SectorNumber, usize>,
 
     /// Cone-limited repulsive points at motion-sector / obstacle
@@ -923,6 +929,99 @@ pub struct LevelGrid {
     /// Fully recomputed on each level load and serialized with the rest of
     /// the level-derived engine state.
     pub shadow_data: std::collections::HashMap<u32, crate::sector::ShadowData>,
+}
+
+/// Why a [`SectorHandle`](crate::position_interface::SectorHandle) does not
+/// name exactly one slot of [`LevelGrid::sectors`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SectorResolutionError {
+    #[error(
+        "sector {number} carries exact arena index {index}, but the grid has {sector_count} sectors"
+    )]
+    ArenaIndexOutOfRange {
+        number: crate::sector::SectorNumber,
+        index: SectorIndex,
+        sector_count: usize,
+    },
+    #[error(
+        "sector {number} carries exact arena index {index}, which names public sector {actual}"
+    )]
+    ArenaNumberConflict {
+        number: crate::sector::SectorNumber,
+        index: SectorIndex,
+        actual: crate::sector::SectorNumber,
+    },
+    #[error("sector {number} has no motion-area sector in the exact arena")]
+    NoPositionSector { number: crate::sector::SectorNumber },
+    #[error("sector {number} is ambiguous in the exact arena: {candidates:?}")]
+    AmbiguousPositionSector {
+        number: crate::sector::SectorNumber,
+        candidates: Vec<SectorIndex>,
+    },
+}
+
+impl LevelGrid {
+    /// Every arena slot carrying `number`, in arena order.
+    pub fn sector_indices_for_number(
+        &self,
+        number: crate::sector::SectorNumber,
+    ) -> Vec<SectorIndex> {
+        self.sectors
+            .iter()
+            .enumerate()
+            .filter(|(_, sector)| sector.sector_number == number)
+            .map(|(index, _)| {
+                SectorIndex::new(index as u32).expect("sector index equals the null sentinel")
+            })
+            .collect()
+    }
+
+    /// Resolve a position reference to one arena slot.
+    ///
+    /// A carried arena identity is authoritative and validated against the
+    /// arena. A number-only reference is accepted only when exactly one
+    /// motion-area sector carries the number; the overwritten
+    /// [`Self::sector_number_map`] is never consulted because it cannot
+    /// represent duplicates.
+    pub fn resolve_position_sector(
+        &self,
+        sector: crate::position_interface::SectorHandle,
+    ) -> Result<SectorIndex, SectorResolutionError> {
+        match sector.reference() {
+            crate::position_interface::SectorReference::Exact { number, index } => {
+                let Some(grid_sector) = self.sectors.get(usize::from(index)) else {
+                    return Err(SectorResolutionError::ArenaIndexOutOfRange {
+                        number,
+                        index,
+                        sector_count: self.sectors.len(),
+                    });
+                };
+                if grid_sector.sector_number != number {
+                    return Err(SectorResolutionError::ArenaNumberConflict {
+                        number,
+                        index,
+                        actual: grid_sector.sector_number,
+                    });
+                }
+                Ok(index)
+            }
+            crate::position_interface::SectorReference::NumberOnly(number) => {
+                let candidates = self
+                    .sector_indices_for_number(number)
+                    .into_iter()
+                    .filter(|index| {
+                        let sector = &self.sectors[usize::from(*index)];
+                        sector.sector_type.is_motion() && sector.sector_type.is_area()
+                    })
+                    .collect::<Vec<_>>();
+                match candidates.as_slice() {
+                    [index] => Ok(*index),
+                    [] => Err(SectorResolutionError::NoPositionSector { number }),
+                    _ => Err(SectorResolutionError::AmbiguousPositionSector { number, candidates }),
+                }
+            }
+        }
+    }
 }
 
 /// Static subset of a door required for building-sector elevation lookup.
@@ -4750,6 +4849,131 @@ mod tests {
             sector_number: crate::sector::SectorNumber::new(sector_number),
             ..Default::default()
         }
+    }
+
+    fn resolver_grid(sectors: &[(crate::sector::SectorType, i16)]) -> FastFindGrid {
+        let mut grid = FastFindGrid::new();
+        grid.size_map(4, 4);
+        grid.allocate_layers(1);
+        for &(sector_type, number) in sectors {
+            grid.add_sector(
+                square_sector(
+                    MapPoint::new(0.0, 0.0),
+                    MapPoint::new(64.0, 64.0),
+                    sector_type,
+                    0,
+                    number,
+                ),
+                0,
+            );
+        }
+        grid
+    }
+
+    #[test]
+    fn resolve_position_sector_prefers_carried_arena_identity() {
+        use crate::position_interface::SectorHandle;
+        use crate::sector::SectorType;
+
+        let grid = resolver_grid(&[
+            (SectorType::MOTION | SectorType::AREA, 7),
+            (SectorType::MOTION | SectorType::AREA, 7),
+        ]);
+        let second = SectorIndex::new(1).unwrap();
+        let handle = SectorHandle::new(7).unwrap().with_arena_index(second);
+        assert_eq!(grid.level.resolve_position_sector(handle), Ok(second));
+        assert!(matches!(
+            grid.level
+                .resolve_position_sector(SectorHandle::new(7).unwrap()),
+            Err(SectorResolutionError::AmbiguousPositionSector { .. })
+        ));
+    }
+
+    #[test]
+    fn resolve_position_sector_rejects_an_ambiguous_public_number() {
+        use crate::position_interface::SectorHandle;
+        use crate::sector::{SectorNumber, SectorType};
+
+        let grid = resolver_grid(&[
+            (SectorType::MOTION | SectorType::AREA, 9),
+            (SectorType::MOTION | SectorType::AREA, 9),
+        ]);
+        assert_eq!(
+            grid.level
+                .resolve_position_sector(SectorHandle::new(9).unwrap()),
+            Err(SectorResolutionError::AmbiguousPositionSector {
+                number: SectorNumber::new(9),
+                candidates: vec![SectorIndex::new(0).unwrap(), SectorIndex::new(1).unwrap()],
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_position_sector_rejects_an_arena_index_with_the_wrong_public_number() {
+        use crate::position_interface::SectorHandle;
+        use crate::sector::{SectorNumber, SectorType};
+
+        let grid = resolver_grid(&[(SectorType::MOTION | SectorType::AREA, 5)]);
+        let index = SectorIndex::new(0).unwrap();
+        let handle = SectorHandle::new(6).unwrap().with_arena_index(index);
+        assert_eq!(
+            grid.level.resolve_position_sector(handle),
+            Err(SectorResolutionError::ArenaNumberConflict {
+                number: SectorNumber::new(6),
+                index,
+                actual: SectorNumber::new(5),
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_position_sector_rejects_an_out_of_range_arena_index() {
+        use crate::position_interface::SectorHandle;
+        use crate::sector::{SectorNumber, SectorType};
+
+        let grid = resolver_grid(&[(SectorType::MOTION | SectorType::AREA, 5)]);
+        let index = SectorIndex::new(3).unwrap();
+        let handle = SectorHandle::new(5).unwrap().with_arena_index(index);
+        assert_eq!(
+            grid.level.resolve_position_sector(handle),
+            Err(SectorResolutionError::ArenaIndexOutOfRange {
+                number: SectorNumber::new(5),
+                index,
+                sector_count: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_position_sector_ignores_non_motion_sectors_for_a_public_number() {
+        use crate::position_interface::SectorHandle;
+        use crate::sector::SectorType;
+
+        let grid = resolver_grid(&[
+            (SectorType::MOTION | SectorType::AREA, 11),
+            (SectorType::DOOR, 11),
+            (SectorType::SHADOW, 11),
+        ]);
+        assert_eq!(
+            grid.level
+                .resolve_position_sector(SectorHandle::new(11).unwrap()),
+            Ok(SectorIndex::new(0).unwrap())
+        );
+    }
+
+    #[test]
+    fn resolve_position_sector_rejects_a_number_without_a_motion_area() {
+        use crate::position_interface::SectorHandle;
+        use crate::sector::{SectorNumber, SectorType};
+
+        let grid = resolver_grid(&[(SectorType::DOOR, 12)]);
+        assert_eq!(
+            grid.level
+                .resolve_position_sector(SectorHandle::new(12).unwrap()),
+            Err(SectorResolutionError::NoPositionSector {
+                number: SectorNumber::new(12),
+            })
+        );
     }
 
     #[test]
