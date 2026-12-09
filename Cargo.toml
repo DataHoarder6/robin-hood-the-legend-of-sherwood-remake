@@ -45,6 +45,7 @@ default-members = [
 version = "0.0.0"
 edition = "2024"
 publish = false
+license = "AGPL-3.0-only"
 
 [workspace.lints.clippy]
 # Compatibility functions retain established signatures; bundling arguments into

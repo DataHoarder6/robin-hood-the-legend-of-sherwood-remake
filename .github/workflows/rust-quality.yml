@@ -70,6 +70,25 @@ jobs:
       - name: Check formatting
         run: bash scripts/check-quality.sh format
 
+  supply-chain:
+    name: Supply chain
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Install pinned cargo-deny
+        # Version from the nixpkgs pin in flake.lock, read with
+        # `nix eval --raw nixpkgs#cargo-deny.version`.
+        run: cargo install cargo-deny --version 0.21.0 --locked
+
+      - name: Check advisories, bans, licenses and sources
+        run: cargo deny check
+
   test:
     name: Rust / ${{ matrix.suite }}
     needs: release-plan

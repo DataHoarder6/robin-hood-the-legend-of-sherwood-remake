@@ -1,0 +1,98 @@
+# Supply-chain policy for the workspace. `cargo deny check` runs it in CI;
+# docs/SUPPLY_CHAIN.md records every git/fork source and its exit plan.
+
+[graph]
+# An optional dependency is still compiled code when a feature selects it.
+all-features = true
+
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Unmaintained/unsound transitive crates are reported for the workspace's own
+# dependency choices, not for every crate 909 packages happen to pull in.
+unmaintained = "workspace"
+yanked = "deny"
+unused-ignored-advisory = "warn"
+# Accepted risk for the committed lockfile. Each entry names the advisory and
+# the update that retires it; the expiry forces a re-check even if nobody
+# touches the file. `id` entries cover advisories; `crate@version` entries cover
+# yanked releases, which have no advisory id.
+ignore = [
+    # zip 8.6.0, pulled only by velopack 1.2.161 (updater): no fixed 8.x is
+    # published, so the fix needs a velopack release on a newer zip.
+    { id = "RUSTSEC-2026-0367", reason = "velopack pins zip ^8.6; no fixed 8.x - upgrade velopack", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0368", reason = "velopack pins zip ^8.6; no fixed 8.x - upgrade velopack", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0369", reason = "velopack pins zip ^8.6; no fixed 8.x - upgrade velopack", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0429", reason = "velopack pins zip ^8.6; no fixed 8.x - upgrade velopack", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0545", reason = "velopack pins zip ^8.6; no fixed 8.x - upgrade velopack", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0546", reason = "velopack pins zip ^8.6; no fixed 8.x - upgrade velopack", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0547", reason = "velopack pins zip ^8.6; no fixed 8.x - upgrade velopack", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0548", reason = "velopack pins zip ^8.6; no fixed 8.x - upgrade velopack", expiry = "2027-03-09" },
+    # A compatible fixed release exists for each of these; the lockfile update
+    # is owed separately from this gate.
+    { id = "RUSTSEC-2026-0384", reason = "interval race; tokio 1.54.1 fixes it", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0385", reason = "non-constant-time mask; ctutils 0.4.9 fixes it", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0486", reason = "unsound xattr; rustix 1.1.6 fixes it", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 scalar bug; curve25519-dalek 5.1.0 fixes it", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0649", reason = "JSON parsing; serde_json 1.0.157 fixes it", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0650", reason = "JSON parsing; serde_json 1.0.157 fixes it", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0659", reason = "JSON parsing; serde_json 1.0.157 fixes it", expiry = "2027-03-09" },
+    # No compatible fixed release exists yet.
+    { id = "RUSTSEC-2026-0459", reason = "SQLite CVE via sqlx-sqlite; upgrade sqlx", expiry = "2027-03-09" },
+    { id = "RUSTSEC-2026-0592", reason = "url origin() overflow; upgrade url", expiry = "2027-03-09" },
+    # Yanked releases in the lockfile; their successors exist.
+    { crate = "serde@1.0.229", reason = "yanked; update the lockfile", expiry = "2027-03-09" },
+    { crate = "serde_core@1.0.229", reason = "yanked; update the lockfile", expiry = "2027-03-09" },
+    { crate = "serde_derive@1.0.229", reason = "yanked; update the lockfile", expiry = "2027-03-09" },
+    { crate = "tokio@1.54.0", reason = "yanked; update the lockfile to tokio 1.54.1", expiry = "2027-03-09" },
+    { crate = "pin-project-lite@0.2.17", reason = "yanked; update the lockfile to pin-project-lite 0.2.19", expiry = "2027-03-09" },
+]
+
+[bans]
+# Hundreds of transitive duplicates are normal in this graph; cargo-deny lists
+# them as warnings, and a new duplicate stays visible in the job log.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[bans.workspace-dependencies]
+# 18 crates are declared independently by several members; consolidating them
+# is workspace-wide hygiene work, so the check reports rather than gates.
+duplicates = "warn"
+unused = "deny"
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "bzip2-1.0.6",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "WTFPL", # ffmpeg-next / ffmpeg-sys-next bindings only
+    "Zlib",
+]
+
+[licenses.private]
+# Workspace crates are never published; their license is the root LICENSE.md.
+ignore = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# The in-tree patch forks (docs/SUPPLY_CHAIN.md). Cargo normalizes a trailing
+# `.git` away, so these match the Cargo.toml URLs.
+allow-git = [
+    "https://github.com/phiresky/bitcode",
+    "https://github.com/phiresky/wgpu-hal",
+    "https://github.com/phiresky/winit",
+]
