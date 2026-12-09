@@ -103,9 +103,13 @@ budget is the difficulty dial and must not also be a reward dial.
 
 ## Behaviour
 
-A summoned actor takes the caller as `master`, inherits its goal (last known
-player position or the door rally point), sweeps, and falls back to `Default` at
-the entry point. Authored alert paths remain optional mission data.
+A summoned actor enters through the chosen reinforcement door (walking through
+it, then a random step aside) or off-map entry (walking to its target point),
+sweeps, and falls back to `Default` at the entry point. No caller goal is
+inherited: there is no last-known-player-position or door-rally goal — a door
+rally goal would have to be built from the canonical door table
+(`House::door_indices`), not from stored rally points. Authored alert paths
+remain optional mission data.
 
 When the alarm decays to Green, summoned actors walk back to a reinforcement
 point and go inactive — the exit a merry man already uses.
