@@ -603,7 +603,8 @@ impl SaveGameManager {
 
     /// Create a manager rooted at the active profile's save subdirectory
     /// (`<root>/Profile_NNN/`). Loads the existing slot index from
-    /// `saves.json` if present; otherwise starts empty.
+    /// `saves.json`, rebuilding it from payload headers when it is unusable; a
+    /// missing index starts empty.
     pub fn open_for_context(
         application_context: &crate::host::ApplicationContext,
     ) -> Result<Self, String> {
