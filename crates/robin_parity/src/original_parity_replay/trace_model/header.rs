@@ -218,6 +218,9 @@ impl TraceSimConfig {
             // Reusable cloaks are an opt-in extension and must never alter
             // original-parity traces.
             reusable_cloaks: false,
+            // Non-lethal combat is a post-port option and stays off in original traces.
+            knock_out_instead_of_kill: false,
+            unhorse_instead_of_kill: false,
             // Item rebalances and their extra cue are post-port extensions.
             item_gameplay: robin_engine::gameplay_config::ItemGameplayConfig::classic(),
             noise_distraction_feedback: false,
