@@ -196,6 +196,8 @@ def replace_index(readme: str, index: str) -> str:
             f"{README_NAME} must contain exactly one {BEGIN} and one {END}"
         )
     before, rest = readme.split(BEGIN)
+    if END not in rest:
+        raise ValueError(f"{README_NAME} must contain {BEGIN} before {END}")
     _, after = rest.split(END)
     return f"{before}{BEGIN}\n{index}\n{END}{after}"
 
@@ -224,7 +226,11 @@ def main(argv: list[str]) -> int:
     if current == expected:
         return 0
     if not check:
-        readme_path.write_text(expected, encoding="utf-8")
+        try:
+            readme_path.write_text(expected, encoding="utf-8")
+        except OSError as error:
+            print(f"generate_scripts_readme: {error}", file=sys.stderr)
+            return 1
         return 0
 
     sys.stderr.writelines(

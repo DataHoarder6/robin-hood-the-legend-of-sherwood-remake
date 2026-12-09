@@ -121,6 +121,41 @@ class GenerateScriptsReadmeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn(generate_scripts_readme.BEGIN, result.stderr)
 
+    def test_end_marker_before_begin_is_refused_with_a_named_message(self) -> None:
+        self.write("alpha.sh", "#!/usr/bin/env bash\n# Does one thing.\n")
+        self.readme.write_text(
+            "# Scripts\n\n"
+            f"{generate_scripts_readme.END}\n"
+            f"{generate_scripts_readme.BEGIN}\n",
+            encoding="utf-8",
+        )
+        result = self.run_generator()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            f"must contain {generate_scripts_readme.BEGIN} before {generate_scripts_readme.END}",
+            result.stderr,
+        )
+        self.assertNotIn("unpack", result.stderr)
+
+    def test_unwritable_readme_is_reported_cleanly(self) -> None:
+        self.write("alpha.sh", "#!/usr/bin/env bash\n# Does one thing.\n")
+        self.readme.write_text(
+            "# Scripts\n\n"
+            f"{generate_scripts_readme.BEGIN}\n"
+            f"{generate_scripts_readme.END}\n",
+            encoding="utf-8",
+        )
+        self.readme.chmod(0o444)
+        self.addCleanup(lambda: self.readme.chmod(0o644))
+        result = self.run_generator()
+        if result.returncode == 0:
+            # Running as root ignores the read-only bit; the clean-error path
+            # cannot be exercised on this host.
+            self.skipTest("read-only bit is not honoured for this user")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("generate_scripts_readme:", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_block_comment_header_in_a_node_script(self) -> None:
         self.write(
             "worker.mjs",
