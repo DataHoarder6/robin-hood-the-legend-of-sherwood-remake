@@ -17,6 +17,11 @@ until a version bump gives it a migration arm; a new version without a
 migration arm is a compile error. A payload document carrying fields the
 current graph does not own is rejected.
 
+Loading keeps the file's source version on the decoded header, because the
+save catalog and the autosave manifest identity are compared against it. New
+captures carry the current version, and only the current version is written to
+disk.
+
 ## History
 
 Recent entries are newest-first, then the early Rust format is oldest-first.
