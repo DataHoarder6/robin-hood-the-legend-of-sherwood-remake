@@ -1178,13 +1178,17 @@ fn mission_payload_roundtrips_independently() {
         .audio_durations_ms
         .insert("sounds/arrow.opus".into(), 1_234);
     let encoded = encode_mission_native(&mission);
-    assert_eq!(&encoded[..8], b"RHMISN15");
+    assert_eq!(&encoded[..8], b"RHMISN16");
     let mut previous_version = encoded.clone();
-    previous_version[..8].copy_from_slice(b"RHMISN13");
-    previous_version[8..12].copy_from_slice(&13u32.to_le_bytes());
-    assert!(
+    previous_version[..8].copy_from_slice(b"RHMISN15");
+    previous_version[8..12].copy_from_slice(&15u32.to_le_bytes());
+    let previous_error =
         decode_mission_compressed(&zstd_compress_with_window(&previous_version, 30).unwrap())
-            .is_err()
+            .unwrap_err()
+            .to_string();
+    assert!(
+        previous_error.contains("unsupported shipping mission version 15"),
+        "{previous_error}"
     );
     let compressed = zstd_compress_with_window(&encoded, 30).unwrap();
     let decoded = decode_mission_compressed(&compressed).unwrap();

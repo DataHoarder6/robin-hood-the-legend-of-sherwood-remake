@@ -889,8 +889,8 @@ static GLOBAL: OnceLock<Arc<ShippingAssets>> = OnceLock::new();
 mod v24_contract;
 
 #[cfg(test)]
-#[path = "shipping_v15_contract.rs"]
-mod v15_contract;
+#[path = "shipping_v16_contract.rs"]
+mod v16_contract;
 
 #[cfg(test)]
 #[path = "shipping_v18_contract.rs"]

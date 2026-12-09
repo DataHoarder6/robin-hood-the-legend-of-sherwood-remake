@@ -1,5 +1,5 @@
 //! Frozen VQ shipping-codec contract (datadir v18 and later: v17 codec
-//! generation, currently carried by datadir v24 / mission v15).
+//! generation, currently carried by datadir v24 / mission v16).
 //!
 //! The converter (`convert_datadir`) writes one `sprite_codec` blob per RHS
 //! chunk; the runtime decodes it at mission install. This module pins the
@@ -10,7 +10,7 @@
 //! it must not silently change what a player sees or what the simulation
 //! hit-tests.
 //!
-//! The older `shipping_v15_contract.rs` / `shipping_v24_contract.rs` files
+//! The older `shipping_v16_contract.rs` / `shipping_v24_contract.rs` files
 //! pin the container layouts. This file pins the VQ payload they carry.
 use super::*;
 use crate::frame_holder::{FrameDictionary, SHADOW_KEY, TRANSPARENT_COLOR_16};
@@ -163,6 +163,12 @@ fn shipped_materialized_bank() -> ShippingSpriteBank {
     bank.clone()
 }
 
+/// Header the VQ wire digest below was blessed under. The live header is
+/// asserted here and pinned field by field by the mission layout contract
+/// (`shipping_v16_contract`); normalizing it keeps this digest about the VQ
+/// payload framing instead of invalidating it on every mission version bump.
+const VQ_WIRE_DIGEST_HEADER: [u8; 12] = *b"RHMISN15\x0f\0\0\0";
+
 #[test]
 fn shipping_vq_blob_and_wire_bytes_are_frozen() {
     let chunks = frozen_chunks();
@@ -171,7 +177,10 @@ fn shipping_vq_blob_and_wire_bytes_are_frozen() {
     for chunk in &chunks {
         blob_hash.update((chunk.blob.len() as u64).to_le_bytes());
         blob_hash.update(&chunk.blob);
-        let encoded = encode_mission_native(&chunk_mission(chunk));
+        let mut encoded = encode_mission_native(&chunk_mission(chunk));
+        assert_eq!(&encoded[..8], &SHIPPING_MISSION_MAGIC);
+        assert_eq!(&encoded[8..12], &SHIPPING_MISSION_VERSION.to_le_bytes());
+        encoded[..12].copy_from_slice(&VQ_WIRE_DIGEST_HEADER);
         wire_hash.update((encoded.len() as u64).to_le_bytes());
         wire_hash.update(&encoded);
     }

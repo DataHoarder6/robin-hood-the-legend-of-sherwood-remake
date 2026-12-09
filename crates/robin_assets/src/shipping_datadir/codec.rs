@@ -66,6 +66,12 @@ use super::*;
 // Datadir v23 / mission v14: lifts retain optional authored endpoint identities.
 // Datadir v24 / mission v15: motion data retains binary-level shortcut
 // semantics separately from exact clearance checks for authored geometry.
+// Mission v16: fields were added to v15's nested mission records after v15
+// was declared (staged soldiers, prepared door approaches, typed
+// reinforcement points, tactic reinforcement budgets). v15 data therefore
+// does not decode with this build, and v16 names the layout those additions
+// produce. The datadir layout is unchanged (mission payloads are separate
+// files), so only the mission magic advances.
 // Release checklist: a version bump must ship with regenerated datadir.bin and
 // affected mission payloads, not just changed constants. Update the matching
 // magic tags and schema contract fixtures; package and validate the
@@ -76,9 +82,13 @@ use super::*;
 // a bump; gameplay-only changes do not. Supporting an older layout requires an
 // explicit decoder/migration, since bitcode does not infer missing fields.
 pub(super) const SHIPPING_DATADIR_MAGIC: [u8; 8] = *b"RHDDNA24";
-pub(super) const SHIPPING_MISSION_MAGIC: [u8; 8] = *b"RHMISN15";
+pub(super) const SHIPPING_MISSION_MAGIC: [u8; 8] = *b"RHMISN16";
+/// The mission magic's version-independent prefix: a payload carrying it is a
+/// mission payload of some version, so a mismatch can name that version
+/// instead of reporting an opaque magic or bitcode failure.
+const SHIPPING_MISSION_MAGIC_FAMILY: &[u8] = b"RHMISN";
 pub const SHIPPING_DATADIR_VERSION: u32 = 24;
-pub const SHIPPING_MISSION_VERSION: u32 = 15;
+pub const SHIPPING_MISSION_VERSION: u32 = 16;
 
 /// Encode the versioned native-bitcode payload stored inside `datadir.bin`.
 pub fn encode_native(datadir: &ShippingDatadir) -> Vec<u8> {
@@ -130,12 +140,19 @@ pub fn decode_mission_compressed(compressed: &[u8]) -> Result<ShippingMission> {
         ));
     };
     if header[..8] != SHIPPING_MISSION_MAGIC {
+        if header.starts_with(SHIPPING_MISSION_MAGIC_FAMILY) {
+            let version =
+                u32::from_le_bytes(header[8..12].try_into().expect("fixed header length"));
+            return Err(anyhow!(
+                "unsupported shipping mission version {version}; expected {SHIPPING_MISSION_VERSION}; regenerate mission parts"
+            ));
+        }
         return Err(anyhow!("shipping mission payload has invalid magic"));
     }
     let version = u32::from_le_bytes(header[8..12].try_into().expect("fixed header length"));
     if version != SHIPPING_MISSION_VERSION {
         return Err(anyhow!(
-            "unsupported shipping mission version {version}; expected {SHIPPING_MISSION_VERSION}"
+            "unsupported shipping mission version {version}; expected {SHIPPING_MISSION_VERSION}; regenerate mission parts"
         ));
     }
     bitcode::decode(payload)

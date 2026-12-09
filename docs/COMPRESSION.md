@@ -4542,7 +4542,7 @@ experiment: the converter emits `SpriteVqChunk` blobs, the mission bitcode
 carries them, and install decodes them into the exact bank grids. The older
 "library only — not yet wired" wording in `NEW_FEATURES.md` was stale; the
 v9/v10 schema sections above are the actual integration record. Today the
-codec generation is v17 (match gating), carried by datadir v24 / mission v15.
+codec generation is v17 (match gating), carried by datadir v24 / mission v16.
 
 `crates/robin_assets/src/shipping_v18_contract.rs` freezes that whole chain
 for the first time: three representative grids (standalone, base-coded, and
