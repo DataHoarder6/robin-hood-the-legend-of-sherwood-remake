@@ -5106,7 +5106,7 @@ fn install_unrelated_multi_exit_building_actor(
         level.sectors.push(GridSector {
             bounding_box: crate::coordinates::MapBBox::new(),
             sector_type: if index == 0 {
-                SectorType::BUILDING
+                SectorType::MOTION | SectorType::AREA | SectorType::BUILDING
             } else {
                 SectorType::MOTION | SectorType::AREA
             },

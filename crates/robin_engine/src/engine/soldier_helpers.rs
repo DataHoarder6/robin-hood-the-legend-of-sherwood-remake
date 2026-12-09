@@ -1591,7 +1591,11 @@ mod tests {
 
         let level = std::sync::Arc::make_mut(&mut engine.world.fast_grid_mut().level);
         for (sector_number, sector_type, layer) in [
-            (building_sector, SectorType::BUILDING, 6),
+            (
+                building_sector,
+                SectorType::MOTION | SectorType::AREA | SectorType::BUILDING,
+                6,
+            ),
             (outside_sector, SectorType::MOTION | SectorType::AREA, 0),
         ] {
             let index = level.sectors.len();

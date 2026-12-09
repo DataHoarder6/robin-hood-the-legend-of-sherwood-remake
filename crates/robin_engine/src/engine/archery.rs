@@ -3560,7 +3560,9 @@ mod tests {
         level.sectors.push(crate::fast_find_grid::GridSector {
             points: Vec::new(),
             bounding_box: crate::coordinates::MapBBox::new(),
-            sector_type: crate::sector::SectorType::BUILDING,
+            sector_type: crate::sector::SectorType::MOTION
+                | crate::sector::SectorType::AREA
+                | crate::sector::SectorType::BUILDING,
             layer: 0,
             sector_number: crate::sector::SectorNumber::new(raw_sector as i16),
             door_index: None,

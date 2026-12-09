@@ -358,7 +358,7 @@ fn owner_tail_and_empty_common_drain_do_not_draw_unrelated_building_exit_gate() 
         level.sectors.push(GridSector {
             bounding_box: crate::coordinates::MapBBox::new(),
             sector_type: if index == 0 {
-                SectorType::BUILDING
+                SectorType::MOTION | SectorType::AREA | SectorType::BUILDING
             } else {
                 SectorType::MOTION | SectorType::AREA
             },

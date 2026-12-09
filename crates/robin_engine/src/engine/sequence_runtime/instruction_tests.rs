@@ -80,7 +80,9 @@ fn same_building_seek_keeps_synchronously_launched_post_seek_selection() {
         .insert(crate::sector::SectorNumber::new(1), 0);
     level.sectors.push(crate::fast_find_grid::GridSector {
         bounding_box: level.map_bbox,
-        sector_type: crate::sector::SectorType::BUILDING,
+        sector_type: crate::sector::SectorType::MOTION
+            | crate::sector::SectorType::AREA
+            | crate::sector::SectorType::BUILDING,
         sector_number: crate::sector::SectorNumber::new(1),
         ..Default::default()
     });
