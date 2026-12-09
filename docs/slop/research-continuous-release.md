@@ -21,7 +21,7 @@ owns the authority deviation, and this file owns the gap analysis.
 | Nightly lane | latest prerelease `nightly-2026-11-24-2057-9236a8ae0400`, 8 assets, target commit `9236a8ae0400` | `curl -fsS 'https://api.github.com/repos/DataHoarder6/robin-hood-the-legend-of-sherwood-remake/releases?per_page=5'` |
 | Live web (public origin) | `https://robinhood.phiresky.xyz/wasm/latest.json`: `short=9137a1cbaf70`, `commit=9137a1cbaf7090efdf5420e3b4799d798e0d1ef3`, `builtAt=2026-10-09T14:28:57Z`. That commit resolves in **no** public release/tag and returns API 422 "No commit found" in the DataHoarder6 repo | `curl -fsS https://robinhood.phiresky.xyz/wasm/latest.json`; `curl -sS https://api.github.com/repos/DataHoarder6/robin-hood-the-legend-of-sherwood-remake/commits/9137a1cbaf7090efdf5420e3b4799d798e0d1ef3` |
 | Live web (estate origin) | Not read: `robin.jautis.lt` is behind Basic Auth and the credential is not in this repo; check on `oci-vm` only | [web-native-release-parity.md](web-native-release-parity.md) §1 and §4; `~/nixos-config/hosts/oci-vm/caddy.nix` |
-| Seat pin | `~/nixos-config/flake.nix` (origin/main) pins `?rev=95ab7b9dbdf25725789086ea83fd6a78a4479e1b`, which is the `v0.2.0` **tag object**; seats are two MINORs behind the latest stable tag | `git -C ~/nixos-config show origin/main:flake.nix`; `git ls-remote fork 'refs/tags/v*'`; `just apps-sync` installs from that pin (`~/nixos-config/scripts/apps-sync.sh`) |
+| Seat pin | `~/nixos-config/packages/robin-binary/default.nix` pins the release as version + AppImage URL + hash; `apps.txt` lists `robin` and `just apps-sync` installs it (nixos-config ADR 0026). The 2026-11-25 snapshot found a `?rev=` flake input two MINORs behind; that model is superseded | `git -C ~/nixos-config show origin/main:packages/robin-binary/default.nix`; `git ls-remote fork 'refs/tags/v*'`; `just apps-sync` installs from that pin (`~/nixos-config/scripts/apps-sync.sh`) |
 | Web deploy script | `scripts/deploy_web_jautis.sh` **is** on `fork/main`; [web-native-release-parity.md](web-native-release-parity.md) §2 and §4 still say it is branch-only and must be landed — stale doc | `git cat-file -e fork/main:scripts/deploy_web_jautis.sh` |
 
 The three delivery chains are independent: a GitHub release for a tag, a
@@ -120,7 +120,7 @@ release.
 | `robin --version` preflight on every seat | RELEASES.md step 5, PLAY.md | A mismatched commit cannot join; scriptable part is cheap, real two-seat session is opt-in | Scriptable comparison yes; live two-seat play stays human (`HUMAN_GATE`) |
 | Live issue-smoke result | RELEASES.md step 6, BUG_REPORTS.md | The smoke writes to the tracker; a runner opts in deliberately | No — keep opt-in; record "harness unavailable" instead of claiming a pass |
 | Tag push and native dispatch | RELEASES.md step 7, `auto-release.sh` | Tag push is not a reliable trigger; dispatch against the ref is the known-good path | Already automated; add wait + asset read-back and an idempotent re-dispatch |
-| Pin the tag's commit as `?rev=` in `~/nixos-config/flake.nix`, land, `just apps-sync` on each seat | RELEASES.md step 8, ADR 0011, contract §Scope | Seats have no channel; the commit pin *is* the delivery mechanism, and installs touch machines outside the run | No — machine repo and seats stay with the owner; the director may only report the pin as pending |
+| Pin the tag's release in `~/nixos-config/packages/robin-binary/default.nix`, land, `just apps-sync` on each seat | RELEASES.md step 8, ADR 0011, contract §Scope | Seats have no channel; the package pin *is* the delivery mechanism, and installs touch machines outside the run | No — machine repo and seats stay with the owner; the director may only report the pin as pending |
 | Publish web from the same tag on `oci-vm`, then run the blocking parity check | RELEASES.md step 9, `deploy_web_jautis.sh`, `release-parity-check.sh` | Origin-bound bytes and Caddy roots live on another machine; no deploy module owns them | Only via a human-landed workflow/entry point with narrowly scoped credentials; not by editing Nix mid-run |
 | Real Windows seat session | ADR 0010, UNATTENDED.md §Windows as a human gate | Wine replay proves toolchain/FP/locale, not OS-layer behavior | No — `HUMAN_GATE` remains human |
 | Credentials and CI/deploy definitions | UNATTENDED.md §Risk routing, research row 21 | Least privilege; provider defaults to humans for deployment authority | No — provisioned by the owner, then called by automation |
@@ -194,7 +194,7 @@ gate, add tag moves, or give the director authority over machine config.
 - `.github/workflows/*`, `scripts/land.sh`, `scripts/remote-check.sh`,
   `scripts/release*.sh`, Nix files and secrets (director `edit` denies,
   UNATTENDED.md §Risk routing).
-- The machine repo's `?rev=` pin, `just apps-sync`, installs and seat launches
+- The machine repo's package pin, `just apps-sync`, installs and seat launches
   (ADR 0011 and RELEASES.md step 8).
 - Real Windows seat sessions, live issue-smoke opt-in, and credential
   provisioning for Cloudflare/Caddy/build-host access.
@@ -212,5 +212,5 @@ curl -fsS 'https://api.github.com/repos/DataHoarder6/robin-hood-the-legend-of-sh
 curl -fsS 'https://api.github.com/repos/DataHoarder6/robin-hood-the-legend-of-sherwood-remake/actions/workflows/native-release.yml/runs?per_page=20'
 curl -fsS 'https://api.github.com/repos/DataHoarder6/robin-hood-the-legend-of-sherwood-remake/actions/runs/45066319166/jobs'
 curl -fsS 'https://robinhood.phiresky.xyz/wasm/latest.json'
-git -C ~/nixos-config show origin/main:flake.nix
+git -C ~/nixos-config show origin/main:packages/robin-binary/default.nix
 ```

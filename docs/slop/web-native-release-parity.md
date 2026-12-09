@@ -20,7 +20,8 @@ curl -fsS https://robin.jautis.lt/wasm/<short>/manifest.json   # Basic Auth; ~/n
   ([native-release.yml#L6-L18](../../.github/workflows/native-release.yml#L6-L18),
   [#L162-L186](../../.github/workflows/native-release.yml#L162-L186),
   [#L352-L403](../../.github/workflows/native-release.yml#L352-L403)). Seats
-  install the tag's commit through the machine repo's flake pin, not a channel
+  install the tag's AppImage through the machine repo's package pin
+  (`packages/robin-binary/default.nix`), not a channel
   ([RELEASES.md#L3-L12](../RELEASES.md#L3-L12),
   `~/nixos-config/modules/system/robin-hood.nix:13-21`). The web site is a pair
   of Caddy `file_server` roots on `oci-vm`
@@ -133,8 +134,9 @@ Use `v0.5.0` as the worked example. Do not move an existing tag; cut a new one.
    `scripts/deploy_web_jautis.sh v0.5.0`. The build stays on the build host;
    `oci-vm` only stages and swaps static files
    ([deploy_web_jautis.sh#L6-L9](../../scripts/deploy_web_jautis.sh#L6-L9)).
-5. Pin the tag's commit in the machine repo's `robin-hood` flake input, land
-   it, then run `just apps-sync` on every seat
+5. Pin the tag's release in the machine repo's
+   `packages/robin-binary/default.nix` (version + AppImage URL + hash), land it,
+   then run `just apps-sync` on every seat
    ([RELEASES.md#L88-L91](../RELEASES.md#L88-L91)).
 6. **Blocking parity gate before announcement.** Put the check in a script
    that the checklist invokes; do not leave it as prose. Require all of:
@@ -152,8 +154,8 @@ Use `v0.5.0` as the worked example. Do not move an existing tag; cut a new one.
 7. **Rollback.** Web: restore the retained trees, signer then public
    ([deploy_web_jautis.sh#L95-L104](../../scripts/deploy_web_jautis.sh#L95-L104)).
    Native: never move or delete the tag or release assets; re-pin the previous
-   tag's commit in the machine repo, land, and `just apps-sync`. A fix gets a
-   new tag with a higher version — regressing package versions are rejected
+   release's package version in the machine repo, land, and `just apps-sync`.
+   A fix gets a new tag with a higher version — regressing package versions are rejected
    ([native-release.yml#L188-L199](../../.github/workflows/native-release.yml#L188-L199),
    [package_version.ts#L58-L102](../../scripts/release/package_version.ts#L58-L102)).
    The Cloudflare Workers path is untouched by either rollback.

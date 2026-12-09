@@ -33,8 +33,9 @@ existing tag re-verifies the same release; tags are immutable and never moved.
 Consecutive MINOR releases depend on the mechanical bump and notes prepared
 from landed sources, not on a new interview per release.
 
-The script never edits the machine repo's `?rev=` pin, never runs the seat sync,
-never installs and never launches the game. Those steps stay with the owner;
+The script never edits the machine repo's package pin
+(`packages/robin-binary/default.nix` in `~/nixos-config`), never runs the seat
+sync, never installs and never launches the game. Those steps stay with the owner;
 [RELEASES.md](../RELEASES.md) keeps describing them. MAJOR bumps, moving an
 existing tag and any ambiguity about the contract are `NEEDS-DECISION`, not
 autonomous actions. Two prior known-good AppImages are retained by
@@ -44,7 +45,7 @@ autonomous actions. Two prior known-good AppImages are retained by
 ## Consequences
 
 - The loop can publish a low-risk batch without a mid-run question. The human
-  still owns MAJOR versions, the machine pin and every seat.
+  still owns MAJOR versions, the package pin and every seat.
 - Release evidence is the same release gate the human path uses; the loop adds
   no weaker test and no second release mechanism.
 - The deviation is narrow and testable: every refusal is a named reason in
