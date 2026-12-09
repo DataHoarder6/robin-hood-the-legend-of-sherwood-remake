@@ -89,10 +89,6 @@ pub const HIGHSCORES_DATABASE_SCHEMA_VERSION: i64 = 8;
 /// artifact. Older schemas are rejected rather than normalized.
 pub const CURRENT_RANKED_REPLAY_SCHEMA_VERSION_V1: u32 = robin_run_types::REPLAY_SCHEMA_VERSION;
 
-/// Exact multiplayer wire protocol of the verifier and current clients. A
-/// replay recorded under another network protocol is not rankable.
-pub const CURRENT_RANKED_NETWORK_PROTOCOL_VERSION_V1: u32 = robin_run_types::NET_PROTOCOL_VERSION;
-
 #[cfg(test)]
 mod tests {
     #[test]

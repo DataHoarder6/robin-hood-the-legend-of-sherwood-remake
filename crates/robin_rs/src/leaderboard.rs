@@ -22,10 +22,5 @@ mod tests {
             robin_engine::replay::REPLAY_SCHEMA_VERSION,
             "ranked submissions must accept the replay format produced by this engine"
         );
-        assert_eq!(
-            robin_run_protocol::CURRENT_RANKED_NETWORK_PROTOCOL_VERSION_V1,
-            robin_engine::multiplayer::NET_PROTOCOL_VERSION,
-            "ranked verification must accept this client's network protocol"
-        );
     }
 }
