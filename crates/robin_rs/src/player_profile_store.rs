@@ -119,11 +119,7 @@ mod tests {
             manager.active_index = Some(active_index);
             let mut native = vec![b' '; 8193];
             native.extend(serde_json::to_vec(&manager).unwrap());
-            let browser = serde_json::to_string(&ProfileArchiveEnvelope {
-                schema_version: PROFILE_ARCHIVE_SCHEMA_VERSION,
-                manager: &manager,
-            })
-            .unwrap();
+            let browser = encode_profile_archive(&manager).unwrap();
             let native =
                 decode_native_archive(std::io::BufReader::new(native.as_slice()), "selected");
             let browser = decode_profile_archive(&browser, "selected");
@@ -466,19 +462,17 @@ mod tests {
         manager.create_profile("Robin".into(), DifficultyLevel::Medium);
         manager.set_active(0);
         let encoded = encode_profile_archive(&manager).unwrap();
-        let legacy = serde_json::to_string(&ProfileArchiveEnvelope {
-            schema_version: PROFILE_ARCHIVE_SCHEMA_VERSION,
-            manager: manager.clone(),
-        })
-        .unwrap();
-        assert_eq!(encoded, legacy);
         let decoded = decode_profile_archive(&encoded, "selected").unwrap();
         assert_eq!(decoded.save_directory, "selected");
         assert_eq!(decoded.profiles[0].name, "Robin");
         let mut document: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         document["schema_version"] = 999.into();
         assert!(decode_profile_archive(&document.to_string(), "selected").is_err());
-        document["schema_version"] = 1.into();
+        document["schema_version"] = PROFILE_ARCHIVE_SCHEMA_VERSION.into();
+        document["sha256"] = "0".repeat(64);
+        assert!(decode_profile_archive(&document.to_string(), "selected").is_err());
+        document["sha256"] =
+            serde_json::from_str::<serde_json::Value>(&encoded).unwrap()["sha256"].clone();
         document["manager"]["active_index"] = 99.into();
         assert!(decode_profile_archive(&document.to_string(), "selected").is_err());
         document["manager"]["active_index"] = 0.into();
@@ -544,7 +538,15 @@ mod tests {
         let document: serde_json::Value =
             serde_json::from_slice(&fs::read(directory.path().join("profiles.json")).unwrap())
                 .unwrap();
-        assert_eq!(document["schema_version"], serde_json::json!(1));
+        assert_eq!(
+            document["schema_version"],
+            serde_json::json!(PROFILE_ARCHIVE_SCHEMA_VERSION)
+        );
+        assert!(
+            document["sha256"]
+                .as_str()
+                .is_some_and(|sha| sha.len() == 64)
+        );
         assert!(document["manager"].is_object());
     }
 
@@ -574,15 +576,18 @@ mod tests {
 pub const BROWSER_SAVE_DIRECTORY: &str = "browser-save";
 
 /// Schema version of the one profile archive envelope, shared by both
-/// platforms.
-pub(crate) const PROFILE_ARCHIVE_SCHEMA_VERSION: u32 = 1;
+/// platforms. Schema 2 seals the manager with a sha256 over its exact
+/// serialized bytes; a schema-1 envelope is no longer accepted.
+pub(crate) const PROFILE_ARCHIVE_SCHEMA_VERSION: u32 = 2;
 
 /// One envelope for the profile archive on every platform.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProfileArchiveEnvelope<T = PlayerProfileManager> {
+struct ProfileArchiveEnvelope<'a, T = PlayerProfileManager> {
     schema_version: u32,
-    manager: T,
+    sha256: String,
+    #[serde(borrow)]
+    manager: std::borrow::Cow<'a, T>,
 }
 
 /// Why one profile archive was refused before it was trusted.
@@ -605,12 +610,19 @@ impl From<ProfileArchiveError> for std::io::Error {
 /// Encode the one archive document, refusing it before publication when it
 /// exceeds the shared limit.
 pub(crate) fn encode_profile_archive(manager: &PlayerProfileManager) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+
     manager
         .validate_archive()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let manager_json = serde_json::to_string(manager).map_err(ProfileArchiveError::Malformed)?;
+    let manager_raw = serde_json::value::RawValue::from_string(manager_json)
+        .map_err(ProfileArchiveError::Malformed)?;
+    let sha256 = hex::encode(Sha256::digest(manager_raw.get().as_bytes()));
     let serialized = serde_json::to_string(&ProfileArchiveEnvelope {
         schema_version: PROFILE_ARCHIVE_SCHEMA_VERSION,
-        manager,
+        sha256,
+        manager: std::borrow::Cow::Borrowed(manager_raw),
     })
     .map_err(|error| std::io::Error::other(ProfileArchiveError::Malformed(error)))?;
     if serialized.len() > crate::persistence_input::PROFILE_ARCHIVE_BYTES {
@@ -638,13 +650,14 @@ fn archive_has_manager_field(serialized: &str) -> Result<bool, serde_json::Error
         }
 
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+            let mut has_manager = false;
             while let Some(key) = map.next_key::<String>()? {
                 if key == "manager" {
-                    return Ok(true);
+                    has_manager = true;
                 }
                 map.next_value::<serde::de::IgnoredAny>()?;
             }
-            Ok(false)
+            Ok(has_manager)
         }
     }
 
@@ -664,20 +677,27 @@ pub(crate) fn decode_profile_archive(
         }
         .into());
     }
-    let manager =
-        if archive_has_manager_field(serialized).map_err(ProfileArchiveError::Malformed)? {
-            let envelope: ProfileArchiveEnvelope =
-                serde_json::from_str(serialized).map_err(ProfileArchiveError::Malformed)?;
-            if envelope.schema_version != PROFILE_ARCHIVE_SCHEMA_VERSION {
-                return Err(ProfileArchiveError::UnsupportedSchema {
-                    version: envelope.schema_version,
-                    expected: PROFILE_ARCHIVE_SCHEMA_VERSION,
-                }
-                .into());
+    let manager = if archive_has_manager_field(serialized)
+        .map_err(ProfileArchiveError::Malformed)?
+    {
+        let envelope: ProfileArchiveEnvelope<'_, serde_json::value::RawValue> =
+            serde_json::from_str(serialized).map_err(ProfileArchiveError::Malformed)?;
+        if envelope.schema_version != PROFILE_ARCHIVE_SCHEMA_VERSION {
+            return Err(ProfileArchiveError::UnsupportedSchema {
+                version: envelope.schema_version,
+                expected: PROFILE_ARCHIVE_SCHEMA_VERSION,
             }
-            envelope.manager
-        } else {
-            serde_json::from_str(serialized).map_err(ProfileArchiveError::Malformed)?
-        };
+            .into());
+        }
+        crate::persistence_input::validate_sha256_text("player-profile archive", &envelope.sha256)?;
+        crate::persistence_input::verify_sha256(
+            "player-profile archive",
+            &envelope.sha256,
+            envelope.manager.get().as_bytes(),
+        )?;
+        serde_json::from_str(envelope.manager.get()).map_err(ProfileArchiveError::Malformed)?
+    } else {
+        serde_json::from_str(serialized).map_err(ProfileArchiveError::Malformed)?
+    };
     finish_loading_archive(manager, directory)
 }

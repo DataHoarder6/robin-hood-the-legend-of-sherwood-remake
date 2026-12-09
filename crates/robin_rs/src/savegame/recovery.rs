@@ -28,9 +28,17 @@ pub(super) fn payload_digest(path: &Path) -> std::io::Result<Option<[u8; 32]>> {
 }
 
 pub(super) fn owned_candidate(root: &str, receipt_path: &Path) -> Result<Option<SaveGame>> {
-    let bytes = match std::fs::read(receipt_path) {
+    let bytes = match crate::persistence_input::read_bounded(
+        receipt_path,
+        crate::persistence_input::SAVE_INDEX_BYTES,
+        "owned save recovery receipt",
+    ) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(crate::persistence_input::PersistenceInputError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
         Err(error) => return Err(error).context("read owned save recovery receipt"),
     };
     let receipt: SpecialSaveRecovery =
@@ -50,9 +58,17 @@ pub(super) fn owned_candidate(root: &str, receipt_path: &Path) -> Result<Option<
 }
 
 pub(super) fn quick_candidates(root: &str, receipt_path: &Path) -> Result<Option<Vec<SaveGame>>> {
-    let bytes = match std::fs::read(receipt_path) {
+    let bytes = match crate::persistence_input::read_bounded(
+        receipt_path,
+        crate::persistence_input::SAVE_INDEX_BYTES,
+        "quick-save recovery receipt",
+    ) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(crate::persistence_input::PersistenceInputError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
         Err(error) => return Err(error).context("reading quick-save recovery receipt"),
     };
     let recovery: QuickSaveRecovery =

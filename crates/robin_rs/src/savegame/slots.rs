@@ -203,9 +203,17 @@ impl SaveGameManager {
     }
 
     pub(super) fn reconcile_delete(&mut self) -> Result<()> {
-        let bytes = match std::fs::read(self.delete_recovery_path()) {
+        let bytes = match crate::persistence_input::read_bounded(
+            &self.delete_recovery_path(),
+            crate::persistence_input::SAVE_INDEX_BYTES,
+            "save deletion recovery receipt",
+        ) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(crate::persistence_input::PersistenceInputError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(());
+            }
             Err(error) => return Err(error).context("read deletion recovery intent"),
         };
         self.finish_delete(

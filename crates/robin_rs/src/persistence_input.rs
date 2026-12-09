@@ -14,6 +14,10 @@ pub(crate) const SAVE_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const THUMBNAIL_PNG_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const PROFILE_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const AUTOSAVE_MANIFEST_BYTES: usize = 1024 * 1024;
+/// Ceiling for the save index and the small recovery receipts beside it:
+/// both are metadata documents, never payloads, so the manifest ceiling is
+/// the right class for them.
+pub(crate) const SAVE_INDEX_BYTES: usize = AUTOSAVE_MANIFEST_BYTES;
 
 /// Why one persisted input was refused before it was trusted.
 #[derive(Debug, thiserror::Error)]

@@ -368,6 +368,25 @@ pub(crate) fn decode_browser_blob<T: for<'de> Deserialize<'de>>(
     serde_json::from_str(&json).context("parsing browser autosave value")
 }
 
+/// Seal one save in the shared storage envelope, then wrap it in the
+/// browser transport blob. Browser payloads therefore carry the same
+/// versioned, checksummed save envelope as native files.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn encode_browser_save(payload: &GameSaveFile) -> Result<String> {
+    let sealed = payload.encode_storage()?;
+    let sealed = String::from_utf8(sealed).context("sealed save envelope is not UTF-8")?;
+    encode_browser_blob(&sealed, BlobLimits::SAVE)
+}
+
+/// Open one browser save blob and decode the sealed storage envelope inside
+/// it. The blob checksum is verified during decompression; the save
+/// envelope checksum is verified by `decode_persisted`.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn decode_browser_save(encoded: &str) -> Result<GameSaveFile> {
+    let sealed: String = decode_browser_blob(encoded, BlobLimits::SAVE)?;
+    GameSaveFile::decode_persisted(&sealed)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(not(target_arch = "wasm32"))]

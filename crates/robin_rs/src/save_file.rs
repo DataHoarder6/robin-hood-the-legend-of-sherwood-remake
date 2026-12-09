@@ -850,9 +850,10 @@ impl SaveHeader {
 
 /// Streams a save payload only until its complete header has been decoded.
 ///
-/// Returning from the map visitor before the remaining entries are consumed is
-/// the streaming-deserializer contract: no end-of-document check runs unless
-/// the caller asks for one.
+/// Unlike the `deserialize_map` probes, this visitor is driven on a
+/// caller-owned deserializer that deliberately never calls `end()`: the
+/// caller wants the header alone and accepts a truncated tail after it.
+/// That precondition is what makes the early return sound here.
 struct HeaderOnly(SaveHeader);
 
 impl<'de> Deserialize<'de> for HeaderOnly {
@@ -1201,12 +1202,14 @@ enum SaveDocumentShape {
     Envelope,
 }
 
-/// Decide the document shape by walking only as far as the first `header` or
-/// `payload` field.
+/// Decide the document shape from the first `header` or `payload` field.
 ///
-/// `end()` is deliberately not called: the probe does not own payload
-/// validation, the full typed parse follows, and it must never read the
-/// payload.
+/// The visitor records that first decisive field, then drains the rest of
+/// the map with `IgnoredAny`: serde_json requires `visit_map` to consume
+/// the whole object before `end_map` runs, and an early return would make
+/// every multi-field document fail with a trailing-characters error. The
+/// drain skips values without materializing them; the full typed parse
+/// that follows owns payload validation.
 fn probe_save_document(json: &str) -> Result<SaveDocumentShape> {
     struct ShapeProbe;
 
@@ -1221,22 +1224,23 @@ fn probe_save_document(json: &str) -> Result<SaveDocumentShape> {
             self,
             mut map: A,
         ) -> std::result::Result<Self::Value, A::Error> {
+            let mut shape: Option<SaveDocumentShape> = None;
             while let Some(key) = map.next_key::<String>()? {
                 match key.as_str() {
                     "header" => {
                         map.next_value::<IgnoredAny>()?;
-                        return Ok(SaveDocumentShape::Bare);
+                        shape.get_or_insert(SaveDocumentShape::Bare);
                     }
                     "payload" => {
                         map.next_value::<IgnoredAny>()?;
-                        return Ok(SaveDocumentShape::Envelope);
+                        shape.get_or_insert(SaveDocumentShape::Envelope);
                     }
                     _ => {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
             }
-            Ok(SaveDocumentShape::Bare)
+            Ok(shape.unwrap_or(SaveDocumentShape::Bare))
         }
     }
 
@@ -1260,15 +1264,15 @@ fn probe_header(json: &str) -> Result<&serde_json::value::RawValue> {
             self,
             mut map: A,
         ) -> std::result::Result<Self::Value, A::Error> {
+            let mut header = None;
             while let Some(key) = map.next_key::<String>()? {
-                if key == "header" {
-                    return map
-                        .next_value::<&'de serde_json::value::RawValue>()
-                        .map(Some);
+                if key == "header" && header.is_none() {
+                    header = Some(map.next_value::<&'de serde_json::value::RawValue>()?);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
                 }
-                map.next_value::<IgnoredAny>()?;
             }
-            Ok(None)
+            Ok(header)
         }
     }
 
@@ -1296,13 +1300,15 @@ fn probe_header_version(header: &serde_json::value::RawValue) -> Result<Option<u
             self,
             mut map: A,
         ) -> std::result::Result<Self::Value, A::Error> {
+            let mut version = None;
             while let Some(key) = map.next_key::<String>()? {
-                if key == "version" {
-                    return map.next_value::<u32>().map(Some);
+                if key == "version" && version.is_none() {
+                    version = Some(map.next_value::<u32>()?);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
                 }
-                map.next_value::<IgnoredAny>()?;
             }
-            Ok(None)
+            Ok(version)
         }
     }
 
@@ -1506,7 +1512,7 @@ impl GameSaveFile {
 
     /// Decode one save document in either accepted shape: a bare payload (the
     /// save-compatibility contract) or the storage envelope around one.
-    fn decode_persisted(json: &str) -> Result<Self> {
+    pub(crate) fn decode_persisted(json: &str) -> Result<Self> {
         match probe_save_document(json)? {
             SaveDocumentShape::Bare => Self::decode_payload(json),
             SaveDocumentShape::Envelope => {
@@ -3020,6 +3026,19 @@ mod tests {
         );
         let decoded =
             GameSaveFile::decode_persisted(std::str::from_utf8(&sealed).unwrap()).unwrap();
+        assert_eq!(
+            decoded.replay_identity().unwrap(),
+            save.replay_identity().unwrap()
+        );
+        // The browser transport carries the same sealed envelope.
+        let encoded = crate::savegame::autosave_store::encode_browser_save(&save).unwrap();
+        let opened = crate::savegame::autosave_store::open_browser_blob(
+            &encoded,
+            crate::persistence_input::BlobLimits::SAVE,
+        )
+        .unwrap();
+        assert_eq!(opened.as_bytes(), sealed.as_slice());
+        let decoded = crate::savegame::autosave_store::decode_browser_save(&encoded).unwrap();
         assert_eq!(
             decoded.replay_identity().unwrap(),
             save.replay_identity().unwrap()

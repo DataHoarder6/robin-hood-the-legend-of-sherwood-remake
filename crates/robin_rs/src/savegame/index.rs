@@ -116,10 +116,22 @@ impl SaveGameManager {
     /// Read the index file without trusting it. Raw bytes are kept so an
     /// unusable index can be quarantined exactly as found.
     fn read_index(path: &Path) -> Result<CacheRead<IndexRead>, String> {
-        let bytes = match std::fs::read(path) {
+        use crate::persistence_input::{PersistenceInputError, SAVE_INDEX_BYTES, read_bounded};
+
+        let bytes = match read_bounded(path, SAVE_INDEX_BYTES, "save index") {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(PersistenceInputError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
                 return Ok(CacheRead::Missing);
+            }
+            Err(PersistenceInputError::TooLarge { .. }) => {
+                return Ok(CacheRead::Invalid {
+                    bytes: Vec::new(),
+                    problem: format!(
+                        "save index exceeds the {SAVE_INDEX_BYTES}-byte metadata limit"
+                    ),
+                });
             }
             Err(error) => return Err(format!("read {}: {error}", path.display())),
         };
@@ -348,7 +360,11 @@ impl SaveGameManager {
             Ok(None) => {}
             Err(error) => tracing::warn!("read-only owned-save recovery skipped: {error:#}"),
         }
-        match std::fs::read(self.delete_recovery_path()) {
+        match crate::persistence_input::read_bounded(
+            &self.delete_recovery_path(),
+            crate::persistence_input::SAVE_INDEX_BYTES,
+            "save deletion recovery receipt",
+        ) {
             Ok(bytes) => match serde_json::from_slice::<DeleteRecovery>(&bytes) {
                 Ok(receipt) => {
                     if let Err(error) = self.catalog.remove_named(receipt.filename.as_str()) {
@@ -359,7 +375,8 @@ impl SaveGameManager {
                     "read-only deletion recovery is undecodable; payloads retained: {error}"
                 ),
             },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(crate::persistence_input::PersistenceInputError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => tracing::warn!("read-only deletion recovery is unreadable: {error}"),
         }
     }
