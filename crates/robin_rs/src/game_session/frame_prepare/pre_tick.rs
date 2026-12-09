@@ -114,8 +114,24 @@ fn process_pre_tick_state_hash_with_reporter(
     }
     if hash_boundary && !runtime.network().has_local_hash(runtime.frame_number()) {
         let frame = runtime.frame_number();
-        let hash = robin_engine::replay::state_hash(&manager.engine);
-        runtime.network_mut().remember_local_hash(frame, hash);
+        let engine_frame = manager.engine.frame_counter();
+        if engine_frame == frame {
+            let hash = robin_engine::replay::state_hash(&manager.engine);
+            runtime.network_mut().remember_local_hash(frame, hash);
+        } else {
+            // The timeline can run ahead of a held simulation (a terminal
+            // debriefing, or a snapshot adopted mid-page): the engine has not
+            // executed `frame`, so its state cannot answer for it. Remembering
+            // the held state under this frame would compare a frozen engine
+            // against the host's executed one and report a desync that is only
+            // a pause. The host's sample stays due and is consumed without a
+            // verdict below.
+            tracing::debug!(
+                frame,
+                engine_frame,
+                "multiplayer hash sample skipped: local engine has not executed this frame"
+            );
+        }
     }
     // Network ingress (including rollback) precedes this boundary. Compare
     // delayed host hashes against their exact retained pre-tick frame, never
@@ -852,6 +868,53 @@ mod tests {
         })
         .unwrap();
         assert!(!host.transport.reconnecting());
+    }
+
+    /// A seat held behind its timeline (a terminal debriefing, or a snapshot
+    /// adopted mid-page) has not executed the frame it would hash. Its state is
+    /// frozen at an earlier frame, so comparing it against the host's executed
+    /// frame reports a desync that is only a pause. The sample is skipped and
+    /// the host's hash is consumed without a verdict.
+    #[test]
+    fn held_engine_never_claims_a_hash_for_an_unexecuted_frame() {
+        use super::*;
+        use crate::game_session::replay_init::ReplayAndRollback;
+        use crate::game_session::runtime::{FrameContract, TimelineFrame};
+        use crate::multiplayer::NetChannels;
+        use crate::rewind::RewindBuffer;
+        use robin_engine::engine_manager::EngineManager;
+        use robin_engine::player_command::PlayerId;
+        use std::sync::Arc;
+
+        let (mut engine, _assets) = robin_engine::test_support::seeded_engine(17);
+        engine.test_set_frame_counter(10);
+        let manager = EngineManager::new(engine);
+        let mut timeline = TimelineRuntime::new(
+            ReplayAndRollback {
+                recording_control: Arc::<crate::replay_service::ReplayService>::default()
+                    .recording(),
+                recorder: None,
+                player: None,
+                rollback_checker: None,
+                rewind_buffer: RewindBuffer::new(),
+                start_paused: false,
+            },
+            FrameContract::Graphical,
+            false,
+            true,
+        );
+        timeline.adopt_frame(TimelineFrame::from_wire(25));
+        let (channels, _incoming, _outgoing, _, _) = NetChannels::new();
+        let mut host = Host::scratch(800.0, 600.0);
+        host.transport = crate::host::HostTransport::test_session(channels, PlayerId(1));
+        timeline.network_mut().admit_remote_hash(25, 0xdead_beef);
+
+        process_pre_tick_state_hash_with_reporter(&mut timeline, &mut host, &manager, |_| {
+            panic!("a held engine must not report a desync")
+        })
+        .unwrap();
+        assert!(!host.transport.reconnecting());
+        assert_eq!(timeline.network().desync_count(), 0);
     }
 
     #[test]
