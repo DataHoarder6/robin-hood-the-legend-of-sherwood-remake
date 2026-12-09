@@ -68,9 +68,10 @@ fn multiplayer_relay_preserves_each_players_order_for_every_peer() {
                 .claim_seat(PeerOwner::Native([peer; 32]), "peer", sender)
                 .unwrap();
             peers.readiness.host_frame = Some(10);
+            peers.sessions.record_snapshot_sent(claim.seat, 10);
             peers
                 .sessions
-                .record_ready(claim.seat, claim.generation, 10)
+                .record_ready(claim.seat, claim.generation, 10, Some(10))
                 .unwrap();
             claims.push(claim);
             receivers.push(receiver);
@@ -300,26 +301,27 @@ fn current_peer_dispatch_publishes_input_and_ready_but_old_generation_cannot() {
             .unwrap();
         peers.sessions.connect_sim_seat(claim.seat);
         peers.readiness.host_frame = Some(10);
+        peers.sessions.record_snapshot_sent(claim.seat, 10);
         claim
     };
     super::dispatch_server_peer_message(
         &context,
         PlayerId(claim.seat),
         claim.generation,
-        super::NetMsg::ReadyToSim { frame: 12 },
+        super::NetMsg::ReadyToSim { frame: 10 },
     )
     .unwrap();
     assert!(matches!(
         events.try_recv().unwrap(),
-        NetEvent::BeginSim { frame: 12, .. }
+        NetEvent::BeginSim { frame: 10, .. }
     ));
     assert!(matches!(
         wire.try_recv().unwrap(),
-        super::NetMsg::BeginSim { frame: 12, .. }
+        super::NetMsg::BeginSim { frame: 10, .. }
     ));
     assert_eq!(
         context.peers.lock().sessions.ready_frame(claim.seat),
-        Some(12)
+        Some(10)
     );
     super::dispatch_server_peer_message(
         &context,
@@ -340,6 +342,96 @@ fn current_peer_dispatch_publishes_input_and_ready_but_old_generation_cannot() {
     ));
 }
 
+/// RH-013: a peer's ready frame is never the release frame. A frame the host
+/// could not have sent that seat is refused with a named error, the peer's
+/// reader ends, and the session continues at the host frame.
+#[test]
+fn hostile_peer_ready_frame_is_refused_and_the_session_still_begins_at_the_host_frame() {
+    let (context, events) = dispatch_test_context();
+    let owner = PeerOwner::Native([31; 32]);
+    *context
+        .initial_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((10, vec![1, 2, 3]));
+    context.peers.lock().readiness.host_frame = Some(10);
+    let (claim, mut wire) = super::prepare_peer_session(&context, owner, "hostile").unwrap();
+    assert_eq!(claim.seat, 1);
+    let queued = std::iter::from_fn(|| wire.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        queued
+            .iter()
+            .any(|message| matches!(message, NetMsg::InitialSnapshot { frame: 10, .. })),
+        "the seat was sent the snapshot: {queued:?}"
+    );
+    assert!(
+        !queued
+            .iter()
+            .any(|message| matches!(message, NetMsg::BeginSim { .. }))
+    );
+
+    let error = super::dispatch_server_peer_message(
+        &context,
+        PlayerId(claim.seat),
+        claim.generation,
+        super::NetMsg::ReadyToSim { frame: u32::MAX },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("beyond the host frame 10"),
+        "{error}"
+    );
+    {
+        let peers = context.peers.lock();
+        assert_eq!(peers.sessions.ready_frame(claim.seat), None);
+        assert!(peers.readiness.begun.is_none());
+    }
+    let seen = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, NetEvent::BeginSim { .. })),
+        "{seen:?}"
+    );
+    let queued = std::iter::from_fn(|| wire.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        !queued
+            .iter()
+            .any(|message| matches!(message, NetMsg::BeginSim { .. })),
+        "{queued:?}"
+    );
+
+    // The reader's teardown releases the seat; the owner reclaims it and is
+    // sent the cached snapshot again before it announces the host frame.
+    super::release_peer_session(&context, PlayerId(claim.seat), owner, claim.generation);
+    let (reclaimed, mut wire) = super::prepare_peer_session(&context, owner, "hostile").unwrap();
+    assert_eq!(reclaimed.seat, claim.seat);
+    assert_eq!(reclaimed.kind, SeatClaimKind::Reconnect);
+    super::dispatch_server_peer_message(
+        &context,
+        PlayerId(reclaimed.seat),
+        reclaimed.generation,
+        super::NetMsg::ReadyToSim { frame: 10 },
+    )
+    .unwrap();
+    let seen = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event, NetEvent::BeginSim { frame: 10, .. })),
+        "{seen:?}"
+    );
+    let queued = std::iter::from_fn(|| wire.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        queued
+            .iter()
+            .any(|message| matches!(message, NetMsg::BeginSim { frame: 10, .. })),
+        "{queued:?}"
+    );
+    assert_eq!(
+        context.peers.lock().readiness.begun.map(|(frame, _)| frame),
+        Some(10)
+    );
+}
+
 #[test]
 fn prepared_transition_suppresses_new_and_cached_simulation_barriers() {
     let (context, events) = dispatch_test_context();
@@ -354,6 +446,7 @@ fn prepared_transition_suppresses_new_and_cached_simulation_barriers() {
         let mut peers = context.peers.lock();
         peers.sessions.connect_sim_seat(claim.seat);
         peers.readiness.host_frame = Some(10);
+        peers.sessions.record_snapshot_sent(claim.seat, 10);
         peers.transitions.begin(PendingSnapshotTransition {
             id: robin_engine::multiplayer::SnapshotTransitionId {
                 session_id: context.session_id,
@@ -652,7 +745,22 @@ fn current_snapshot_ack_commits_once_and_detaches_authority() {
 }
 
 #[test]
-fn ready_barrier_requires_attached_connected_quorum_and_preserves_provisional_frame_maximum() {
+fn ready_barrier_commits_at_the_host_frame_whatever_peers_announce() {
+    use super::server_protocol::{ReadyBarrier, ReadyDecision};
+    let mut barrier = ReadyBarrier {
+        host_frame: Some(10),
+        ..Default::default()
+    };
+    assert_eq!(
+        barrier.candidate(0, 2, [(true, true, Some(25)), (false, true, Some(99))]),
+        ReadyDecision::Begin
+    );
+    assert_eq!(barrier.commit(100), 10);
+    assert_eq!(barrier.begun, Some((10, 100)));
+}
+
+#[test]
+fn ready_barrier_requires_attached_connected_quorum_and_releases_at_the_host_frame() {
     let mut barrier = super::server_protocol::ReadyBarrier {
         host_frame: Some(10),
         ..Default::default()
@@ -672,9 +780,20 @@ fn ready_barrier_requires_attached_connected_quorum_and_preserves_provisional_fr
     );
     assert_eq!(
         barrier.candidate(3, 2, [(true, true, Some(20)), (false, true, Some(25))]),
-        ReadyDecision::Begin(25)
+        ReadyDecision::Begin
     );
-    barrier.commit(25, 100);
+    assert_eq!(
+        barrier.peer_ready_ceiling(),
+        Some(10),
+        "before release the host frame bounds every peer announcement"
+    );
+    assert_eq!(barrier.commit(100), 10);
+    assert_eq!(barrier.begun, Some((10, 100)));
+    assert_eq!(
+        barrier.peer_ready_ceiling(),
+        None,
+        "after release the host frame is historical (D26 reconnect)"
+    );
     assert_eq!(
         barrier.candidate(4, 2, [(true, true, Some(20))]),
         ReadyDecision::Wait
@@ -715,11 +834,58 @@ fn ready_barrier_expires_after_its_budget_and_extends_once_for_a_joiner() {
         barrier.candidate(300_000, 3, [(true, true, None), (true, true, None)]),
         ReadyDecision::Expired
     );
-    // The forced release uses the frames that did arrive, ignoring quorum.
-    assert_eq!(
-        barrier.forced_frame([(true, true, Some(20)), (true, true, None)]),
-        Some(20)
+}
+
+#[test]
+fn expired_barrier_releases_at_the_host_frame() {
+    let (context, events) = dispatch_test_context();
+    *context.peers.lock() = ServerPeers::new(3);
+    let (ready_tx, mut ready_wire) = unbounded_channel();
+    let (unready_tx, _unready_wire) = unbounded_channel();
+    {
+        let mut peers = context.peers.lock();
+        let ready = peers
+            .sessions
+            .claim_seat(PeerOwner::Native([1; 32]), "ready", ready_tx)
+            .unwrap();
+        peers.sessions.connect_sim_seat(ready.seat);
+        let unready = peers
+            .sessions
+            .claim_seat(PeerOwner::Native([2; 32]), "unready", unready_tx)
+            .unwrap();
+        peers.sessions.connect_sim_seat(unready.seat);
+        peers.readiness.host_frame = Some(10);
+        peers.sessions.record_snapshot_sent(ready.seat, 10);
+        peers
+            .sessions
+            .record_ready(ready.seat, ready.generation, 10, Some(10))
+            .unwrap();
+    }
+    let begin = {
+        let mut peers = context.peers.lock();
+        assert!(
+            super::maybe_begin_sim_locked(&mut peers, 0)
+                .unwrap()
+                .is_none()
+        );
+        super::maybe_begin_sim_locked(&mut peers, super::server_protocol::READY_BUDGET_MS)
+            .unwrap()
+            .expect("the barrier expired")
+    };
+    assert_eq!(begin.0, 10, "the release is the host frame");
+    assert_eq!(begin.2.len(), 1, "only the ready peer keeps a writer");
+    super::super::server_dispatch::announce_begin_sim(&context, Some(begin));
+    assert!(
+        matches!(
+            ready_wire.try_recv().unwrap(),
+            NetMsg::BeginSim { frame: 10, .. }
+        ),
+        "the ready peer is released at the host frame"
     );
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        NetEvent::BeginSim { frame: 10, .. }
+    ));
 }
 
 #[test]
@@ -1477,7 +1643,8 @@ fn real_iroh_seat_connects_and_ready_begins_gameplay() {
             incoming_tx: server_in_tx,
             outgoing_rx: server_out_rx,
             frame_cursor: Arc::new(AtomicU32::new(0)),
-            initial_snapshot: Arc::new(StdMutex::new(None)),
+            // A peer readies only for a frame the host sent it.
+            initial_snapshot: Arc::new(StdMutex::new(Some((0, vec![1, 2, 3])))),
             session_seats: Default::default(),
         },
         None,
@@ -1682,9 +1849,10 @@ fn gameplay_input_requires_both_host_and_peer_snapshot_readiness() {
                 .unwrap();
             peers.readiness.host_frame = host_frame;
             if let Some(frame) = peer_frame {
+                peers.sessions.record_snapshot_sent(claim.seat, frame);
                 peers
                     .sessions
-                    .record_ready(claim.seat, claim.generation, frame)
+                    .record_ready(claim.seat, claim.generation, frame, host_frame)
                     .unwrap();
             }
             claim
@@ -1820,7 +1988,12 @@ fn session_seat_mask_withholds_a_seat_until_the_start_barrier_releases_it() {
         .peers
         .lock()
         .sessions
-        .record_ready(claim.seat, claim.generation, 0)
+        .record_snapshot_sent(claim.seat, 0);
+    context
+        .peers
+        .lock()
+        .sessions
+        .record_ready(claim.seat, claim.generation, 0, Some(0))
         .unwrap();
     super::retry_begin_sim(&context);
     assert_eq!(
@@ -1858,7 +2031,12 @@ fn session_seat_mask_shrinks_when_the_seat_leaves() {
         .peers
         .lock()
         .sessions
-        .record_ready(claim.seat, claim.generation, 0)
+        .record_snapshot_sent(claim.seat, 0);
+    context
+        .peers
+        .lock()
+        .sessions
+        .record_ready(claim.seat, claim.generation, 0, Some(0))
         .unwrap();
     super::retry_begin_sim(&context);
     assert_eq!(
@@ -1892,7 +2070,12 @@ fn session_seat_mask_drops_every_seat_when_the_session_resynchronizes() {
         .peers
         .lock()
         .sessions
-        .record_ready(claim.seat, claim.generation, 0)
+        .record_snapshot_sent(claim.seat, 0);
+    context
+        .peers
+        .lock()
+        .sessions
+        .record_ready(claim.seat, claim.generation, 0, Some(0))
         .unwrap();
     super::retry_begin_sim(&context);
     assert_eq!(
