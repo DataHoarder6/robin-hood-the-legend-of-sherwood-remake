@@ -21,6 +21,11 @@ pub(in crate::game_session) struct MultiplayerTiming {
     schedule: Option<HostFrameSchedule>,
     last_sample_frame: Option<u32>,
     pending_hash: Option<StateHashSample>,
+    /// The host frame whose schedule was last put on the wire. The clock is a
+    /// carrier of its own: it advances once per host frame even when no state
+    /// hash is due, so a held or reconnecting hash path cannot freeze it.
+    #[serde(skip)]
+    last_published_clock_frame: Option<u32>,
     last_clock_ahead_log_ms: u32,
     last_sleep_correction_log_ms: u32,
 }
@@ -135,6 +140,20 @@ impl MultiplayerTiming {
         self.pending_hash.take()
     }
 
+    /// Whether this host frame's schedule has not reached the wire yet.
+    ///
+    /// One sample per frame is enough: the receiver extrapolates each sample by
+    /// `FRAME_TIME_MS`, so publishing the same frame again would only push a
+    /// peer's deadline forward and stall it. A frame that did not advance
+    /// therefore publishes nothing.
+    pub(in crate::game_session) fn take_clock_publication(&mut self, frame: u32) -> bool {
+        if self.last_published_clock_frame == Some(frame) {
+            return false;
+        }
+        self.last_published_clock_frame = Some(frame);
+        true
+    }
+
     pub(super) fn begin_host_frame(&mut self) {
         self.pending_hash = None;
     }
@@ -142,6 +161,7 @@ impl MultiplayerTiming {
     pub(super) fn reset_for_resynchronization(&mut self) {
         self.last_sample_frame = None;
         self.pending_hash = None;
+        self.last_published_clock_frame = None;
     }
 
     pub(in crate::game_session) fn clock_ahead_log_due(&mut self, now_ms: u32) -> bool {

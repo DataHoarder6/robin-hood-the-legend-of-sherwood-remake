@@ -1490,6 +1490,21 @@ impl NetChannels {
         }))
     }
 
+    /// Publish the host frame schedule without a state hash.
+    ///
+    /// The schedule is the clock every peer paces against, and it is carried
+    /// on the same message as the periodic hash. A host whose hash path is
+    /// held (a reconnect or a prepared snapshot transition) still owes its
+    /// peers the clock, so the two publications are separate decisions.
+    pub fn send_clock(&self, clock_frame: u32, ms_until_next_frame: u32) -> Result<(), String> {
+        self.send_required(NetOutbound::StateHash(StateHashReport {
+            frame: clock_frame,
+            hash: None,
+            clock_frame: Some(clock_frame),
+            ms_until_next_frame: Some(ms_until_next_frame),
+        }))
+    }
+
     pub fn reconnect_for_snapshot(
         &self,
         player_id: PlayerId,

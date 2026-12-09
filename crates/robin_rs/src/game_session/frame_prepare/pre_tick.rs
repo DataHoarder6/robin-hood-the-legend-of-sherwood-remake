@@ -654,6 +654,129 @@ mod tests {
     }
 
     #[test]
+    fn a_held_host_transport_still_publishes_the_frame_schedule() {
+        use super::*;
+        use crate::game_session::replay_init::ReplayAndRollback;
+        use crate::game_session::runtime::{FrameContract, TimelineFrame};
+        use crate::multiplayer::{NetChannels, NetOutbound};
+        use crate::rewind::RewindBuffer;
+        use robin_engine::engine_manager::EngineManager;
+        use robin_engine::player_command::PlayerId;
+        use std::sync::Arc;
+
+        let (engine, _assets) = robin_engine::test_support::seeded_engine(17);
+        let manager = EngineManager::new(engine);
+        let mut timeline = TimelineRuntime::new(
+            ReplayAndRollback {
+                recording_control: Arc::<crate::replay_service::ReplayService>::default()
+                    .recording(),
+                recorder: None,
+                player: None,
+                rollback_checker: None,
+                rewind_buffer: RewindBuffer::new(),
+                start_paused: false,
+            },
+            FrameContract::Graphical,
+            true,
+            true,
+        );
+        timeline.adopt_frame(TimelineFrame::from_wire(31));
+        let (channels, _incoming, outgoing, _, _) = NetChannels::new();
+        let mut host = Host::scratch(800.0, 600.0);
+        host.transport = crate::host::HostTransport::test_session(channels, PlayerId::HOST);
+        host.transport.await_authoritative_snapshot();
+        assert!(host.transport.reconnecting());
+
+        // The hash/comparison path is held while the replacement is admitted,
+        // so this frame takes no sample and has nothing to compare.
+        process_pre_tick_state_hash_with_reporter(&mut timeline, &mut host, &manager, |_| {
+            panic!("a held transport has nothing to compare")
+        })
+        .unwrap();
+
+        // The frame schedule is the clock every peer paces against, and it
+        // must not ride on the hash sample that the held path skipped.
+        timeline
+            .multiplayer_mut()
+            .publish_timing(&host.transport, 31, 12);
+        let published = outgoing
+            .try_recv()
+            .expect("a held hash path must not freeze the host clock");
+        let NetOutbound::StateHash(report) = published else {
+            panic!("unexpected host publication: {published:?}");
+        };
+        assert_eq!(report.hash, None);
+        assert_eq!(report.clock_frame, Some(31));
+        assert_eq!(report.ms_until_next_frame, Some(12));
+
+        // Repeating an already-published frame would only push a peer's
+        // deadline forward and stall it.
+        timeline
+            .multiplayer_mut()
+            .publish_timing(&host.transport, 31, 12);
+        assert!(outgoing.try_recv().is_err());
+
+        // The next host frame carries a fresh sample.
+        timeline
+            .multiplayer_mut()
+            .publish_timing(&host.transport, 32, 40);
+        assert!(matches!(
+            outgoing.try_recv(),
+            Ok(NetOutbound::StateHash(report)) if report.clock_frame == Some(32)
+        ));
+    }
+
+    #[test]
+    fn a_due_state_hash_carries_the_clock_and_is_published_once() {
+        use super::*;
+        use crate::game_session::replay_init::ReplayAndRollback;
+        use crate::game_session::runtime::{FrameContract, TimelineFrame};
+        use crate::multiplayer::{NetChannels, NetOutbound};
+        use crate::rewind::RewindBuffer;
+        use robin_engine::engine_manager::EngineManager;
+        use robin_engine::player_command::PlayerId;
+        use std::sync::Arc;
+
+        let (engine, _assets) = robin_engine::test_support::seeded_engine(17);
+        let manager = EngineManager::new(engine);
+        let mut timeline = TimelineRuntime::new(
+            ReplayAndRollback {
+                recording_control: Arc::<crate::replay_service::ReplayService>::default()
+                    .recording(),
+                recorder: None,
+                player: None,
+                rollback_checker: None,
+                rewind_buffer: RewindBuffer::new(),
+                start_paused: false,
+            },
+            FrameContract::Graphical,
+            true,
+            true,
+        );
+        timeline.adopt_frame(TimelineFrame::from_wire(50));
+        let (channels, _incoming, outgoing, _, _) = NetChannels::new();
+        let mut host = Host::scratch(800.0, 600.0);
+        host.transport = crate::host::HostTransport::test_session(channels, PlayerId::HOST);
+
+        process_pre_tick_state_hash_with_reporter(&mut timeline, &mut host, &manager, |_| {
+            panic!("a single host sample cannot report a desync")
+        })
+        .unwrap();
+        timeline
+            .multiplayer_mut()
+            .publish_timing(&host.transport, 50, 25);
+        let published = outgoing.try_recv().expect("the boundary hash is due");
+        let NetOutbound::StateHash(report) = published else {
+            panic!("unexpected host publication: {published:?}");
+        };
+        assert_eq!(report.frame, 50);
+        assert!(report.hash.is_some());
+        assert_eq!(report.clock_frame, Some(50));
+        // The clock rode the hash message; it is not sent a second time.
+        assert!(outgoing.try_recv().is_err());
+    }
+
+    #[test]
     fn multiplayer_hash_mismatch_reports_once_and_recovers_from_host_snapshot() {
         use super::*;
         use crate::game_session::replay_init::ReplayAndRollback;

@@ -157,7 +157,7 @@ impl MultiplayerSync {
             );
             return;
         }
-        tracing::info!(
+        tracing::debug!(
             host_clock_frame = frame,
             ms_until_next_frame = delay_ms,
             local_frame_at_receive = local_frame,
@@ -183,7 +183,19 @@ impl MultiplayerSync {
         if transport.local_seat() != robin_engine::player_command::PlayerId::HOST {
             return;
         }
+        let clock_due = self.timing.take_clock_publication(clock_frame);
         let Some(sample) = self.timing.take_publication() else {
+            if clock_due {
+                net.publish_frame(clock_frame);
+                tracing::debug!(
+                    clock_frame,
+                    remaining_sleep_ms,
+                    "multiplayer: host sending frame schedule"
+                );
+                if let Err(error) = net.send_clock(clock_frame, remaining_sleep_ms) {
+                    tracing::error!(%error, "multiplayer frame schedule publication failed");
+                }
+            }
             return;
         };
         net.publish_frame(clock_frame);
