@@ -407,6 +407,15 @@ fn display_flags_are_reset_by_the_save_projection() {
     assert!(!restored.speech_display);
     assert!(restored.golden_eye_mode);
     assert_eq!(compute(&restored), compute(&raw));
+
+    // Bitcode is the rollback/checkpoint codec, not the save codec: the
+    // toggles keep their bitcode representation, so a checkpoint restores
+    // the exact runtime state (including the overlay toggles).
+    let rollback: AiGlobalState = bitcode::decode(&bitcode::encode(&raw)).unwrap();
+    assert!(rollback.attribute_display);
+    assert!(rollback.speech_display);
+    assert!(rollback.golden_eye_mode);
+    assert_eq!(compute(&rollback), compute(&raw));
 }
 
 #[test]
