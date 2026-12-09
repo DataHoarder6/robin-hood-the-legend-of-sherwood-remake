@@ -667,7 +667,7 @@ mod transport_lifecycle_tests {
         let mut transport = installed(PlayerId(2));
         transport.await_authoritative_snapshot();
         let coop = engine_api::SimConfig {
-            coop: engine_api::CoopRules {
+            coop: robin_engine::coop::CoopRules {
                 players: 4,
                 ..engine_api::SimConfig::default().coop
             },
@@ -702,12 +702,14 @@ mod transport_lifecycle_tests {
         let mut transport = installed(PlayerId::HOST);
         prepare(&mut transport);
         assert!(transport.take_committed_snapshot_transition().is_none());
-        assert!(transport
-            .commit_snapshot_transition(SnapshotTransitionId {
-                sequence: 2,
-                ..transition_id()
-            })
-            .is_err());
+        assert!(
+            transport
+                .commit_snapshot_transition(SnapshotTransitionId {
+                    sequence: 2,
+                    ..transition_id()
+                })
+                .is_err()
+        );
         transport.await_authoritative_snapshot();
         assert!(
             !transport.has_snapshot_transition(),
@@ -720,9 +722,11 @@ mod transport_lifecycle_tests {
         transport
             .commit_snapshot_transition(transition_id())
             .unwrap();
-        assert!(transport
-            .commit_snapshot_transition(transition_id())
-            .is_err());
+        assert!(
+            transport
+                .commit_snapshot_transition(transition_id())
+                .is_err()
+        );
         assert_eq!(
             transport.take_committed_snapshot_transition().unwrap().id(),
             transition_id()
