@@ -203,6 +203,104 @@ fn campaign_state(
     Some(serde_json::to_value(facts).expect("campaign facts serialize"))
 }
 
+/// The HQ deployment facts a driver needs to compose a mission team.
+///
+/// The Sherwood script admits an arriving PC into `mission_team_indices` while
+/// the team is below the committed mission's beam-me quota, and the HUD offers
+/// `StartMission` only once that team meets the mission's required characters
+/// and actions. A driver that selects the men the mission needs is doing what
+/// the player does with the icons above the portrait bar; it needs those same
+/// facts published instead of re-deriving the profile rules or guessing.
+///
+/// `None` unless the campaign is sitting at the HQ with a mission it can name.
+fn sherwood_deployment(
+    engine: &Engine,
+    assets: &LevelAssets,
+    local_seat: robin_engine::player_command::PlayerId,
+) -> Option<serde_json::Value> {
+    let campaign = engine.campaign();
+    let sherwood_idx = campaign.get_sherwood_mission_idx();
+    if campaign.current_mission_idx != Some(sherwood_idx) {
+        return None;
+    }
+    let mission_idx = campaign
+        .next_mission_idx
+        .or_else(|| campaign.suggested_next_mission())?;
+    let profile = campaign
+        .missions
+        .get(mission_idx)?
+        .profile(&assets.profile_manager);
+    let selected = engine.hero_selection(local_seat);
+
+    let candidates: Vec<serde_json::Value> = engine
+        .pc_ids()
+        .iter()
+        .filter_map(|&id| {
+            let pc = engine.get_entity(id)?.pc_data()?;
+            let campaign_character = pc.campaign_description_index;
+            let profile_idx = campaign_character
+                .and_then(|idx| campaign.characters.get(idx as usize))
+                .and_then(|description| description.character_profile_idx);
+            let satisfies = profile_idx.map_or_else(Vec::new, |profile_idx| {
+                let Some(character) = assets.profile_manager.get_character(profile_idx) else {
+                    return Vec::new();
+                };
+                requirement_satisfactions(
+                    &profile.required_character_indices,
+                    &profile.required_actions,
+                    profile_idx,
+                    character,
+                )
+            });
+            Some(serde_json::json!({
+                "pc_id": id,
+                "campaign_character": campaign_character,
+                "profile_index": profile_idx.map(|idx| idx.0),
+                "selected": selected.contains(&id),
+                "satisfies": satisfies,
+            }))
+        })
+        .collect();
+
+    Some(serde_json::json!({
+        "mission_idx": mission_idx,
+        "committed": campaign.next_mission_idx.is_some(),
+        "beam_mes": profile.number_of_beam_mes,
+        "required_characters": profile.required_character_indices,
+        "required_actions": profile
+            .required_actions
+            .iter()
+            .map(|action| format!("{action:?}"))
+            .collect::<Vec<_>>(),
+        "team_requirements_met": campaign.mission_requirements_met(&assets.profile_manager),
+        "candidates": candidates,
+    }))
+}
+
+/// Which of a mission's team requirements one candidate PC covers.
+///
+/// The HUD gate and the Sherwood script both evaluate
+/// [`robin_engine::campaign::character_satisfies_mission_action`] against the
+/// mission team; publishing that same answer per PC keeps a driver from
+/// re-deriving the profile rules (or guessing at them).
+pub(crate) fn requirement_satisfactions(
+    required_characters: &[u32],
+    required_actions: &[engine_profiles::Action],
+    profile_idx: engine_profiles::CharacterProfileIdx,
+    character: &engine_profiles::CharacterProfile,
+) -> Vec<String> {
+    let mut satisfies = Vec::new();
+    if required_characters.contains(&profile_idx.0) {
+        satisfies.push(format!("character:{}", profile_idx.0));
+    }
+    for &action in required_actions {
+        if robin_engine::campaign::character_satisfies_mission_action(character, action) {
+            satisfies.push(format!("action:{action:?}"));
+        }
+    }
+    satisfies
+}
+
 /// Project one admitted session onto the `/state` wire shape. Every value is
 /// read from the live transport, timeline or game operation; nothing here is
 /// derived from log text.
@@ -306,6 +404,7 @@ pub(crate) fn snapshot_host_debug(
             "start_mission_offered": debug.start_mission_offered,
             "start_mission_enabled": debug.start_mission_enabled,
             "confirmation": debug.confirmation.map(|kind| kind.as_str()),
+            "deployment": sherwood_deployment(engine, assets, local_seat),
         })
     });
 

@@ -2083,6 +2083,67 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         suite.ScenarioRun.note_entered_missions(run)
         self.assertEqual(run.choices[0]["entered_idx"], 20)
 
+    def test_hq_team_composition_selects_the_required_men_first(self):
+        """The men the mission needs are selected before the quota fills.
+
+        The Sherwood zone admits PCs in selection order until the beam-me
+        quota, so a required character left behind a full quota would never
+        join. The surface names who satisfies each requirement; the driver
+        selects those first, then fills the rest of the party.
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {
+                "mission_idx": 22,
+                "committed": False,
+                "beam_mes": 3,
+                "required_characters": [0],
+                "required_actions": ["Tie"],
+                "team_requirements_met": False,
+                "candidates": [
+                    {"pc_id": 51, "profile_index": 0, "selected": True,
+                     "satisfies": ["character:0"]},
+                    {"pc_id": 64, "profile_index": 3, "selected": False,
+                     "satisfies": ["action:Tie"]},
+                    {"pc_id": 70, "profile_index": 5, "selected": False,
+                     "satisfies": []},
+                    {"pc_id": 71, "profile_index": 7, "selected": False,
+                     "satisfies": []},
+                ],
+            },
+        }})
+        posts = []
+        run.post = mock.Mock(
+            side_effect=lambda peer, name, path, body, description:
+            posts.append((name, path, body)) or {"ok": True})
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        run.compose_hq_mission_team(host, 22)
+
+        self.assertEqual(posts, [
+            ("hq_unselect", "/command", "UnselectAllPcs"),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": 51, "append": True}}),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": 64, "append": True}}),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": 70, "append": True}}),
+        ])
+        selected = [call.kwargs for call in run.events.event.call_args_list
+                    if call.args[0] == "hq_mission_team_selected"]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["pc_ids"], [51, 64, 70])
+
+    def test_hq_team_composition_is_a_no_op_without_a_matching_surface(self):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {"mission_idx": 31, "candidates": [{"pc_id": 51}]}}})
+        run.post = mock.Mock()
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        run.compose_hq_mission_team(host, 22)
+
+        run.post.assert_not_called()
+
     def make_readback_run(self, *, peers=1):
         """A readback run whose poll runs the real keep_moving press."""
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)

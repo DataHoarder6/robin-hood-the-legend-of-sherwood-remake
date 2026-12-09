@@ -2584,6 +2584,59 @@ class ScenarioRun:
             raise RuntimeError(f"{host.name}: /host-debug {description} returned {reply!r}")
         return reply.get("sherwood_hud")
 
+    def compose_hq_mission_team(self, host, index):
+        """Select the men the chosen mission needs, as a player reads its icons.
+
+        The Sherwood script admits an arriving PC into the mission team while
+        it is below the committed mission's beam-me quota, and the HUD offers
+        StartMission only once that team satisfies the mission's required
+        characters and actions. The requirements and the PC roster are read
+        from `/host-debug`; the selection is the same replicated player
+        command the portrait bar sends, and the deployment message that walks
+        the men into the zone is posted right after the commit.
+        """
+        surface = self.hq_surface(host, "HQ team composition")
+        deployment = surface.get("deployment") if isinstance(surface, dict) else None
+        if not isinstance(deployment, dict) or deployment.get("mission_idx") != index:
+            return
+        candidates = [
+            candidate for candidate in deployment.get("candidates") or []
+            if isinstance(candidate, dict) and isinstance(candidate.get("pc_id"), int)
+        ]
+        required = [f"character={profile}"
+                    for profile in deployment.get("required_characters") or []]
+        required += [f"action={action}"
+                     for action in deployment.get("required_actions") or []]
+        chosen = []
+        for requirement in required:
+            kind, _, value = requirement.partition("=")
+            key = f"{kind}:{value}"
+            for candidate in candidates:
+                if key in (candidate.get("satisfies") or []) \
+                        and candidate["pc_id"] not in chosen:
+                    chosen.append(candidate["pc_id"])
+                    break
+            else:
+                self.events.event("hq_team_requirement_unavailable", peer=host.name,
+                                  mission_idx=index, requirement=requirement)
+        quota = deployment.get("beam_mes")
+        quota = max(quota if isinstance(quota, int) else 0, len(chosen))
+        for candidate in candidates:
+            if len(chosen) >= quota:
+                break
+            if candidate["pc_id"] not in chosen:
+                chosen.append(candidate["pc_id"])
+        if not chosen:
+            return
+        self.post(host, "hq_unselect", "/command", "UnselectAllPcs",
+                  "HQ team unselect")
+        for pc_id in chosen:
+            self.post(host, "hq_select", "/command",
+                      {"SelectPc": {"pc_id": pc_id, "append": True}},
+                      f"HQ team select {pc_id}")
+        self.events.event("hq_mission_team_selected", peer=host.name,
+                          mission_idx=index, pc_ids=chosen, required=required)
+
     def start_mission_from_hq(self, host, index):
         """Leave the HQ through the real Sherwood HUD StartMission control.
 
@@ -2696,6 +2749,10 @@ class ScenarioRun:
         # that is still predicting ahead when it arrives replays it late, so
         # the new generation can start from divergent sequence allocation.
         self.wait_for_cursors(f"commit campaign choice {index}")
+        # Compose the team the chosen mission needs before the deployment
+        # message walks it across the log: the HUD gate is the live
+        # requirements check, so a blind commit can leave StartMission hidden.
+        self.compose_hq_mission_team(host, index)
         self.post(host, "command", "/command", body, f"campaign walk choose {index}")
         # Selecting the mission is itself the deployment interaction on the
         # Sherwood HUD: `dispatch_sherwood_mission_choice` follows the commit

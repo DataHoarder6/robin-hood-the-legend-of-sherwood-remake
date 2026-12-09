@@ -1170,4 +1170,48 @@ mod dispatch_tests {
         );
         assert_eq!(absent["sherwood_hud"], serde_json::Value::Null);
     }
+
+    /// The published per-PC requirement coverage must answer exactly what the
+    /// HUD gate and the Sherwood script answer, including the game's action
+    /// aliases, so a driver never has to re-derive the profile rules.
+    #[test]
+    fn deployment_requirement_satisfactions_mirror_the_mission_gate() {
+        use robin_engine::profiles::{Action, CharacterProfile, CharacterProfileIdx};
+
+        let mut tuck = CharacterProfile::default();
+        tuck.contextual_actions[0] = Action::Tie;
+        assert_eq!(
+            crate::http_server::diagnostics::requirement_satisfactions(
+                &[0, 3],
+                &[Action::Tie],
+                CharacterProfileIdx(0),
+                &tuck,
+            ),
+            vec!["character:0".to_string(), "action:Tie".to_string()]
+        );
+        let plain = CharacterProfile::default();
+        assert!(
+            crate::http_server::diagnostics::requirement_satisfactions(
+                &[1],
+                &[Action::Tie],
+                CharacterProfileIdx(0),
+                &plain,
+            )
+            .is_empty()
+        );
+
+        // The gate's alias: a man who can carry farmers can carry for
+        // Little John.
+        let mut carrier = CharacterProfile::default();
+        carrier.contextual_actions[0] = Action::FarmerCarry;
+        assert_eq!(
+            crate::http_server::diagnostics::requirement_satisfactions(
+                &[],
+                &[Action::LittleJohnCarry],
+                CharacterProfileIdx(1),
+                &carrier,
+            ),
+            vec!["action:LittleJohnCarry".to_string()]
+        );
+    }
 }
