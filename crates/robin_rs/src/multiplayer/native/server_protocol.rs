@@ -26,11 +26,30 @@ pub(super) const READY_BUDGET_MS: u64 = 120_000;
 pub(super) enum ReadyDecision {
     /// Keep waiting.
     Wait,
-    /// Every participant that counts is ready; begin at this frame.
-    Begin(u32),
+    /// Every participant that counts is ready. The release frame is the
+    /// host's own frame, read from [`ReadyBarrier::host_frame`].
+    Begin,
     /// The budget passed with peers still loading; the caller evicts them and
-    /// releases with [`ReadyBarrier::forced_frame`].
+    /// the barrier releases at the host frame.
     Expired,
+}
+
+/// A peer's `ReadyToSim` announced a frame this host could not have produced.
+/// Every bound is host-owned; a peer never supplies either.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub(super) enum ReadyFrameError {
+    #[error("peer {seat} announced ready at frame {announced} before the host sent it a snapshot")]
+    NoSnapshot { seat: u8, announced: u32 },
+    #[error(
+        "peer {seat} announced ready at frame {announced}, beyond the snapshot frame {snapshot} it was sent"
+    )]
+    BeyondSnapshot {
+        seat: u8,
+        announced: u32,
+        snapshot: u32,
+    },
+    #[error("peer {seat} announced ready at frame {announced}, beyond the host frame {host}")]
+    BeyondHost { seat: u8, announced: u32, host: u32 },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -56,9 +75,9 @@ impl ReadyBarrier {
     }
 
     /// Facts include all authenticated seats as `(admitted, attached, ready)`.
-    /// Only admitted seats count toward quorum, but every ready frame
-    /// contributes to the release frame, matching the existing
-    /// reconnect/provisional-seat policy.
+    /// Only admitted seats count toward quorum. A peer's ready frame is never
+    /// the release frame: the host is the authority, so [`ReadyDecision::Begin`]
+    /// releases at [`ReadyBarrier::host_frame`].
     pub(super) fn candidate(
         &mut self,
         now_ms: u64,
@@ -68,10 +87,9 @@ impl ReadyBarrier {
         if self.begun.is_some() {
             return ReadyDecision::Wait;
         }
-        let Some(host_frame) = self.host_frame else {
+        if self.host_frame.is_none() {
             return ReadyDecision::Wait;
-        };
-        let mut frame = host_frame;
+        }
         let mut connected = 0;
         let mut blocked = false;
         for (in_sim, attached, ready) in facts {
@@ -79,12 +97,9 @@ impl ReadyBarrier {
                 connected += 1;
                 blocked |= !attached || ready.is_none();
             }
-            if let Some(ready) = ready {
-                frame = frame.max(ready);
-            }
         }
         if connected >= expected_players.saturating_sub(1) && !blocked {
-            return ReadyDecision::Begin(frame);
+            return ReadyDecision::Begin;
         }
         match self.wait_since_ms {
             None => self.wait_since_ms = Some(now_ms),
@@ -109,25 +124,25 @@ impl ReadyBarrier {
         self.wait_since_ms.map(|since| now_ms.saturating_sub(since))
     }
 
-    /// Release frame once the wait expires: the host frame plus every ready
-    /// frame that did arrive. Quorum is deliberately ignored here; the caller
-    /// evicts the peers that were blocking the barrier.
-    pub(super) fn forced_frame(
-        &self,
-        facts: impl IntoIterator<Item = (bool, bool, Option<u32>)>,
-    ) -> Option<u32> {
-        let mut frame = self.host_frame?;
-        for (_, _, ready) in facts {
-            if let Some(ready) = ready {
-                frame = frame.max(ready);
-            }
-        }
-        Some(frame)
+    /// Highest frame a peer may announce before the barrier releases.
+    ///
+    /// Before release the host frame is the ceiling: the host is the authority
+    /// and no peer can have adopted a snapshot beyond it. After release the
+    /// host frame is historical - a seat joining a running mission adopts the
+    /// host's current snapshot, which is newer (D26 reconnect: snapshot 54,
+    /// host frame 10).
+    pub(super) fn peer_ready_ceiling(&self) -> Option<u32> {
+        self.host_frame.filter(|_| self.begun.is_none())
     }
 
-    pub(super) fn commit(&mut self, frame: u32, epoch_ms: u64) {
+    /// Commit the single release at the host's own frame and return it.
+    pub(super) fn commit(&mut self, epoch_ms: u64) -> u32 {
         assert!(self.begun.is_none(), "ready barrier released twice");
+        let frame = self
+            .host_frame
+            .expect("the host frame exists before the barrier commits");
         self.begun = Some((frame, epoch_ms));
+        frame
     }
 }
 

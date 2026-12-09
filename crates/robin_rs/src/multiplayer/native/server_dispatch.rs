@@ -139,7 +139,14 @@ pub(super) async fn run_server_outgoing_pump(
                 // setup has produced the frame-0 snapshot.  Push the
                 // snapshot to all currently-connected peers as soon
                 // as it exists; later peers still receive it through
-                // the handshake cache.
+                // the handshake cache.  Record it under the same
+                // dispatch gate that held the send, so a peer's ready
+                // is validated against a snapshot it was really sent.
+                context
+                    .peers
+                    .lock()
+                    .sessions
+                    .record_snapshot_broadcast(frame);
                 broadcast_recoverable(
                     &context,
                     NetMsg::InitialSnapshot {

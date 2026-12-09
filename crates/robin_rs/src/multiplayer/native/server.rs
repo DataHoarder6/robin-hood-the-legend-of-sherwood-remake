@@ -584,9 +584,9 @@ pub(super) fn maybe_begin_sim_locked(
         peers.sessions.expected_players(),
         peers.sessions.readiness(),
     );
-    let begin_frame = match decision {
+    match decision {
         ReadyDecision::Wait => return Ok(None),
-        ReadyDecision::Begin(frame) => frame,
+        ReadyDecision::Begin => {}
         ReadyDecision::Expired => {
             let evicted = peers.sessions.evict_unready_seats();
             tracing::warn!(
@@ -595,12 +595,8 @@ pub(super) fn maybe_begin_sim_locked(
                 waited_ms = peers.readiness.waited_ms(now_ms),
                 "multiplayer: ready barrier expired; evicting peers that never became ready"
             );
-            peers
-                .readiness
-                .forced_frame(peers.sessions.readiness())
-                .expect("the host frame exists whenever the barrier is evaluated")
         }
-    };
+    }
     let start_epoch_ms = try_current_epoch_ms()?.checked_add(500).ok_or_else(|| {
         MultiplayerError::LocalState(
             "multiplayer BeginSim timestamp exceeds the u64 Unix range".into(),
@@ -612,7 +608,7 @@ pub(super) fn maybe_begin_sim_locked(
         .map(|(_, sender)| sender)
         .cloned()
         .collect();
-    peers.readiness.commit(begin_frame, start_epoch_ms);
+    let begin_frame = peers.readiness.commit(start_epoch_ms);
     Ok(Some((begin_frame, start_epoch_ms, senders)))
 }
 
@@ -1353,13 +1349,17 @@ pub(super) fn prepare_peer_session(
     // instead of trying to reproduce engine init from seed alone.
     let writer_closed = |message: &'static str| MultiplayerError::ChannelClosed(message.into());
     let opening_result = (|| -> Result<(), MultiplayerError> {
-        let p = context.peers.lock();
+        let mut p = context.peers.lock();
         {
-            let sender = p.sessions.sender(&assigned_seat_u8).ok_or_else(|| {
-                MultiplayerError::LocalState(
-                    format!("claimed peer {assigned_seat:?} has no writer for Welcome").into(),
-                )
-            })?;
+            let sender = p
+                .sessions
+                .sender(&assigned_seat_u8)
+                .cloned()
+                .ok_or_else(|| {
+                    MultiplayerError::LocalState(
+                        format!("claimed peer {assigned_seat:?} has no writer for Welcome").into(),
+                    )
+                })?;
             sender
                 .send(NetMsg::Welcome {
                     your_seat: assigned_seat,
@@ -1393,6 +1393,7 @@ pub(super) fn prepare_peer_session(
                         engine_bytes: bytes,
                     })
                     .map_err(|_| writer_closed("writer queue closed before InitialSnapshot"))?;
+                p.sessions.record_snapshot_sent(assigned_seat_u8, frame);
                 Some(frame)
             } else {
                 None
@@ -1847,7 +1848,9 @@ pub(super) fn apply_authenticated_peer_message(
         NetMsg::ReadyToSim { frame } => {
             let begin = {
                 let mut p = context.peers.lock();
-                p.sessions.record_ready(seat.0, session_generation, frame)?;
+                let ceiling = p.readiness.peer_ready_ceiling();
+                p.sessions
+                    .record_ready(seat.0, session_generation, frame, ceiling)?;
                 maybe_begin_sim_locked(&mut p, elapsed_ms(context))
             };
             let begin = match begin {

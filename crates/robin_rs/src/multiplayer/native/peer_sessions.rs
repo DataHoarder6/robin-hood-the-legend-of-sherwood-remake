@@ -2,6 +2,7 @@
 //!
 //! A writer may detach while its generation still owns the seat. Only a
 //! matching owner/generation may release that seat into a reconnect reservation.
+use super::server_protocol::ReadyFrameError;
 use super::{
     HostSessionContinuation, InactivePeerSession, MultiplayerError, NetMsg, PeerDispatchFailure,
     PeerOwner, PlayerId, SeatClaim, SeatClaimKind,
@@ -45,6 +46,9 @@ struct ServerSeat {
     claim_kind: SeatClaimKind,
     generation: u64,
     ready_frame: Option<u32>,
+    /// Newest snapshot frame queued to this seat's writer. Host-owned: the
+    /// seat cannot have adopted a frame this host never sent it.
+    snapshot_frame: Option<u32>,
     sim_connected: bool,
 }
 
@@ -218,19 +222,61 @@ impl PeerSessions {
         evicted
     }
 
+    /// Record the snapshot frame just queued to `seat`'s writer, under the same
+    /// peers lock that queued it.
+    pub(super) fn record_snapshot_sent(&mut self, seat: u8, frame: u32) {
+        self.seats
+            .get_mut(&seat)
+            .expect("a claimed seat receives its snapshot")
+            .snapshot_frame = Some(frame);
+    }
+
+    /// Record a snapshot broadcast: every seat with a live writer was sent it.
+    pub(super) fn record_snapshot_broadcast(&mut self, frame: u32) {
+        for session in self.seats.values_mut() {
+            if session.sender.is_some() {
+                session.snapshot_frame = Some(frame);
+            }
+        }
+    }
+
     pub(super) fn record_ready(
         &mut self,
         seat: u8,
         generation: u64,
-        frame: u32,
+        announced: u32,
+        ceiling: Option<u32>,
     ) -> Result<(), MultiplayerError> {
+        // Generation first: a superseded stream learns nothing about the session.
         self.authorize_session(PlayerId(seat), generation)
             .map_err(|error| MultiplayerError::PeerSession(std::sync::Arc::new(error)))?;
-        let session = self
-            .seats
+        let remote =
+            |error: ReadyFrameError| MultiplayerError::RemoteProtocol(error.to_string().into());
+        let session = self.seats.get(&seat).expect("authorized session exists");
+        if let Some(host) = ceiling
+            && announced > host
+        {
+            return Err(remote(ReadyFrameError::BeyondHost {
+                seat,
+                announced,
+                host,
+            }));
+        }
+        match session.snapshot_frame {
+            Some(snapshot) if announced > snapshot => {
+                return Err(remote(ReadyFrameError::BeyondSnapshot {
+                    seat,
+                    announced,
+                    snapshot,
+                }));
+            }
+            Some(_) => {}
+            None => return Err(remote(ReadyFrameError::NoSnapshot { seat, announced })),
+        }
+        self.seats
             .get_mut(&seat)
-            .expect("authorized session exists");
-        session.ready_frame = Some(frame);
+            .expect("authorized session exists")
+            .ready_frame = Some(announced);
         Ok(())
     }
 
@@ -349,6 +395,7 @@ impl PeerSessions {
                 claim_kind: kind,
                 generation,
                 ready_frame: None,
+                snapshot_frame: None,
                 sim_connected,
             },
         );
@@ -419,8 +466,9 @@ mod tests {
         let owner = PeerOwner::Native([7; 32]);
         let (sender, _receiver) = unbounded_channel();
         let first = sessions.claim_seat(owner, "first", sender).unwrap();
+        sessions.record_snapshot_sent(first.seat, 10);
         sessions
-            .record_ready(first.seat, first.generation, 10)
+            .record_ready(first.seat, first.generation, 10, None)
             .unwrap();
         let (sender, _replacement_receiver) = unbounded_channel();
         let replacement = sessions.claim_seat(owner, "replacement", sender).unwrap();
@@ -434,7 +482,7 @@ mod tests {
         ));
         assert!(
             sessions
-                .record_ready(first.seat, first.generation, 20)
+                .record_ready(first.seat, first.generation, 20, None)
                 .is_err()
         );
         assert_eq!(
@@ -450,8 +498,9 @@ mod tests {
                 .admit_session(replacement.seat, replacement.generation)
                 .unwrap()
         );
+        sessions.record_snapshot_sent(replacement.seat, 30);
         sessions
-            .record_ready(replacement.seat, replacement.generation, 30)
+            .record_ready(replacement.seat, replacement.generation, 30, None)
             .unwrap();
         assert_eq!(sessions.ready_frame(replacement.seat), Some(30));
         let _draining_writer = sessions.detach_writer(&replacement.seat).unwrap();
@@ -464,7 +513,7 @@ mod tests {
         ));
         assert!(
             sessions
-                .record_ready(replacement.seat, replacement.generation, 40)
+                .record_ready(replacement.seat, replacement.generation, 40, None)
                 .is_err()
         );
         assert_eq!(sessions.ready_frame(replacement.seat), Some(30));
@@ -533,8 +582,12 @@ mod tests {
             peers.sessions.connect_sim_seat(seat);
         }
         let generation = *peers.sessions.generation(&1).unwrap();
-        peers.sessions.record_ready(1, generation, 20).unwrap();
         peers.readiness.host_frame = Some(10);
+        peers.sessions.record_snapshot_sent(1, 10);
+        peers
+            .sessions
+            .record_ready(1, generation, 10, Some(10))
+            .unwrap();
         assert_eq!(
             peers.readiness.candidate(0, 2, peers.sessions.readiness()),
             ReadyDecision::Wait
@@ -551,10 +604,11 @@ mod tests {
             "the evicted seat keeps its owner so it can re-admit"
         );
         assert_eq!(
-            peers.readiness.forced_frame(peers.sessions.readiness()),
-            Some(20),
-            "the forced release keeps the frame the ready peer reported"
+            peers.readiness.commit(0),
+            10,
+            "the release is the host frame, whatever the ready peer reported"
         );
+        assert_eq!(peers.readiness.begun, Some((10, 0)));
         assert_eq!(
             peers.sessions.senders().count(),
             1,
@@ -613,7 +667,10 @@ mod tests {
             .unwrap()
             .ready_frame = Some(30);
         let (frame, _, senders) = maybe_begin_sim_locked(&mut peers, 0).unwrap().unwrap();
-        assert_eq!(frame, 30);
+        assert_eq!(
+            frame, 10,
+            "the release is the host frame, not a peer's ready frame"
+        );
         assert_eq!(senders.len(), 1);
         assert!(maybe_begin_sim_locked(&mut peers, 0).unwrap().is_none());
 
@@ -639,15 +696,16 @@ mod tests {
     #[test]
     fn registry_ready_barrier_requires_admission_and_resets_all_frames() {
         let mut peers = ServerPeers::new(3);
+        peers.readiness.host_frame = Some(12);
         for seat in [1, 2] {
             let (sender, _receiver) = unbounded_channel();
             claim_test_seat(&mut peers, seat, sender);
+            peers.sessions.record_snapshot_sent(seat, 12);
             peers
                 .sessions
-                .record_ready(seat, u64::from(seat), 10 + u32::from(seat))
+                .record_ready(seat, u64::from(seat), 10 + u32::from(seat), Some(12))
                 .unwrap();
         }
-        peers.readiness.host_frame = Some(9);
         peers.sessions.connect_sim_seat(2);
         assert!(maybe_begin_sim_locked(&mut peers, 0).unwrap().is_none());
         peers.sessions.connect_sim_seat(1);
@@ -659,15 +717,80 @@ mod tests {
                 .values()
                 .all(|session| session.ready_frame.is_none())
         );
-        peers.sessions.record_ready(1, 1, 50).unwrap();
+        peers.sessions.record_ready(1, 1, 11, Some(12)).unwrap();
         assert!(maybe_begin_sim_locked(&mut peers, 0).unwrap().is_none());
-        peers.sessions.record_ready(2, 2, 40).unwrap();
+        peers.sessions.record_ready(2, 2, 12, Some(12)).unwrap();
         let (frame, _, senders) = maybe_begin_sim_locked(&mut peers, 0).unwrap().unwrap();
-        assert_eq!(frame, 50);
+        assert_eq!(frame, 12);
         assert_eq!(senders.len(), 2);
         assert_eq!(peers.sessions.detach_all_writers().len(), 2);
         assert_eq!(peers.sessions.owner_seats().len(), 2);
         assert_eq!(peers.sessions.sim_connected_seats().count(), 2);
+    }
+
+    #[test]
+    fn ready_frame_beyond_the_sent_snapshot_is_refused_and_leaves_readiness_unset() {
+        let mut sessions = PeerSessions::new(2);
+        let (sender, _receiver) = unbounded_channel();
+        let claim = sessions
+            .claim_seat(PeerOwner::Native([1; 32]), "peer", sender)
+            .unwrap();
+        sessions.record_snapshot_sent(claim.seat, 12);
+        let error = sessions
+            .record_ready(claim.seat, claim.generation, 13, None)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("beyond the snapshot frame 12"),
+            "{error}"
+        );
+        assert_eq!(sessions.ready_frame(claim.seat), None);
+        assert!(sessions.readiness().all(|(_, _, ready)| ready.is_none()));
+        sessions
+            .record_ready(claim.seat, claim.generation, 12, None)
+            .unwrap();
+        assert_eq!(sessions.ready_frame(claim.seat), Some(12));
+    }
+
+    #[test]
+    fn ready_frame_above_the_host_ceiling_is_refused_until_the_barrier_releases() {
+        let mut sessions = PeerSessions::new(2);
+        let (sender, _receiver) = unbounded_channel();
+        let claim = sessions
+            .claim_seat(PeerOwner::Native([2; 32]), "peer", sender)
+            .unwrap();
+        sessions.record_snapshot_sent(claim.seat, 54);
+        let error = sessions
+            .record_ready(claim.seat, claim.generation, 54, Some(10))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("beyond the host frame 10"),
+            "{error}"
+        );
+        assert_eq!(sessions.ready_frame(claim.seat), None);
+        // After release the host frame is historical: the D26 reconnect shape.
+        sessions
+            .record_ready(claim.seat, claim.generation, 54, None)
+            .unwrap();
+        assert_eq!(sessions.ready_frame(claim.seat), Some(54));
+    }
+
+    #[test]
+    fn ready_frame_before_any_snapshot_is_refused() {
+        let mut sessions = PeerSessions::new(2);
+        let (sender, _receiver) = unbounded_channel();
+        let claim = sessions
+            .claim_seat(PeerOwner::Native([3; 32]), "peer", sender)
+            .unwrap();
+        let error = sessions
+            .record_ready(claim.seat, claim.generation, 0, None)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("before the host sent it a snapshot"),
+            "{error}"
+        );
+        assert_eq!(sessions.ready_frame(claim.seat), None);
     }
 
     #[test]
@@ -676,14 +799,15 @@ mod tests {
         assert!(
             peers
                 .sessions
-                .record_ready(1, 1, 10)
+                .record_ready(1, 1, 10, None)
                 .unwrap_err()
                 .to_string()
                 .contains("has no active authenticated session")
         );
         let (sender, _receiver) = unbounded_channel();
         claim_test_seat(&mut peers, 1, sender);
-        peers.sessions.record_ready(1, 1, 20).unwrap();
+        peers.sessions.record_snapshot_sent(1, 20);
+        peers.sessions.record_ready(1, 1, 20, None).unwrap();
         let session = &peers.sessions.seats[&1];
         let (owner, generation) = (session.owner, session.generation);
         assert_eq!(
@@ -693,7 +817,7 @@ mod tests {
         assert!(
             peers
                 .sessions
-                .record_ready(1, 1, 30)
+                .record_ready(1, 1, 30, None)
                 .unwrap_err()
                 .to_string()
                 .contains("has no active authenticated session")
