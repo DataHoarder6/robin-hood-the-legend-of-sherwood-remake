@@ -72,7 +72,10 @@ expect_absent() {
 git init --quiet --bare "$work/origin.git"
 git init --quiet "$work/seed"
 printf 'base\n' >"$work/seed/file.txt"
-git -C "$work/seed" add file.txt
+mkdir -p "$work/seed/.githooks"
+printf '#!/usr/bin/env bash\n' >"$work/seed/.githooks/pre-commit"
+chmod +x "$work/seed/.githooks/pre-commit"
+git -C "$work/seed" add file.txt .githooks/pre-commit
 git -C "$work/seed" commit --quiet -m base
 git -C "$work/seed" push --quiet "$work/origin.git" HEAD:main
 git -C "$work/origin.git" symbolic-ref HEAD refs/heads/main
@@ -170,7 +173,10 @@ stop_build
 git init --quiet "$work/local"
 git -C "$work/local" config core.hooksPath .githooks
 printf 'base\n' >"$work/local/file.txt"
-git -C "$work/local" add file.txt
+mkdir -p "$work/local/.githooks"
+printf '#!/usr/bin/env bash\n' >"$work/local/.githooks/pre-commit"
+chmod +x "$work/local/.githooks/pre-commit"
+git -C "$work/local" add file.txt .githooks/pre-commit
 git -C "$work/local" commit --quiet -m base
 run_doctor "$work/local"
 expect_status 0 'repository without remotes passes'
@@ -198,6 +204,21 @@ expect_contains 'unwired hooks name the command they enable' 'git config core.ho
 run_doctor "$work/clean"
 expect_status 0 'wired hooks pass'
 expect_contains 'wired hooks are reported' 'ok    hooks-wired'
+
+# core.hooksPath alone is not wiring: the hook file must exist and run.
+clone hook_missing
+rm "$work/hook_missing/.githooks/pre-commit"
+run_doctor "$work/hook_missing"
+expect_status 1 'missing pre-commit hook fails despite hooksPath'
+expect_contains 'missing hook is named' '.githooks/pre-commit is missing'
+expect_contains 'missing hook says the repository itself must be wired' 'the repository itself must be wired'
+
+clone hook_not_executable
+chmod -x "$work/hook_not_executable/.githooks/pre-commit"
+run_doctor "$work/hook_not_executable"
+expect_status 1 'non-executable pre-commit hook fails despite hooksPath'
+expect_contains 'non-executable hook is named' '.githooks/pre-commit exists but is not executable'
+expect_contains 'non-executable hook says the repository itself must be wired' 'the repository itself must be wired'
 
 # Cargo output sizes are informational and never fatal.
 clone sized
@@ -229,7 +250,12 @@ git -C "$work/upstream-seed" push --quiet "$work/upstream.git" HEAD:main
 git -C "$work/upstream.git" symbolic-ref HEAD refs/heads/main
 git clone --quiet "$work/upstream.git" "$work/forked"
 git -C "$work/forked" config core.hooksPath .githooks
-git -C "$work/forked" branch fork/main origin/main
+mkdir -p "$work/forked/.githooks"
+printf '#!/usr/bin/env bash\n' >"$work/forked/.githooks/pre-commit"
+chmod +x "$work/forked/.githooks/pre-commit"
+git -C "$work/forked" add .githooks/pre-commit
+git -C "$work/forked" commit --quiet -m 'add the pre-commit hook'
+git -C "$work/forked" branch fork/main HEAD
 printf 'upstream\n' >"$work/upstream-seed/upstream.txt"
 git -C "$work/upstream-seed" add upstream.txt
 git -C "$work/upstream-seed" commit --quiet -m upstream

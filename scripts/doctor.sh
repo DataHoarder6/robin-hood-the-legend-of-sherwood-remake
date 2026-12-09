@@ -149,14 +149,24 @@ fi
 
 # 5. This checkout's own git hooks. AGENTS.md promises the commit hook formats
 # what a commit touches, but git only finds `.githooks` when core.hooksPath says
-# so: a fresh clone otherwise runs no hook at all, silently.
+# so: a fresh clone otherwise runs no hook at all, silently. core.hooksPath alone
+# is not enough: the hook file itself must exist and run.
 hooks_path=$(git -C "$root" config --get core.hooksPath) || hooks_path=
-if [ "$hooks_path" = .githooks ]; then
-    ok hooks-wired "git runs this repository's .githooks"
-else
+pre_commit_hook="$root/.githooks/pre-commit"
+if [ "$hooks_path" != .githooks ]; then
     fail hooks-unwired \
         "core.hooksPath is ${hooks_path:-unset}, not this repository's .githooks" \
         'just setup  (git config core.hooksPath .githooks)'
+elif [ ! -f "$pre_commit_hook" ]; then
+    fail hooks-unwired \
+        "core.hooksPath is .githooks but .githooks/pre-commit is missing from this checkout" \
+        'restore the repository hook: git checkout -- .githooks/pre-commit (the repository itself must be wired, not only this checkout config)'
+elif [ ! -x "$pre_commit_hook" ]; then
+    fail hooks-unwired \
+        ".githooks/pre-commit exists but is not executable" \
+        'chmod +x .githooks/pre-commit  (the repository itself must be wired, not only this checkout config)'
+else
+    ok hooks-wired "git runs this repository's .githooks"
 fi
 
 # 6. Archived tips and a detached HEAD: the ways back that nobody watches.
