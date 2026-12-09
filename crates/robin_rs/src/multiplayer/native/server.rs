@@ -1811,9 +1811,19 @@ pub(super) fn apply_authenticated_peer_message(
                 return Ok(());
             }
             let now = context.frame_cursor.load(Ordering::Relaxed);
-            let target = now.max(origin_frame).saturating_add(INPUT_DELAY_FRAMES);
+            let (scheduled_origin, target) =
+                super::server_dispatch::schedule_input(now, origin_frame);
+            if scheduled_origin != origin_frame {
+                tracing::debug!(
+                    ?seat,
+                    origin_frame,
+                    scheduled_origin,
+                    now,
+                    "multiplayer: peer origin frame clamped to the prediction lead"
+                );
+            }
             let inp = PlayerInput::new(seat, command);
-            broadcast_input(context, now, origin_frame, target, inp);
+            broadcast_input(context, now, scheduled_origin, target, inp);
         }
         NetMsg::Note(s) => {
             tracing::info!(?seat, note = %s, "peer note");

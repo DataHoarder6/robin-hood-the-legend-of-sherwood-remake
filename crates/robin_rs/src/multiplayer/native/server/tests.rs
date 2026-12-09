@@ -1945,6 +1945,48 @@ fn gameplay_input_requires_both_host_and_peer_snapshot_readiness() {
 }
 
 #[test]
+fn hostile_origin_frame_is_clamped_before_broadcast() {
+    let (context, events) = dispatch_test_context();
+    context.frame_cursor.store(100, super::Ordering::Relaxed);
+    let (sender, _wire) = unbounded_channel();
+    let claim = {
+        let mut peers = context.peers.lock();
+        let claim = peers
+            .sessions
+            .claim_seat(PeerOwner::Native([3; 32]), "peer", sender)
+            .unwrap();
+        peers.readiness.host_frame = Some(100);
+        peers.sessions.record_snapshot_sent(claim.seat, 100);
+        peers
+            .sessions
+            .record_ready(claim.seat, claim.generation, 100, Some(100))
+            .unwrap();
+        claim
+    };
+    super::dispatch_server_peer_message(
+        &context,
+        PlayerId(claim.seat),
+        claim.generation,
+        super::NetMsg::Input {
+            origin_frame: u32::MAX,
+            command: super::PlayerCommand::Noop,
+        },
+    )
+    .unwrap();
+    let limit = super::server_dispatch::PEER_INPUT_ORIGIN_LEAD_LIMIT_FRAMES;
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        NetEvent::Input {
+            server_frame: 100,
+            origin_frame,
+            target_frame,
+            ..
+        } if origin_frame == 100 + limit
+            && target_frame == 100 + limit + super::INPUT_DELAY_FRAMES
+    ));
+}
+
+#[test]
 fn story_modal_progress_recovers_authenticated_names_before_sim_seat_admission() {
     use robin_engine::multiplayer::{ModalInstanceId, ModalProgress, NetMsg};
     use robin_engine::player_command::ModalKind;

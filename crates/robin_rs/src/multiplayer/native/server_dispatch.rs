@@ -119,7 +119,7 @@ pub(super) async fn run_server_outgoing_pump(
                 command,
             } => {
                 let now = context.frame_cursor.load(Ordering::Relaxed);
-                let target = now.max(origin_frame).saturating_add(INPUT_DELAY_FRAMES);
+                let (origin_frame, target) = schedule_input(now, origin_frame);
                 let inp = PlayerInput::new(PlayerId::HOST, command);
                 broadcast_input(&context, now, origin_frame, target, inp);
             }
@@ -503,6 +503,28 @@ pub(super) fn broadcast_msg_required(
     Ok(())
 }
 
+/// How far ahead of the host cursor a peer's `origin_frame` may claim to be.
+///
+/// A paced client predicts at most one state-hash publication interval past
+/// the newest host clock sample (`MultiplayerTiming::prediction_limit_reached`),
+/// so a larger origin cannot describe a frame the host ever scheduled.
+pub(super) const PEER_INPUT_ORIGIN_LEAD_LIMIT_FRAMES: u32 = crate::multiplayer::STATE_HASH_INTERVAL;
+
+/// The `(accepted origin, target frame)` pair for one input stamped against
+/// the host cursor `now`.
+///
+/// `origin_frame` is the sender's own frame, so it may lower-bound the target
+/// (a slightly-ahead sender must not receive its own input in the past), but
+/// it may not schedule the host's future without limit. A sender behind the
+/// host keeps its own origin: `now.max(origin)` already schedules it at `now`.
+pub(super) fn schedule_input(now: u32, origin_frame: u32) -> (u32, u32) {
+    let origin_frame = origin_frame.min(now.saturating_add(PEER_INPUT_ORIGIN_LEAD_LIMIT_FRAMES));
+    (
+        origin_frame,
+        now.max(origin_frame).saturating_add(INPUT_DELAY_FRAMES),
+    )
+}
+
 /// Send a [`NetMsg::BroadcastInput`] to every peer plus echo it into
 /// the local game-loop event stream.  A send failure just means that
 /// peer's writer task ended; the peer I/O driver releases its generation
@@ -620,6 +642,22 @@ pub(super) fn route_latency(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_input_clamps_to_the_prediction_lead() {
+        let now = 100;
+        let limit = PEER_INPUT_ORIGIN_LEAD_LIMIT_FRAMES;
+        let clamped = (now + limit, now + limit + INPUT_DELAY_FRAMES);
+        assert_eq!(schedule_input(now, u32::MAX), clamped);
+        assert_eq!(schedule_input(now, now + limit), clamped);
+        assert_eq!(schedule_input(now, now + limit + 1), clamped);
+        assert_eq!(
+            schedule_input(now, now + 1),
+            (now + 1, now + 1 + INPUT_DELAY_FRAMES)
+        );
+        assert_eq!(schedule_input(now, 0), (0, now + INPUT_DELAY_FRAMES));
+        assert_eq!(schedule_input(u32::MAX - 4, u32::MAX), (u32::MAX, u32::MAX));
+    }
 
     #[test]
     fn host_coop_pause_ack_is_accepted_as_local_outbound() {
