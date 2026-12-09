@@ -21,6 +21,85 @@ import namespace_x11
 import runtime_evidence as evidence
 
 
+class FakeBadWindow(Exception):
+    pass
+
+
+class FakeBadDrawable(Exception):
+    pass
+
+
+class FakeOtherError(Exception):
+    pass
+
+
+class FakeEvent:
+    def __init__(self, **fields):
+        self.fields = fields
+
+
+class FakeWindow:
+    def __init__(self, identifier, root, name="Robin"):
+        self.id = identifier
+        self.root = root
+        self.name = name
+        self.alive = True
+        self.attempts = 0
+        self.fail_focus = False
+
+    def get_wm_name(self):
+        return self.name
+
+    def set_input_focus(self, *_arguments):
+        self.attempts += 1
+        if not self.alive or self.fail_focus:
+            self.root.connection.pending.append(FakeBadWindow(self.id))
+
+    def send_event(self, _event, **_keywords):
+        if not self.alive:
+            self.root.connection.pending.append(FakeBadWindow(self.id))
+
+
+class FakeRoot:
+    def __init__(self, connection, windows):
+        self.connection = connection
+        self.windows = windows
+
+    def query_tree(self):
+        return SimpleNamespace(children=[window for window in self.windows if window.alive])
+
+
+class FakeConnection:
+    def __init__(self, windows):
+        self.pending = []
+        self.handler = None
+        self.root = FakeRoot(self, windows)
+
+    def set_error_handler(self, handler):
+        self.handler = handler
+
+    def sync(self):
+        while self.pending:
+            self.handler(self.pending.pop(0), None)
+
+    def screen(self):
+        return SimpleNamespace(root=self.root)
+
+    def keysym_to_keycode(self, _keysym):
+        return 36
+
+    def close(self):
+        pass
+
+
+def fake_x():
+    return (SimpleNamespace(RevertToPointerRoot=1, CurrentTime=0, NONE=0,
+                            KeyPressMask=1, KeyReleaseMask=2),
+            SimpleNamespace(event=SimpleNamespace(KeyPress=FakeEvent,
+                                                  KeyRelease=FakeEvent)),
+            SimpleNamespace(BadWindow=FakeBadWindow, BadDrawable=FakeBadDrawable))
+
+
 class RuntimeEvidenceTests(unittest.TestCase):
     def test_client_key_and_click_use_confined_adapter_and_last_robin_window(self):
         for arguments in (["key", "F5"], ["click", "100", "200"]):
@@ -32,10 +111,12 @@ class RuntimeEvidenceTests(unittest.TestCase):
                 connection.screen.return_value.root.query_tree.return_value.children = windows
                 xlib = SimpleNamespace(X=SimpleNamespace(RevertToPointerRoot=1, CurrentTime=0,
                     NONE=0, KeyPressMask=1, KeyReleaseMask=2, ButtonPressMask=4, ButtonReleaseMask=8),
-                    XK=Mock(), protocol=Mock())
+                    XK=Mock(), protocol=Mock(),
+                    error=SimpleNamespace(BadWindow=FakeBadWindow, BadDrawable=FakeBadDrawable))
                 with patch.dict(sys.modules, {"Xlib": xlib, "Xlib.ext": SimpleNamespace(xtest=Mock())}), \
                      patch.object(client_x11, "open_display", return_value=connection) as opened, \
-                     patch.object(client_x11.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+                     patch.object(client_x11.time, "sleep"), contextlib.redirect_stdout(io.StringIO()), \
+                     contextlib.redirect_stderr(io.StringIO()):
                     client_x11.send_input(arguments)
                 opened.assert_called_once_with()
                 windows[0].send_event.assert_not_called()
@@ -49,17 +130,73 @@ class RuntimeEvidenceTests(unittest.TestCase):
         connection = Mock()
         connection.screen.return_value.root.query_tree.return_value.children = windows
         xlib = SimpleNamespace(X=SimpleNamespace(RevertToPointerRoot=1, CurrentTime=0,
-            NONE=0, KeyPressMask=1, KeyReleaseMask=2), XK=Mock(), protocol=Mock())
+            NONE=0, KeyPressMask=1, KeyReleaseMask=2), XK=Mock(), protocol=Mock(),
+            error=SimpleNamespace(BadWindow=FakeBadWindow, BadDrawable=FakeBadDrawable))
         with patch.dict(sys.modules, {"Xlib": xlib}), \
              patch.object(briefing_x11, "open_display", return_value=connection) as opened, \
              patch.object(briefing_x11.time, "sleep"):
-            self.assertEqual(briefing_x11.dismiss_briefings(":77"), [11, 33])
+            self.assertEqual(briefing_x11.dismiss_briefings(":77"),
+                             {"windows": [11, 33], "skipped": []})
         opened.assert_called_once_with(":77")
         self.assertEqual(windows[0].send_event.call_count, 2)
         windows[1].send_event.assert_not_called()
         self.assertEqual(windows[2].send_event.call_count, 2)
-        self.assertEqual(connection.sync.call_count, 4)
         connection.close.assert_called_once()
+
+    def test_briefing_skips_a_window_destroyed_before_its_input(self):
+        connection = FakeConnection([])
+        alive, doomed = FakeWindow(11, connection.root), FakeWindow(22, connection.root)
+        connection.root.windows[:] = [alive, doomed]
+        original = doomed.set_input_focus
+        def destroy_then_focus(*arguments):
+            original(*arguments)
+            doomed.alive = False
+        doomed.set_input_focus = destroy_then_focus
+        X, protocol, error = fake_x()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(briefing_x11.dismiss_targets(connection, X, protocol, error, 36),
+                             {"windows": [11], "skipped": [22]})
+        self.assertEqual(doomed.attempts, 1)
+
+    def test_briefing_skips_a_window_destroyed_while_enumerating(self):
+        connection = FakeConnection([])
+        alive, doomed = FakeWindow(11, connection.root), FakeWindow(22, connection.root)
+        connection.root.windows[:] = [alive, doomed]
+        def gone():
+            raise FakeBadWindow(22)
+        doomed.get_wm_name = gone
+        X, protocol, error = fake_x()
+        self.assertEqual(briefing_x11.dismiss_targets(connection, X, protocol, error, 36),
+                         {"windows": [11], "skipped": []})
+
+    def test_briefing_retries_once_while_the_window_still_exists(self):
+        connection = FakeConnection([])
+        stubborn = FakeWindow(33, connection.root)
+        stubborn.fail_focus = True
+        connection.root.windows[:] = [stubborn]
+        X, protocol, error = fake_x()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(briefing_x11.dismiss_targets(connection, X, protocol, error, 36),
+                             {"windows": [], "skipped": [33]})
+        self.assertEqual(stubborn.attempts, 2)
+
+    def test_briefing_raises_on_an_unexpected_x_error(self):
+        connection = FakeConnection([])
+        window = FakeWindow(44, connection.root)
+        connection.root.windows[:] = [window]
+        def fail(*_arguments):
+            connection.pending.append(FakeOtherError("protocol"))
+        window.set_input_focus = fail
+        X, protocol, error = fake_x()
+        with self.assertRaisesRegex(RuntimeError, "protocol"):
+            briefing_x11.dismiss_targets(connection, X, protocol, error, 36)
+
+    def test_briefing_with_no_robin_window_is_the_one_real_error(self):
+        connection = FakeConnection([])
+        X, protocol, error = fake_x()
+        with self.assertRaisesRegex(RuntimeError, "no real Robin windows"):
+            briefing_x11.dismiss_targets(connection, X, protocol, error, 36)
+
 
     @unittest.skipUnless(sys.platform == "linux", "Linux abstract sockets")
     def test_confined_transport_connects_real_abstract_socket_only(self):
@@ -97,13 +234,36 @@ class RuntimeEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             def successful(argv, **kwargs):
-                kwargs["log"].write_text("[101, 202]\n")
+                # stderr diagnostics share the log with the machine result.
+                kwargs["log"].write_text(
+                    "briefing target 99 vanished; skipped\n"
+                    '{"windows": [101, 202], "skipped": [99]}\n')
             with patch.object(input_worker, "run", successful):
                 self.assertEqual(input_worker.dismiss_briefings(":1", root), [101, 202])
                 worker = root / "briefing_x11.py"
                 worker.chmod(0o755)
                 worker.write_text("changed input")
                 with self.assertRaisesRegex(RuntimeError, "input executable changed"):
+                    input_worker.dismiss_briefings(":1", root)
+
+    def test_input_result_accepts_an_empty_window_list_as_nothing_to_dismiss(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            def successful(argv, **kwargs):
+                kwargs["log"].write_text('{"windows": [], "skipped": [99]}\n')
+            with patch.object(input_worker, "run", successful):
+                self.assertEqual(input_worker.dismiss_briefings(":1", root), [])
+
+    def test_input_result_ignores_a_traceback_without_a_result_line(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            def failed(argv, **kwargs):
+                kwargs["log"].write_text(
+                    "Traceback (most recent call last):\n"
+                    '  File "briefing_x11.py", line 1, in <module>\n'
+                    "RuntimeError: briefing X input failed: BadWindow\n")
+            with patch.object(input_worker, "run", failed):
+                with self.assertRaisesRegex(RuntimeError, "no briefing input result"):
                     input_worker.dismiss_briefings(":1", root)
 
     def test_fatal_native_input_exit_is_confined_and_log_retained(self):

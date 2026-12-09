@@ -33,12 +33,31 @@ def run_input(name, arguments, evidence, *, env=None, timeout=10):
     return log
 
 
+def briefing_result(log):
+    """The worker's JSON result line, ignoring diagnostics around it.
+
+    The subprocess log merges stdout and stderr, so a traceback or a skip note
+    can sit next to the machine-readable result. Only a line that parses as the
+    result object is accepted.
+    """
+    for line in reversed(log.read_text(errors="replace").splitlines()):
+        try:
+            result = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(result, dict) and isinstance(result.get("windows"), list):
+            return result
+    raise RuntimeError(f"no briefing input result in {log}")
+
+
 def dismiss_briefings(display, evidence, *, timeout=10):
     retained_script("namespace_x11.py", evidence)
     log = run_input("briefing_x11.py", [display], evidence, timeout=timeout)
-    # A successful worker reports every matched window, not just the last one.
-    windows = json.loads(log.read_text())
-    if not isinstance(windows, list) or not windows or any(type(window) is not int or window <= 0 for window in windows):
+    # A successful worker reports every window that accepted Return. An empty
+    # list means the targets vanished first: nothing left to dismiss.
+    result = briefing_result(log)
+    windows = result["windows"]
+    if any(type(window) is not int or window <= 0 for window in windows):
         raise RuntimeError(f"invalid briefing input result: {log}")
     return windows
 

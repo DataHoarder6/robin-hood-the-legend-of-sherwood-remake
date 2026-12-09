@@ -25,6 +25,31 @@ def _namespace_socket(name, protocol, host, number):
         raise
 
 
+class XErrors:
+    """Record asynchronous X errors instead of raising from a global handler.
+
+    python-xlib reports request errors asynchronously, when the connection next
+    syncs. A raising handler turns a benign race (a window destroyed between
+    enumeration and input) into a traceback, so callers record the errors and
+    classify them per target.
+    """
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.errors = []
+        connection.set_error_handler(self._record)
+
+    def _record(self, error, _request):
+        self.errors.append(error)
+
+    def perform(self, action):
+        """Run `action` (including its syncs); return errors raised meanwhile."""
+        self.errors.clear()
+        action()
+        self.connection.sync()
+        return list(self.errors)
+
+
 def open_display(name=None):
     """Connect without a filesystem/TCP fallback; missing local X is an error.
 
