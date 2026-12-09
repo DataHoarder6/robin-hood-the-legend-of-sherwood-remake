@@ -3,7 +3,7 @@
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-test_root=$(mktemp -d "$repo/.codex-tmp/corpus-work-supervisor-test.XXXXXX")
+test_root=$(mktemp -d "${TMPDIR:-/tmp}/corpus-work-supervisor-test.XXXXXX")
 cleanup() {
     rm -rf -- "$test_root"
 }
