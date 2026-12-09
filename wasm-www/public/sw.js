@@ -3,15 +3,13 @@
 // The pure predicates are exported so the Node test runner can verify them.
 
 const ORIGIN =
-  typeof self !== "undefined" && self.location
-    ? self.location.origin
-    : "https://robin.invalid";
+  typeof self !== "undefined" && self.location ? self.location.origin : "https://robin.invalid";
 const ISOLATION_HEADERS = [
   "cross-origin-opener-policy",
   "cross-origin-embedder-policy",
   "cross-origin-resource-policy",
 ];
-const SHELL_PATHS = new Set(["/", "/index.html", "/manifest.webmanifest"]);
+const SHELL_PATHS = new Set(["/", "/index.html", "/manifest.webmanifest", "/wasm/latest.json"]);
 const SHELL_PREFIXES = ["/assets/", "/icons/"];
 
 export function cacheNameFor(generation) {
@@ -22,7 +20,7 @@ export function isStale(cachedGeneration, latestGeneration) {
   return cachedGeneration !== latestGeneration;
 }
 
-export function isCacheable(url, pinnedGeneration) {
+export function isCacheable(url, pin) {
   let parsed;
   try {
     parsed = new URL(url, ORIGIN);
@@ -33,34 +31,35 @@ export function isCacheable(url, pinnedGeneration) {
   const path = parsed.pathname;
   if (path.startsWith("/datadirs/full/")) return false;
   if (path.startsWith("/datadirs/")) {
-    return (
-      pinnedGeneration !== undefined &&
-      path.startsWith(`/datadirs/demo/${pinnedGeneration}/`)
-    );
+    return pin?.demoPrefix !== undefined && path.startsWith(pin.demoPrefix);
   }
   return SHELL_PATHS.has(path) || SHELL_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
-function generationFromManifest(manifest) {
-  const demo = manifest?.demo;
-  if (typeof demo?.generation === "string") return demo.generation;
-  const url = typeof demo?.url === "string" ? demo.url : undefined;
-  const match = url?.match(/^\/datadirs\/demo\/([0-9a-zA-Z._-]+)\//u);
-  return match?.[1];
+// /wasm/latest.json names the build short and the current Demo object. The
+// short rotates the shell cache; the Demo object's directory is the only
+// datadir path this service worker may cache (its vNN generation is not the
+// build short, so the two must be read separately).
+export function pinFromManifest(manifest) {
+  const generation = manifest?.short;
+  if (typeof generation !== "string") return undefined;
+  const url = manifest?.multiplayerContent?.demo?.url;
+  if (typeof url !== "string") return { generation };
+  const path = new URL(url, ORIGIN).pathname;
+  return { generation, demoPrefix: path.slice(0, path.lastIndexOf("/") + 1) };
 }
 
 async function pinnedGeneration() {
   try {
     const response = await fetch("/wasm/latest.json", { cache: "no-store" });
     if (!response.ok) return undefined;
-    return generationFromManifest(await response.json());
+    return pinFromManifest(await response.json());
   } catch {
     return undefined;
   }
 }
 
-const IN_SERVICE_WORKER =
-  typeof self !== "undefined" && typeof self.skipWaiting === "function";
+const IN_SERVICE_WORKER = typeof self !== "undefined" && typeof self.skipWaiting === "function";
 
 if (IN_SERVICE_WORKER) {
   self.addEventListener("install", () => {
@@ -70,8 +69,8 @@ if (IN_SERVICE_WORKER) {
   self.addEventListener("activate", (event) => {
     event.waitUntil(
       (async () => {
-        const generation = await pinnedGeneration();
-        const keep = generation === undefined ? null : cacheNameFor(generation);
+        const pin = await pinnedGeneration();
+        const keep = pin === undefined ? null : cacheNameFor(pin.generation);
         const names = await caches.keys();
         await Promise.all(names.filter((name) => name !== keep).map((name) => caches.delete(name)));
         await self.clients.claim();
@@ -105,9 +104,9 @@ if (IN_SERVICE_WORKER) {
           ) {
             return response;
           }
-          const generation = await pinnedGeneration();
-          if (generation !== undefined && isCacheable(requestUrl.pathname, generation)) {
-            const cache = await caches.open(cacheNameFor(generation));
+          const pin = await pinnedGeneration();
+          if (pin !== undefined && isCacheable(requestUrl.pathname, pin)) {
+            const cache = await caches.open(cacheNameFor(pin.generation));
             await cache.put(event.request, response.clone());
           }
           return response;
