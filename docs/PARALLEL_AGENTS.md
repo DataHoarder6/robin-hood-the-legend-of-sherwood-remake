@@ -162,6 +162,8 @@ regression and spends build-host time on a flake.
 Rule: retries are bounded and quarantine is central. A suite gets **two retries
 in CI and none locally** (CI 2, local 0) — the extra CI attempts absorb
 infrastructure flake, while a local rerun would hide the failure from the gate.
+The CI side is the `ci` nextest profile in `.config/nextest.toml`, selected by
+`NEXTEST_PROFILE=ci` in the Rust quality workflow.
 A failure that survives its budget is never rerun again: it is filed in
 [the defect ledger](DEFECTS.md) with status `deferred` — the row names its
 issue — until someone fixes it. Quarantine ends in a defect row, not an endless

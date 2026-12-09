@@ -17,6 +17,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The retrying nextest profile: docs/PARALLEL_AGENTS.md owns the retry
+  # policy, .config/nextest.toml defines the `ci` profile.
+  NEXTEST_PROFILE: ci
   # The checked-in wrapper and linker are local development tools that are not
   # available on GitHub-hosted runners; the linker override replaces the Wild
   # driver script. The cfg-based `target-cpu=x86-64-v3` baseline from

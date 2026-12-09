@@ -1,0 +1,5 @@
+# CI retry profile, selected by NEXTEST_PROFILE=ci in the Rust quality
+# workflow. The retry policy is docs/PARALLEL_AGENTS.md's; local runs use the
+# default profile, which retries nothing.
+[profile.ci]
+retries = 2
