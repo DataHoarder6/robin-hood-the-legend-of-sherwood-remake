@@ -1662,6 +1662,11 @@ mod tests {
             match value {
                 serde_json::Value::Object(map) => {
                     let fields = node.as_object().expect("v96 schema node");
+                    if fields.is_empty() {
+                        // The walker modelled no fields here; keep the value
+                        // instead of erasing what it could not describe.
+                        return serde_json::Value::Object(map);
+                    }
                     let mut projected = serde_json::Map::new();
                     for (key, child) in map {
                         let field = fields.get(&key).or_else(|| fields.get("*"));
