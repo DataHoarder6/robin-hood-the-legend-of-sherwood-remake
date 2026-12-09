@@ -2303,6 +2303,24 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
         self.assertEqual(run.hq_dismissals, 0)
         dismiss.assert_not_called()
 
+    def test_a_frame_advance_rearms_the_surface_dismissal_budget(self):
+        """A multi-mission walk gets a fresh press budget on each held page.
+
+        `dismissals` bounds presses on one held page, but it was never
+        re-armed when the frame moved, so a long campaign spent it within its
+        first missions and a later mission's opening PopupText held the frame
+        with no Return left to send.
+        """
+        run = self.make_run(campaign=True)
+        run.post_terminal_dismissals = 2
+        run.dismissals = suite.MAX_DISMISSALS
+        run.last_frame = run.latest[0]["frame"] - 1
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings", return_value=[1]) as dismiss:
+            run.keep_moving()
+        self.assertEqual(run.dismissals, 0)
+        dismiss.assert_not_called()
+
     def test_a_campaign_hq_stops_after_its_dismissal_budget(self):
         run = self.make_run(campaign=True)
         run.latest[0]["campaign"] = campaign_facts(current_mission=0)

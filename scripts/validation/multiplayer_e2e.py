@@ -1782,7 +1782,10 @@ class ScenarioRun:
             self.last_frame = frame
             self.last_presented = time.monotonic()
             # A frame that moved is a different surface: the budget bounds
-            # presses on one held page, not the whole HQ visit.
+            # presses on one held page, not the whole campaign. Without this
+            # re-arm a full-campaign walk spends its eight presses on the first
+            # missions and stops dismissing later story scrolls, which then hold
+            # their frame forever.
             self.dismissals = 0
             self.hq_dismissals = 0
             return
