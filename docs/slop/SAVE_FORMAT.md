@@ -310,3 +310,27 @@ Recent entries are newest-first, then the early Rust format is oldest-first.
 - **v82** (canonical initial soldier camps): removes the duplicate royalist
   and lacklandist presence flags from AI snapshots and hashes; the existing
   soldier-camp set remains authoritative. Original-game import is unchanged.
+
+## Save index cache
+
+`saves.json` and `autosaves.json` are metadata caches over self-describing slot
+payloads, not save data. `SaveIndex` carries a required `version` (currently
+`SAVE_INDEX_VERSION = 1`); `AutosaveManifest` keeps `AUTOSAVE_MANIFEST_VERSION = 1`.
+An index of any other version, or one that fails to parse or validate, is never
+interpreted:
+
+1. The directory is scanned and each slot payload's header is decoded
+   (`SaveHeader::read_from_payload`), so the rebuilt entry keeps mission,
+   version, timestamp, label and player provenance. The campaign summary is not
+   in the header and stays absent until the slot is written again.
+2. The unusable file is copied to `.quarantined-<name>-<content hash>`; the live
+   file is never moved or deleted by the rebuild.
+3. The rebuilt cache is published atomically. Payloads are never deleted by a
+   rebuild, and a rebuild that cannot decode every slot-shaped payload refuses
+   to publish instead of hiding that save.
+
+A failed open can also continue read-only: reads, picker listing and loading
+stay available while every durable write is refused with the stored reason.
+Receipts (`quick-save-recovery.json`, `owned-save-recovery.json`,
+`save-delete-recovery.json`) are durable intent, not caches; in read-only mode
+they are applied in memory only and never retired.

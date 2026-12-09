@@ -924,7 +924,7 @@ fn legacy_index_is_rebound_before_recovery_and_deletion() {
 }
 
 #[test]
-fn invalid_and_duplicate_index_names_are_rejected_before_recovery() {
+fn invalid_and_duplicate_index_names_are_quarantined_before_recovery() {
     let root = tempfile::tempdir().unwrap();
     for names in [
         vec!["../outside"],
@@ -940,6 +940,7 @@ fn invalid_and_duplicate_index_names_are_rejected_before_recovery() {
             })
             .collect();
         let bytes = serde_json::to_vec(&SaveIndex {
+            version: SAVE_INDEX_VERSION,
             saves: slots,
             next_id: 0,
             save_directory: root.path().to_str().unwrap().into(),
@@ -948,16 +949,11 @@ fn invalid_and_duplicate_index_names_are_rejected_before_recovery() {
         std::fs::write(root.path().join("saves.json"), &bytes).unwrap();
         std::fs::write(root.path().join("quick-save-recovery.json"), b"invalid").unwrap();
         let error = SaveGameManager::load_index(root.path().to_str().unwrap()).unwrap_err();
-        // Basenames are now validated while binding explicit runtime slot
-        // state; duplicate checks follow before recovery. Assert the
-        // actual rejected invariant rather than one former phase prefix.
-        let expected = if names.len() == 1 {
-            "invalid save slot basename"
-        } else {
-            "duplicate save slot name"
-        };
-        assert!(error.contains(expected), "{error}");
-        assert!(!error.contains("recover quick saves"), "{error}");
+        // The index is a cache: rejected names trigger a rebuild, and the
+        // corrupt durable-intent receipt still fails the open afterwards.
+        assert!(error.contains("recover quick saves"), "{error}");
+        // No publication happened, so the original index stays in place
+        // (its quarantine copy is content-addressed evidence).
         assert_eq!(
             std::fs::read(root.path().join("saves.json")).unwrap(),
             bytes
@@ -982,6 +978,7 @@ fn corrupt_invalid_and_unreadable_indexes_do_not_reset_existing_saves() {
     std::fs::write(
         &index,
         serde_json::to_vec(&SaveIndex {
+            version: SAVE_INDEX_VERSION,
             saves: vec![slot],
             next_id: 0,
             save_directory: root.path().to_str().unwrap().into(),
@@ -1013,6 +1010,7 @@ fn incompatible_payload_versions_do_not_block_the_save_store() {
         let current = published_slot("Savegame_000");
         let slots = vec![quick.clone(), current.clone()];
         let index = serde_json::to_vec(&SaveIndex {
+            version: SAVE_INDEX_VERSION,
             saves: slots.clone(),
             next_id: 1,
             save_directory: directory.into(),

@@ -520,6 +520,7 @@ fn session_restart_restores_persisted_state_without_filesystem_or_json_identity(
     // Index serialization and new profile managers cannot resurrect memory
     // checkpoints or their process-local identity authority.
     let index_data = SaveIndex {
+        version: SAVE_INDEX_VERSION,
         saves: manager.catalog.iter().cloned().collect(),
         next_id: manager.next_id,
         save_directory: manager.save_directory.clone(),

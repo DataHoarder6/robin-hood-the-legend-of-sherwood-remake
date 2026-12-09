@@ -11,6 +11,8 @@ use robin_engine::player_profile::{DifficultyLevel, PlayerProfileManager};
 use robin_engine::profiles::{MissionProfile, ProfileManager};
 
 mod capture;
+#[cfg(not(target_arch = "wasm32"))]
+mod rebuild;
 mod store;
 
 fn published_slot(filename: &str) -> SaveGame {
@@ -271,6 +273,7 @@ fn serde_round_trip() {
     mgr.create("Save 2".into(), 20);
 
     let json = serde_json::to_string(&SaveIndex {
+        version: SAVE_INDEX_VERSION,
         saves: mgr.catalog.iter().cloned().collect(),
         next_id: mgr.next_id,
         save_directory: mgr.save_directory.clone(),
