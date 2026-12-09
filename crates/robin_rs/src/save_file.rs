@@ -556,18 +556,76 @@ impl Thumbnail {
 /// Magic bytes at the start of every save file.
 pub const SAVE_MAGIC: &str = "RHSG";
 
-/// Early-access compatibility baseline: preserve saves from version 96 onward.
-/// Every change must remain backward-compatible through defaults or migration.
-/// Bump this version ONLY when ABSOLUTELY necessary AND after explicit human
-/// confirmation; adding engine fields or features alone is not justification.
-/// Disk saves are JSON; binary network/replay codecs have separate versions.
-pub const SAVE_FORMAT_VERSION: u32 = 97;
+/// One on-disk save schema. Each variant has exactly one decode path: its own
+/// arm in the migration chain (`migrate_to_current`).
+///
+/// A version is a schema identity, not a compatibility range. A document
+/// labelled with a version is decoded as exactly that version's document and
+/// then migrated forward. An additive field added under an already released
+/// version keeps its `#[serde(default)]` until a version bump gives it a
+/// migration arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SaveFormatVersion {
+    /// Version 96 predates exact team selection (`CoopRules.team`).
+    V96,
+    /// The current schema.
+    V97,
+}
 
-/// Version 96 predates explicit team selection; its missing team defaults to automatic.
-/// Versions 98 and 99 were briefly emitted for additive, defaulted fields.
-/// Accept those saves too; newly captured saves use version 97.
+impl SaveFormatVersion {
+    pub const MIN_SUPPORTED: Self = Self::V96;
+    pub const CURRENT: Self = Self::V97;
+
+    pub const fn number(self) -> u32 {
+        match self {
+            Self::V96 => 96,
+            Self::V97 => 97,
+        }
+    }
+
+    /// The one version parser: every acceptance and rejection text comes from
+    /// here.
+    pub fn from_u32(raw: u32) -> Result<Self> {
+        let mut version = Self::MIN_SUPPORTED;
+        loop {
+            if version.number() == raw {
+                return Ok(version);
+            }
+            match version.next() {
+                Some(next) => version = next,
+                None => break,
+            }
+        }
+        if raw > SAVE_FORMAT_VERSION {
+            bail!(
+                "unsupported save file version: expected {SAVE_FORMAT_VERSION}, got {raw} (save is newer than this build)"
+            );
+        }
+        bail!("unsupported save file version: expected {SAVE_FORMAT_VERSION}, got {raw}")
+    }
+
+    pub fn is_supported(raw: u32) -> bool {
+        Self::from_u32(raw).is_ok()
+    }
+
+    fn next(self) -> Option<Self> {
+        match self {
+            Self::V96 => Some(Self::V97),
+            Self::V97 => None,
+        }
+    }
+}
+
+/// Current on-disk save schema version.
+///
+/// Disk saves are JSON; binary network and replay codecs have separate
+/// versions. Bump this only with a new [`SaveFormatVersion`] variant and its
+/// migration arm.
+pub const SAVE_FORMAT_VERSION: u32 = SaveFormatVersion::CURRENT.number();
+
+/// Whether `version` is one of the schemas this build can decode.
 pub fn is_supported_save_version(version: u32) -> bool {
-    matches!(version, 96..=99)
+    SaveFormatVersion::is_supported(version)
 }
 
 /// Human-facing provenance captured when a save is written.
@@ -684,12 +742,7 @@ impl SaveHeader {
                 self.magic
             );
         }
-        if !is_supported_save_version(self.version) {
-            bail!(
-                "unsupported save file version: expected {SAVE_FORMAT_VERSION}, got {}",
-                self.version
-            );
-        }
+        SaveFormatVersion::from_u32(self.version)?;
         if self.mission_id == 0 {
             bail!("invalid save mission ID: zero is not a valid mission");
         }
@@ -815,6 +868,7 @@ impl PreparedGameSave {
 /// round-trips across saves.  The thumbnail image is handled separately
 /// by `SaveGameManager`.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GameSaveFile {
     pub header: SaveHeader,
     /// Full engine snapshot (via the serde-transparent `Engine` wrapper).
@@ -830,6 +884,119 @@ pub struct GameSaveFile {
     /// Host-side persistent Game flags (campaign-map display state,
     /// widget-enable booleans, men-to-blazon mode).
     pub game_persistent: GamePersistentState,
+}
+
+/// The serialized owners of [`robin_engine::coop::CoopRules`] in a save
+/// payload, with whether the owner is mandatory. Enumerated from the engine
+/// graph, not by key-name recursion: an owner added to the graph must be added
+/// here.
+const COOP_RULE_POINTERS: &[(&str, bool)] = &[
+    ("/engine/control/sim_config/coop", true),
+    ("/engine/control/mission_start_sim_config/coop", true),
+    (
+        "/engine/mission_domain/campaign/pre_mission_sim_config/coop",
+        false,
+    ),
+    (
+        "/engine/mission_domain/campaign/pre_mission_snapshot/pre_mission_sim_config/coop",
+        false,
+    ),
+];
+
+/// Decode `save` from `from` into the current schema.
+///
+/// Every version has exactly one arm, so adding a [`SaveFormatVersion`]
+/// variant is a compile error until its migration exists.
+fn migrate_to_current(
+    document: &serde_json::Value,
+    save: &mut GameSaveFile,
+    from: SaveFormatVersion,
+) -> Result<()> {
+    let mut version = from;
+    while version != SaveFormatVersion::CURRENT {
+        match version {
+            SaveFormatVersion::V96 => migrate_96_to_97(document, save)?,
+            SaveFormatVersion::V97 => unreachable!("the loop stops at the current version"),
+        }
+        version = version
+            .next()
+            .expect("a non-current version has a successor");
+    }
+    Ok(())
+}
+
+/// v96 predates exact team selection (`84414ef00`): `CoopRules.team` was not
+/// serialized, so the party was always automatic.
+///
+/// The current graph reproduces that behaviour through `CoopRules::default`
+/// (`team = [0; MAX_PLAYERS]`), so this migration asserts the boundary instead
+/// of rewriting the payload: a v96 document must not carry v97 data, and the
+/// decoded owners must hold exactly the v96 semantics. A future bump that
+/// makes a v96 field required needs a real migration arm here.
+fn migrate_96_to_97(document: &serde_json::Value, save: &GameSaveFile) -> Result<()> {
+    use robin_engine::coop::{CoopRules, MAX_PLAYERS};
+
+    for &(pointer, required) in COOP_RULE_POINTERS {
+        match document.pointer(pointer) {
+            None | Some(serde_json::Value::Null) if required => {
+                bail!("version 96 save is missing the required CoopRules owner at {pointer}")
+            }
+            None | Some(serde_json::Value::Null) => {}
+            Some(owner) => {
+                let owner = owner.as_object().ok_or_else(|| {
+                    anyhow::anyhow!("version 96 save has a non-object CoopRules owner at {pointer}")
+                })?;
+                if owner.contains_key("team") {
+                    bail!("version 96 save carries the version 97 team field at {pointer}");
+                }
+            }
+        }
+    }
+    if document
+        .pointer("/header/cooperative_campaign")
+        .is_some_and(|value| !value.is_null())
+    {
+        bail!("version 96 save carries the version 99 cooperative campaign header");
+    }
+
+    let automatic_party = [0; MAX_PLAYERS];
+    let campaign = save.engine.campaign();
+    let mut owners: Vec<(&str, CoopRules)> = vec![
+        ("control.sim_config.coop", save.engine.sim_config().coop),
+        (
+            "control.mission_start_sim_config.coop",
+            save.engine.mission_start_simulation().1.coop,
+        ),
+    ];
+    if let Some(config) = campaign.pre_mission_sim_config {
+        owners.push((
+            "mission_domain.campaign.pre_mission_sim_config.coop",
+            config.coop,
+        ));
+    }
+    if let Some(snapshot) = campaign.pre_mission_snapshot.as_ref()
+        && let Some(config) = snapshot.pre_mission_sim_config
+    {
+        owners.push((
+            "mission_domain.campaign.pre_mission_snapshot.pre_mission_sim_config.coop",
+            config.coop,
+        ));
+    }
+    for (owner, rules) in owners {
+        if rules.team != automatic_party {
+            bail!(
+                "version 96 save decoded a non-automatic team at {owner}: {:?}",
+                rules.team
+            );
+        }
+        if rules.campaign {
+            bail!("version 96 save decoded a cooperative campaign at {owner}");
+        }
+    }
+    if save.header.cooperative_campaign.is_some() {
+        bail!("version 96 save decoded a cooperative campaign header");
+    }
+    Ok(())
 }
 
 /// Encoded immutable runtime fields shared by publications of one capture.
@@ -1017,40 +1184,69 @@ impl GameSaveFile {
             .get("header")
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("save file has no header"))?;
-        // Reject an obsolete Rust schema before asking serde to decode its
-        // historical field layout. This keeps version errors precise while
-        // still making every field in the current header structurally
-        // mandatory.
-        let version: u32 = serde_json::from_value(
+        // Reject a version this build has no schema for before asking serde to
+        // decode its payload. This keeps version errors precise while still
+        // making every field in the current header structurally mandatory.
+        let raw_version: u32 = serde_json::from_value(
             header_document
                 .get("version")
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("save header has no version"))?,
         )
         .context("parsing save header version")?;
-        if !is_supported_save_version(version) {
-            bail!("unsupported save file version: expected {SAVE_FORMAT_VERSION}, got {version}");
-        }
+        let source_version = SaveFormatVersion::from_u32(raw_version)?;
         let header: SaveHeader =
             serde_json::from_value(header_document).context("parsing save header")?;
         header.validate()?;
         // Value is appropriate for header preflight, but its object maps are
         // key-sorted. Decode the payload from the original stream so ordered
-        // sequence maps retain their persisted execution order.
-        let save: Self = serde_json::from_str(json).context("parsing save payload")?;
+        // sequence maps retain their persisted execution order, and record
+        // every field the current graph does not own.
+        let mut unknown = Vec::new();
+        let mut save: Self =
+            serde_ignored::deserialize(serde_json::Deserializer::from_str(json), |path| {
+                unknown.push(path.to_string())
+            })
+            .context("parsing save payload")?;
+        if let Some(first) = unknown.first() {
+            bail!(
+                "save payload has unknown field at {first} (all: {})",
+                unknown.join(", ")
+            );
+        }
+        migrate_to_current(&document, &mut save, source_version)?;
         save.engine
             .campaign()
             .validate_history_schema()
             .map_err(anyhow::Error::msg)
             .context("validating campaign history")?;
-        save.validate_current_schema()?;
+        save.validate_decoded_schema()?;
         Ok(save)
     }
 
+    /// Validate a freshly decoded payload. The header keeps its source version
+    /// here: the catalog and autosave manifest still hold that version, and
+    /// identity checks compare against it.
+    fn validate_decoded_schema(&self) -> Result<()> {
+        self.header.validate()?;
+        self.validate_payload_integrity()
+    }
+
     /// Validate cross-field invariants that require both the header and the
-    /// authoritative engine snapshot.
+    /// authoritative engine snapshot, for a save that is about to be written.
+    /// Only the current schema may be written.
     pub fn validate_current_schema(&self) -> Result<()> {
         self.header.validate()?;
+        if self.header.version != SAVE_FORMAT_VERSION {
+            bail!(
+                "save payload is not the current schema: expected version {SAVE_FORMAT_VERSION}, got {}",
+                self.header.version
+            );
+        }
+        self.validate_payload_integrity()
+    }
+
+    fn validate_payload_integrity(&self) -> Result<()> {
         let package = self.engine.spellforge_package();
         if let Some(package) = package.as_deref() {
             package
@@ -1403,8 +1599,200 @@ mod tests {
         );
     }
 
+    /// A version-96 document: a current capture with every field added after
+    /// v96 removed and the version label set to 96.
+    ///
+    /// The repository has no committed historical v96 capture, so this is
+    /// synthesized; it is exactly the field set the current graph decodes with
+    /// defaults for a v96 save, which is what `migrate_96_to_97` asserts.
+    fn version_96_document(save: GameSaveFile) -> serde_json::Value {
+        fn strip_additions(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.remove("prevent_victory_in_combat");
+                    map.remove("cooperative_campaign");
+                    map.remove("keep_moving_in_combat");
+                    map.remove("auto_loot");
+                    map.remove("no_friendly_fire_damage");
+                    map.remove("no_friendly_fire_knockback");
+                    if let Some(coop) = map.get_mut("coop").and_then(|value| value.as_object_mut())
+                    {
+                        coop.remove("campaign");
+                        coop.remove("team");
+                    }
+                    for child in map.values_mut() {
+                        strip_additions(child);
+                    }
+                }
+                serde_json::Value::Array(values) => {
+                    for child in values {
+                        strip_additions(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut document = serde_json::to_value(save).unwrap();
+        strip_additions(&mut document);
+        document["header"]["version"] = serde_json::json!(96);
+        document
+    }
+
     #[test]
-    fn supported_saves_load_without_additive_team_campaign_and_combat_fields() {
+    fn save_format_version_accepts_exactly_the_migration_chain() {
+        assert_eq!(
+            SaveFormatVersion::from_u32(96).unwrap(),
+            SaveFormatVersion::V96
+        );
+        assert_eq!(
+            SaveFormatVersion::from_u32(97).unwrap(),
+            SaveFormatVersion::V97
+        );
+        for version in [0, 1, 95, 98, 99, 100, u32::MAX] {
+            assert!(
+                SaveFormatVersion::from_u32(version).is_err(),
+                "{version} must not identify a schema"
+            );
+        }
+        assert_eq!(
+            SaveFormatVersion::from_u32(95).unwrap_err().to_string(),
+            "unsupported save file version: expected 97, got 95"
+        );
+        assert_eq!(
+            SaveFormatVersion::from_u32(98).unwrap_err().to_string(),
+            "unsupported save file version: expected 97, got 98 (save is newer than this build)"
+        );
+        assert_eq!(SAVE_FORMAT_VERSION, 97);
+    }
+
+    #[test]
+    fn migration_chain_is_contiguous() {
+        let mut chain = vec![SaveFormatVersion::MIN_SUPPORTED];
+        while let Some(next) = chain.last().copied().unwrap().next() {
+            chain.push(next);
+        }
+        assert_eq!(chain.first(), Some(&SaveFormatVersion::MIN_SUPPORTED));
+        assert_eq!(chain.last(), Some(&SaveFormatVersion::CURRENT));
+        assert_eq!(
+            chain,
+            (96..=97)
+                .map(|version| SaveFormatVersion::from_u32(version).unwrap())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn version_96_fixture_migrates_deterministically() {
+        let (mut engine, _) = fresh_engine();
+        engine.test_set_frame_counter(12345);
+        let host = Host::scratch(800.0, 600.0);
+        let document = version_96_document(GameSaveFile::capture(
+            &engine,
+            &host,
+            7,
+            "v96 fixture".into(),
+        ));
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("v96.json");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+        let first = GameSaveFile::read_from(&path).expect("v96 save decodes through its migration");
+        let second = GameSaveFile::read_from(&path).expect("v96 save decodes deterministically");
+        assert_eq!(
+            first.header.version, 96,
+            "the decoded save keeps its source version: catalog identity compares against it"
+        );
+        assert_eq!(first.engine.frame_counter(), 12345);
+        assert_eq!(
+            first.engine.sim_config().coop.team,
+            [0; robin_engine::coop::MAX_PLAYERS]
+        );
+        assert!(!first.engine.sim_config().coop.campaign);
+        assert!(first.engine.sim_config().prevent_victory_in_combat);
+        assert_eq!(first.header.cooperative_campaign, None);
+        assert_eq!(
+            first.replay_identity().unwrap(),
+            second.replay_identity().unwrap()
+        );
+        assert_eq!(
+            robin_engine::replay::state_hash(&first.engine),
+            robin_engine::replay::state_hash(&second.engine)
+        );
+
+        let (mut restored, restored_assets) = fresh_engine();
+        let mut restored_host = Host::scratch(800.0, 600.0);
+        let mut game = crate::game::Game::default();
+        first
+            .apply_to_with_game(
+                &mut restored,
+                &mut restored_host,
+                &mut game,
+                &restored_assets,
+            )
+            .expect("migrated v96 payload applies");
+        assert_eq!(restored.frame_counter(), 12345);
+    }
+
+    #[test]
+    fn version_96_fixture_carries_no_team_field() {
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let document = version_96_document(GameSaveFile::capture(
+            &engine,
+            &host,
+            7,
+            "v96 fixture".into(),
+        ));
+        for pointer in [
+            "/engine/control/sim_config/coop",
+            "/engine/control/mission_start_sim_config/coop",
+        ] {
+            let owner = document
+                .pointer(pointer)
+                .and_then(|owner| owner.as_object())
+                .unwrap_or_else(|| panic!("v96 fixture must carry {pointer}"));
+            assert!(!owner.contains_key("team"), "{pointer}");
+        }
+        for pointer in [
+            "/engine/mission_domain/campaign/pre_mission_sim_config/coop",
+            "/engine/mission_domain/campaign/pre_mission_snapshot/pre_mission_sim_config/coop",
+        ] {
+            match document.pointer(pointer) {
+                None | Some(serde_json::Value::Null) => {}
+                Some(owner) => assert!(
+                    !owner.as_object().expect(pointer).contains_key("team"),
+                    "{pointer}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn version_96_document_with_v97_team_field_is_rejected() {
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let mut document = serde_json::to_value(GameSaveFile::capture(
+            &engine,
+            &host,
+            7,
+            "mislabelled v96".into(),
+        ))
+        .unwrap();
+        document["header"]["version"] = serde_json::json!(96);
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("mislabelled.json");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let error = GameSaveFile::read_from(&path)
+            .err()
+            .expect("a v96-labelled document carrying v97 data is rejected");
+        assert!(
+            format!("{error:#}").contains("version 96 save carries the version 97 team field"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn version_97_without_post_97_optional_fields_keeps_their_defaults() {
         use robin_engine::campaign::{Campaign, PcDescription};
         use robin_engine::engine::{Engine, LevelAssets};
         use robin_engine::pc_status::{PcStatus, Perk, SkillName};
@@ -1412,8 +1800,8 @@ mod tests {
         use robin_engine::profiles::{CharacterProfile, CharacterProfileIdx};
 
         // A character carrying progression, ammo and every purchased perk: the
-        // perk fields are newer than the save versions under test, so the
-        // load must default them while keeping everything that existed before.
+        // perk fields are newer than the save version under test, so the load
+        // must default them while keeping everything that existed before.
         let mut status =
             PcStatus::from_profile(&CharacterProfile::default(), true, DifficultyLevel::Medium);
         status.human_status.add_experience(SkillName::Bow, 250);
@@ -1471,30 +1859,26 @@ mod tests {
         remove_additions(&mut document);
         let directory = tempdir().unwrap();
         let path = directory.path().join("existing.json");
-        for version in [96, 97, 98, 99] {
-            document["header"]["version"] = version.into();
-            fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-            let loaded = GameSaveFile::read_from(&path).unwrap();
-            assert_eq!(loaded.header.version, version);
-            assert_eq!(loaded.engine.sim_config().coop.team, [0; 5]);
-            assert_eq!(loaded.engine.frame_counter(), 12345);
-            assert!(!loaded.engine.sim_config().coop.campaign);
-            assert!(loaded.engine.sim_config().prevent_victory_in_combat);
-            assert_eq!(loaded.header.cooperative_campaign, None);
-            assert_eq!(
-                loaded.engine.campaign().characters[0].status,
-                PcStatus {
-                    keep_moving_in_combat: false,
-                    auto_loot: false,
-                    no_friendly_fire_damage: false,
-                    no_friendly_fire_knockback: false,
-                    ..status.clone()
-                },
-                "a save written before the perk fields existed keeps its \
-                 progression and ammo and loads every perk as unowned"
-            );
-        }
-        assert_eq!(SAVE_FORMAT_VERSION, 97);
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let loaded = GameSaveFile::read_from(&path).unwrap();
+        assert_eq!(loaded.header.version, 97);
+        assert_eq!(loaded.engine.sim_config().coop.team, [0; 5]);
+        assert_eq!(loaded.engine.frame_counter(), 12345);
+        assert!(!loaded.engine.sim_config().coop.campaign);
+        assert!(loaded.engine.sim_config().prevent_victory_in_combat);
+        assert_eq!(loaded.header.cooperative_campaign, None);
+        assert_eq!(
+            loaded.engine.campaign().characters[0].status,
+            PcStatus {
+                keep_moving_in_combat: false,
+                auto_loot: false,
+                no_friendly_fire_damage: false,
+                no_friendly_fire_knockback: false,
+                ..status.clone()
+            },
+            "a save written before the perk fields existed keeps its \
+             progression and ammo and loads every perk as unowned"
+        );
     }
 
     #[test]
@@ -2019,6 +2403,88 @@ mod tests {
         let loaded = GameSaveFile::read_from(&path).unwrap();
         assert_eq!(loaded.header.mission_id, 1);
         assert_eq!(loaded.engine.frame_counter(), 999);
+    }
+
+    #[test]
+    fn write_refuses_non_current_version() {
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let mut save = GameSaveFile::capture(&engine, &host, 7, "stale version".into());
+        save.header.version = 96;
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("stale.json");
+        let error = save.write_to(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("save payload is not the current schema"),
+            "{error:#}"
+        );
+        assert!(!path.exists(), "a refused write must not create the file");
+    }
+
+    #[test]
+    fn unknown_payload_field_is_rejected() {
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let document =
+            serde_json::to_value(GameSaveFile::capture(&engine, &host, 7, "unknown".into()))
+                .unwrap();
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("unknown.json");
+        for (pointer, expected_path) in [
+            ("", "bogus_field"),
+            ("/engine", "engine.bogus_field"),
+            ("/engine/control", "engine.control.bogus_field"),
+            (
+                "/engine/control/sim_config/coop",
+                "engine.control.sim_config.coop.bogus_field",
+            ),
+            (
+                "/engine/mission_domain/campaign",
+                "engine.mission_domain.campaign.bogus_field",
+            ),
+            ("/sound", "sound.bogus_field"),
+            ("/game_persistent", "game_persistent.bogus_field"),
+        ] {
+            let mut injected = document.clone();
+            let target = if pointer.is_empty() {
+                &mut injected
+            } else {
+                injected.pointer_mut(pointer).expect(pointer)
+            };
+            target
+                .as_object_mut()
+                .expect(pointer)
+                .insert("bogus_field".into(), true.into());
+            fs::write(&path, serde_json::to_vec(&injected).unwrap()).unwrap();
+            let error = GameSaveFile::read_from(&path)
+                .err()
+                .expect("an unknown payload field must be rejected");
+            let message = format!("{error:#}");
+            assert!(message.contains("unknown field"), "{pointer}: {message}");
+            assert!(message.contains(expected_path), "{pointer}: {message}");
+        }
+    }
+
+    #[test]
+    fn read_rejects_future_save_version_before_deserializing_engine() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("future_save.json");
+        for version in [98, 99, 100] {
+            let future = serde_json::json!({
+                "header": { "magic": SAVE_MAGIC, "version": version },
+                "engine": {},
+            });
+            fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
+            let error = GameSaveFile::read_from(&path)
+                .err()
+                .expect("a save newer than this build is rejected");
+            assert_eq!(
+                format!("{error:#}"),
+                format!(
+                    "unsupported save file version: expected {SAVE_FORMAT_VERSION}, got {version} (save is newer than this build)"
+                )
+            );
+        }
     }
 
     // Every retired schema must fail at the header: the engine payload is
