@@ -134,7 +134,10 @@ pub const FRAME_TIME_MS: u32 = 40;
 /// drops the unread door rally points from `AiGlobalState` (RH-026), and
 /// keys AI houses by exact sector arena identity instead of the public
 /// sector number, which repeats across distinct arena objects.
-pub const REPLAY_SCHEMA_VERSION: u32 = 82;
+/// Version 83 hashes `HumanData::sorting_distance` and the AI primary-target
+/// multiplicity scratch (RH-020): recordings from schema 82 are rejected by
+/// the version check instead of being compared against a shifted hash.
+pub const REPLAY_SCHEMA_VERSION: u32 = 83;
 
 /// Wire-format protocol version shared by the engine and the leaderboard wire
 /// protocol. Bump on any breaking change to `NetMsg` or
@@ -202,6 +205,9 @@ pub const REPLAY_SCHEMA_VERSION: u32 = 82;
 /// identity in authoritative snapshots and state hashes.
 /// Protocol 79 carries the unhorse command and the non-lethal options in
 /// authoritative snapshots and the deterministic command stream.
+/// Protocol 80 hashes decision-input scratch (`HumanData::sorting_distance`
+/// and the AI primary-target multiplicity counters) that RH-020 previously
+/// left behind `#[state_hash(skip)]`.
 pub const NET_PROTOCOL_VERSION: u32 = 79;
 
 pub use artifact::ArtifactRefV1;

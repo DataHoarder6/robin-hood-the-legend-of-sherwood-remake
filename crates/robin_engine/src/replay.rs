@@ -841,6 +841,53 @@ mod tests {
     use super::*;
     use crate::player_command::{PlayerCommand, PlayerInput};
 
+    /// Canonical engine fixture for the state-hash schema pin. Two builds
+    /// must hash equally; a new field anywhere on the reachable graph
+    /// changes the literal, including a field that is skipped (its marker
+    /// changes the byte stream).
+    fn canonical_state_hash_fixture() -> crate::engine::EngineInner {
+        use crate::engine::test_support::actors::TestActor;
+        use crate::engine::test_support::pair_fixture::PairFixture;
+        use std::collections::VecDeque;
+
+        let pc = TestActor::pc(crate::element::Posture::Upright).build();
+        let enemy = TestActor::soldier(crate::element::Posture::Upright)
+            .enemy_ai(crate::ai_enemy::EnemyAi::default());
+        let scene = PairFixture::new(pc, enemy.build())
+            .mission_script("canonical_state_hash")
+            .build();
+        let mut engine = scene.engine;
+        engine.human_mut(scene.first).sorting_distance = 123.5;
+        engine
+            .ai
+            .global
+            .primary_target_multiplicity_scratch
+            .insert(7, 19);
+        engine.ai.global.primary_target_multiplicity_initialized = true;
+        engine
+            .control
+            .original_impossible_action_done_deadlines
+            .insert((1, 2), VecDeque::from([7]));
+        engine
+    }
+
+    #[test]
+    fn canonical_engine_state_hash_is_pinned() {
+        let first = canonical_state_hash_fixture();
+        let second = canonical_state_hash_fixture();
+        assert_eq!(
+            crate::replay::state_hash(&first),
+            crate::replay::state_hash(&second),
+            "canonical state-hash fixture is not deterministic"
+        );
+        assert_eq!(
+            crate::replay::state_hash(&first),
+            0x0000_0000_0000_0000,
+            "state-hash schema changed: classify the field, then update this \
+             literal and the replay/protocol/snapshot versions"
+        );
+    }
+
     #[test]
     fn replay_coordinate_wire_forms_remain_plain_integers() {
         assert_eq!(

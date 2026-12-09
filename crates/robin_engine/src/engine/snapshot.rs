@@ -23,7 +23,11 @@ const NATIVE_SNAPSHOT_MAGIC: &[u8; 4] = b"RHNS";
 /// Version 20 adds the non-lethal simulation options to `SimConfig`; older
 /// bitcode cannot be decoded safely after that layout change, and keys AI
 /// houses by exact sector arena identity instead of the public sector number.
-const NATIVE_SNAPSHOT_VERSION: u32 = 20;
+/// Version 21 accompanies the RH-020 hash-schema change: sorting-distance and
+/// primary-target-multiplicity decision inputs now participate in the state
+/// hash, so schema-20 snapshots are rejected rather than compared against a
+/// shifted hash.
+const NATIVE_SNAPSHOT_VERSION: u32 = 21;
 const NATIVE_SNAPSHOT_HEADER_BYTES: usize = 8;
 
 /// Native codec form of the current nested [`EngineInner`] snapshot.
