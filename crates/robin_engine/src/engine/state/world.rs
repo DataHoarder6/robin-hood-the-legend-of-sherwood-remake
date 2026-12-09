@@ -94,6 +94,19 @@ impl OriginalElementOrder {
         }
     }
 
+    /// In-memory equivalent of a save round trip: the authoritative map only,
+    /// with the derived projection left to be rebuilt on first use.
+    pub(crate) fn persisted_projection(&self) -> Self {
+        Self {
+            order_by_entity: self.order_by_entity.clone(),
+            entries: Vec::new(),
+            entries_valid: false,
+            walk: None,
+            #[cfg(test)]
+            last_walk_scanned: 0,
+        }
+    }
+
     fn from_map(order_by_entity: BTreeMap<EntityId, u32>) -> Self {
         let mut value = Self {
             order_by_entity,
@@ -112,6 +125,7 @@ impl OriginalElementOrder {
     }
 
     /// Map iteration in [`EntityId`] order, for the reference owner walk.
+    #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&EntityId, &u32)> {
         self.order_by_entity.iter()
     }
@@ -161,9 +175,9 @@ impl OriginalElementOrder {
         if self.walk.is_none() {
             return;
         }
-        let Some(order) = self.creation_order(id) else {
-            return;
-        };
+        let order = self.creation_order(id).unwrap_or_else(|| {
+            panic!("removed entity {id} has no authoritative Original creation order")
+        });
         let position = self.position_of(order, id).unwrap_or_else(|| {
             panic!("removed entity {id} has Original creation order {order} but no element entry")
         });
@@ -253,12 +267,14 @@ impl OriginalElementOrder {
     pub(crate) fn end_owner_walk(&mut self) {
         assert!(self.walk.is_some(), "owner walk not begun");
         #[cfg(test)]
+        let scanned = self
+            .walk
+            .as_ref()
+            .expect("owner walk checked above")
+            .scanned;
+        #[cfg(test)]
         {
-            self.last_walk_scanned = self
-                .walk
-                .as_ref()
-                .expect("owner walk checked above")
-                .scanned;
+            self.last_walk_scanned = scanned;
         }
         self.walk = None;
     }
@@ -461,7 +477,9 @@ impl WorldState {
             dynamic_sight_obstacles: value.dynamic_sight_obstacles.clone(),
             static_sight_obstacle_active: value.static_sight_obstacle_active.clone(),
             mobile_elements: value.mobile_elements.clone(),
-            original_creation_order_by_entity: value.original_creation_order_by_entity.clone(),
+            original_creation_order_by_entity: value
+                .original_creation_order_by_entity
+                .persisted_projection(),
             next_original_creation_order: value.next_original_creation_order,
             original_repulsive_point_counter: value.original_repulsive_point_counter,
         }
@@ -1339,7 +1357,7 @@ mod tests {
                 _ => model.get(slot / 2).copied().into_iter().collect(),
             };
             for &id in &removals {
-                model_entities.remove(id);
+                let _ = model_entities.remove(id);
             }
             model.retain(|&id| model_entities.get(id).is_some());
             script.push((selected, removals));
@@ -1389,7 +1407,7 @@ mod tests {
                 .world
                 .original_creation_order_by_entity
                 .entries_for_test(),
-            &[(20, ids[1]), (20, ids[2]), (40, ids[3]), (50, ids[0])]
+            [(20, ids[1]), (20, ids[2]), (40, ids[3]), (50, ids[0])].as_slice()
         );
     }
 }

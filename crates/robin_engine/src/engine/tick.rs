@@ -1944,6 +1944,61 @@ impl EngineInner {
             let _detail = entity_system_detail_guard(EntitySystemDetail::PrepareNpc);
             self.prepare_npc_owner_pass();
         }
+        // Original-game element removal compacts the element collection
+        // immediately, so the loop index skips the element shifted into the
+        // removed position, and registration appends newly created elements at
+        // the tail. The ordered element index reproduces that walk as a rank
+        // selection: each iteration takes the next live element of the
+        // creation-ordered sequence, while removals behind the cursor become
+        // skips for the following selection.
+        self.world
+            .original_creation_order_by_entity
+            .begin_owner_walk(
+                &self.world.entities,
+                self.world.next_original_creation_order,
+            );
+        while let Some(entity_id) = self
+            .world
+            .original_creation_order_by_entity
+            .next_owner(&self.world.entities)
+        {
+            observe_ordered_gameplay_entity(entity_id);
+            let entity = self.world.entities.get(entity_id).unwrap_or_else(|| {
+                panic!(
+                    "actor animation coordinator lost entity {entity_id:?} resolved from Original element slot {}",
+                    self.world.original_creation_order_by_entity.slot()
+                )
+            });
+            let actor_enters_hourglass = entity.actor_data().is_some()
+                && !matches!(entity, Entity::Pc(pc) if pc.pc.fried_psykokwack);
+            if actor_enters_hourglass {
+                self.tick_one_actor_animation_action_change_slot(tcx, entity_id);
+            } else {
+                self.tick_non_actor_owner(tcx, entity_id);
+            }
+            owner_hook(self, entity_id);
+            self.world
+                .original_creation_order_by_entity
+                .finish_owner(self.world.next_original_creation_order);
+        }
+        self.world
+            .original_creation_order_by_entity
+            .end_owner_walk();
+    }
+
+    /// The pre-index owner walk, kept verbatim as the ordering oracle for the
+    /// ordered element index. Returns the number of `retain` closure calls,
+    /// the old per-owner quadratic work.
+    #[cfg(test)]
+    pub(super) fn tick_actor_owner_envelopes_reference_with_owner_hook(
+        &mut self,
+        tcx: TickCtx<'_>,
+        mut owner_hook: impl FnMut(&mut Self, EntityId),
+    ) -> usize {
+        {
+            let _detail = entity_system_detail_guard(EntitySystemDetail::PrepareNpc);
+            self.prepare_npc_owner_pass();
+        }
         let mut original_slots = self
             .world
             .entities
@@ -1953,6 +2008,7 @@ impl EngineInner {
         original_slots.sort_by_key(|&entity_id| self.world.original_creation_order(entity_id));
         let mut observed_creation_counter = self.world.next_original_creation_order;
         let mut slot = 0;
+        let mut retain_calls = 0;
         while slot < original_slots.len() {
             let entity_id = original_slots[slot];
             if self.world.entities.get(entity_id).is_some() {
@@ -1976,14 +2032,10 @@ impl EngineInner {
                 owner_hook(self, entity_id);
             }
 
-            // Original-game element removal compacts the element collection immediately, so
-            // incrementing the loop index skips the element shifted into the
-            // removed position. Retaining before incrementing reproduces that
-            // behavior. Registration appends newly created elements; their
-            // monotonically increasing creation identities let us discover
-            // only the new tail without confusing stable Rust slots for
-            // Original array positions.
-            original_slots.retain(|&id| self.world.entities.get(id).is_some());
+            original_slots.retain(|&id| {
+                retain_calls += 1;
+                self.world.entities.get(id).is_some()
+            });
             if self.world.next_original_creation_order != observed_creation_counter {
                 assert!(
                     self.world.next_original_creation_order > observed_creation_counter,
@@ -2004,6 +2056,7 @@ impl EngineInner {
             }
             slot += 1;
         }
+        retain_calls
     }
 
     fn tick_non_actor_owner(&mut self, tcx: TickCtx<'_>, owner: EntityId) {

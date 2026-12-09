@@ -11,5 +11,6 @@ mod drunken_path_deviation_tests;
 mod frozen_actor_entry_condolation_tests;
 mod generic_actor_line_crossing_tests;
 mod mobile_owner_boundary_tests;
+mod owner_walk_order_tests;
 mod restored_pass_door_completion_tests;
 mod soldier_take_drink_parity_tests;
