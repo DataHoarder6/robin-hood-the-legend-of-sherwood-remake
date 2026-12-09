@@ -750,7 +750,9 @@ impl SaveGameManager {
         let recovery_path = self.owned_recovery_path();
         self.operations.start(name, move || {
             save.validate_current_schema()?;
-            let bytes = serde_json::to_vec_pretty(&save).context("serialize owned save payload")?;
+            let bytes = save
+                .encode_storage()
+                .context("serialize owned save payload")?;
             let receipt = SpecialSaveRecovery {
                 slot: metadata,
                 digest: Sha256::digest(&bytes).into(),

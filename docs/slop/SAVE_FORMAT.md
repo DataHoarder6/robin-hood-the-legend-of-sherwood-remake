@@ -12,6 +12,13 @@ now newer than this build. Loading runs the explicit migration chain:
   The migration rejects a selected team or campaign data in a v96 document;
   an explicit all-zero team is the same automatic party and stays loadable.
 
+On disk, a save payload is stored inside a versioned, checksummed storage
+envelope `{"version":1,"sha256":"…","payload":{…}}`. `version` is the envelope
+version, never the save schema: `payload.header.version` is the schema version
+described above, and `sha256` covers the exact payload bytes. A bare payload
+document without the envelope is still read as the save-compatibility
+contract.
+
 Adding a field under an already released version keeps its `#[serde(default)]`
 until a version bump gives it a migration arm; a new version without a
 migration arm is a compile error. A payload document carrying fields the

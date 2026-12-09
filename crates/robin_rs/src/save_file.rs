@@ -36,9 +36,15 @@ use std::path::{Path, PathBuf};
 use web_time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use serde::Deserializer as _;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::game::GamePersistentState;
+use crate::persistence_input::{
+    PersistenceInputError, SAVE_DOCUMENT_BYTES, THUMBNAIL_PNG_BYTES, validate_sha256_text,
+    verify_sha256,
+};
 use crate::sound::SoundManager;
 use sha2::{Digest, Sha256};
 
@@ -348,7 +354,7 @@ impl Thumbnail {
         Some(thumbnail)
     }
 
-    fn validate_layout(&self) -> Result<()> {
+    pub(crate) fn validate_layout(&self) -> Result<()> {
         if self.width == 0 || self.height == 0 {
             bail!(
                 "thumbnail dimensions must be non-zero: {}x{}",
@@ -356,6 +362,14 @@ impl Thumbnail {
                 self.height
             );
         }
+        // Every thumbnail that reaches `write_to` or a blob decode has a
+        // bounded pixel count, whether it came from a PNG header or serde.
+        robin_assets::decode_budget::decode_budget(
+            robin_assets::decode_budget::DecodeFormat::Rgb565,
+            usize::from(self.width),
+            usize::from(self.height),
+        )
+        .map_err(anyhow::Error::from)?;
         let expected = usize::from(self.width) * usize::from(self.height);
         if self.pixels.len() != expected {
             bail!(
@@ -441,6 +455,14 @@ impl Thumbnail {
                 .finish()
                 .with_context(|| format!("finishing thumbnail PNG {}", path.display()))?;
         }
+        if encoded.len() > THUMBNAIL_PNG_BYTES {
+            return Err(PersistenceInputError::TooLarge {
+                artifact: "thumbnail",
+                limit: THUMBNAIL_PNG_BYTES,
+                actual: encoded.len() as u64,
+            }
+            .into());
+        }
         atomic_write(path, &encoded)
     }
 
@@ -464,7 +486,30 @@ impl Thumbnail {
     pub fn read_from(path: &Path) -> Result<Self> {
         let file = fs::File::open(path)
             .with_context(|| format!("reading thumbnail {}", path.display()))?;
-        let decoder = png::Decoder::new(std::io::BufReader::new(file));
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("reading thumbnail metadata {}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(PersistenceInputError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("thumbnail is not a regular file: {}", path.display()),
+            ))
+            .into());
+        }
+        if metadata.len() > THUMBNAIL_PNG_BYTES as u64 {
+            return Err(PersistenceInputError::TooLarge {
+                artifact: "thumbnail",
+                limit: THUMBNAIL_PNG_BYTES,
+                actual: metadata.len(),
+            }
+            .into());
+        }
+        let decoder = png::Decoder::new_with_limits(
+            std::io::BufReader::new(file),
+            png::Limits {
+                bytes: robin_assets::packed_sprite::SPRITE_PIXEL_LIMIT * 4 + 1024 * 1024,
+            },
+        );
         let mut reader = decoder
             .read_info()
             .with_context(|| format!("decoding thumbnail PNG header {}", path.display()))?;
@@ -486,23 +531,37 @@ impl Thumbnail {
                 path.display()
             );
         }
-        if !matches!(
-            header.color_type,
-            png::ColorType::Rgb | png::ColorType::Rgba
-        ) {
+        let format = match header.color_type {
+            png::ColorType::Rgb => robin_assets::decode_budget::DecodeFormat::Rgb8,
+            png::ColorType::Rgba => robin_assets::decode_budget::DecodeFormat::Rgba8,
+            other => {
+                bail!(
+                    "unsupported thumbnail PNG color type {:?} for {}",
+                    other,
+                    path.display()
+                );
+            }
+        };
+        // The header's dimensions are attacker-chosen until the shared picture
+        // budget admits them; this runs before any pixel buffer is sized.
+        let budget = robin_assets::decode_budget::decode_budget(
+            format,
+            usize::from(width),
+            usize::from(height),
+        )
+        .map_err(anyhow::Error::from)
+        .with_context(|| format!("sizing thumbnail PNG {}", path.display()))?;
+        let output_size = reader.output_buffer_size().ok_or_else(|| {
+            anyhow::anyhow!("unknown thumbnail PNG output size for {}", path.display())
+        })?;
+        if output_size > budget.bytes() {
             bail!(
-                "unsupported thumbnail PNG color type {:?} for {}",
-                header.color_type,
-                path.display()
+                "thumbnail PNG needs {output_size} bytes for {}; the {}-byte budget is smaller",
+                path.display(),
+                budget.bytes()
             );
         }
-        let mut buf = vec![
-            0;
-            reader.output_buffer_size().ok_or_else(|| anyhow::anyhow!(
-                "unknown thumbnail PNG output size for {}",
-                path.display()
-            ))?
-        ];
+        let mut buf = vec![0; output_size];
         let info = reader
             .next_frame(&mut buf)
             .with_context(|| format!("decoding thumbnail PNG frame {}", path.display()))?;
@@ -1035,13 +1094,180 @@ impl SerializedSave {
         }
         let mut header = self.header.clone();
         header.display_text = display_text.to_owned();
-        Ok(serde_json::to_vec_pretty(&Publication {
+        let payload = serde_json::to_string_pretty(&Publication {
             header,
             engine: &self.engine,
             sound: &self.sound,
             game_persistent: &self.game_persistent,
-        })?)
+        })?;
+        seal_document(payload)
     }
+}
+
+// ─── Save storage envelope ──────────────────────────────────────────
+
+/// Version of the storage envelope, independent of the save schema inside it.
+pub(crate) const SAVE_ENVELOPE_VERSION: u32 = 1;
+
+/// Storage envelope around one save payload.
+///
+/// `version` is the envelope version, never the save schema; `sha256` covers
+/// the exact payload bytes, so verification never re-serializes a typed value.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveEnvelope<'a> {
+    version: u32,
+    sha256: String,
+    #[serde(borrow)]
+    payload: &'a serde_json::value::RawValue,
+}
+
+/// Which of the two accepted save document shapes one text is.
+enum SaveDocumentShape {
+    /// A bare save payload: a pre-envelope file or a browser blob payload.
+    Bare,
+    /// The storage envelope around a save payload.
+    Envelope,
+}
+
+/// Decide the document shape by walking only as far as the first `header` or
+/// `payload` field.
+///
+/// `end()` is deliberately not called: the probe does not own payload
+/// validation, the full typed parse follows, and it must never read the
+/// payload.
+fn probe_save_document(json: &str) -> Result<SaveDocumentShape> {
+    struct ShapeProbe;
+
+    impl<'de> Visitor<'de> for ShapeProbe {
+        type Value = SaveDocumentShape;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a save document")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "header" => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Ok(SaveDocumentShape::Bare);
+                    }
+                    "payload" => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Ok(SaveDocumentShape::Envelope);
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(SaveDocumentShape::Bare)
+        }
+    }
+
+    serde_json::Deserializer::from_str(json)
+        .deserialize_map(ShapeProbe)
+        .context("parsing save file")
+}
+
+/// Probe one save payload for its header without materializing the document.
+fn probe_header(json: &str) -> Result<&serde_json::value::RawValue> {
+    struct HeaderProbe;
+
+    impl<'de> Visitor<'de> for HeaderProbe {
+        type Value = Option<&'de serde_json::value::RawValue>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a save payload")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "header" {
+                    return map
+                        .next_value::<&'de serde_json::value::RawValue>()
+                        .map(Some);
+                }
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(None)
+        }
+    }
+
+    let header = serde_json::Deserializer::from_str(json)
+        .deserialize_map(HeaderProbe)
+        .context("parsing save file")?;
+    header.ok_or_else(|| anyhow::anyhow!("save file has no header"))
+}
+
+/// Read only the declared version out of one header document.
+///
+/// `None` means the header has no `version` field; a wrong type is the
+/// deserializer's error under the same context the old `Value` path used.
+fn probe_header_version(header: &serde_json::value::RawValue) -> Result<Option<u32>> {
+    struct VersionProbe;
+
+    impl<'de> Visitor<'de> for VersionProbe {
+        type Value = Option<u32>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a save header")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "version" {
+                    return map.next_value::<u32>().map(Some);
+                }
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(None)
+        }
+    }
+
+    serde_json::Deserializer::from_str(header.get())
+        .deserialize_map(VersionProbe)
+        .context("parsing save header version")
+}
+
+/// Seal one serialized payload in the storage envelope.
+fn seal_document(payload: String) -> Result<Vec<u8>> {
+    if payload.len() > SAVE_DOCUMENT_BYTES {
+        return Err(PersistenceInputError::TooLarge {
+            artifact: "save file",
+            limit: SAVE_DOCUMENT_BYTES,
+            actual: payload.len() as u64,
+        }
+        .into());
+    }
+    let sha256 = hex::encode(Sha256::digest(payload.as_bytes()));
+    let payload = serde_json::value::RawValue::from_string(payload)
+        .context("storing save payload as raw JSON")?;
+    let envelope = SaveEnvelope {
+        version: SAVE_ENVELOPE_VERSION,
+        sha256,
+        payload: &*payload,
+    };
+    let bytes = serde_json::to_vec(&envelope).context("serializing save envelope")?;
+    if bytes.len() > SAVE_DOCUMENT_BYTES {
+        return Err(PersistenceInputError::TooLarge {
+            artifact: "save file",
+            limit: SAVE_DOCUMENT_BYTES,
+            actual: bytes.len() as u64,
+        }
+        .into());
+    }
+    Ok(bytes)
 }
 
 impl GameSaveFile {
@@ -1168,66 +1394,108 @@ impl GameSaveFile {
                 self.header.version
             );
         }
-        let json = serde_json::to_string_pretty(self).context("serializing save file")?;
-        atomic_write(path, json.as_bytes())
-            .with_context(|| format!("writing save file {}", path.display()))
+        let bytes = self.encode_storage()?;
+        atomic_write(path, &bytes).with_context(|| format!("writing save file {}", path.display()))
+    }
+
+    /// The exact bytes one native save file holds: the pretty payload inside
+    /// the versioned, checksummed storage envelope. Publication receipts hash
+    /// these bytes, so one function must produce them.
+    pub(crate) fn encode_storage(&self) -> Result<Vec<u8>> {
+        let payload = serde_json::to_string_pretty(self).context("serializing save file")?;
+        seal_document(payload)
     }
 
     /// Read a save file from disk.
     pub fn read_from(path: &Path) -> Result<Self> {
-        let json = fs::read_to_string(path)
+        let json = crate::persistence_input::read_utf8(path, SAVE_DOCUMENT_BYTES, "save file")
             .with_context(|| format!("reading save file {}", path.display()))?;
         // Decode errors are already named by the contract; wrapping them with
         // the path would change the exact header-rejection text callers match.
-        Self::decode_from_str(&json)
+        Self::decode_persisted(&json)
     }
 
     /// Decode the exact same payload representation `read_from` accepts, from
     /// bytes already in memory (browser localStorage slots).
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn decode_bytes(bytes: &[u8]) -> Result<Self> {
-        let json = std::str::from_utf8(bytes).context("save payload is not UTF-8")?;
-        Self::decode_from_str(json)
+        if bytes.len() > SAVE_DOCUMENT_BYTES {
+            return Err(PersistenceInputError::TooLarge {
+                artifact: "save bytes",
+                limit: SAVE_DOCUMENT_BYTES,
+                actual: bytes.len() as u64,
+            }
+            .into());
+        }
+        let json = std::str::from_utf8(bytes).map_err(|_| PersistenceInputError::NotUtf8 {
+            artifact: "save bytes",
+        })?;
+        Self::decode_persisted(json)
     }
 
-    fn decode_from_str(json: &str) -> Result<Self> {
-        let document: serde_json::Value =
-            serde_json::from_str(json).context("parsing save file")?;
-        let header_document = document
-            .get("header")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("save file has no header"))?;
+    /// Decode one save document in either accepted shape: a bare payload (the
+    /// save-compatibility contract) or the storage envelope around one.
+    fn decode_persisted(json: &str) -> Result<Self> {
+        match probe_save_document(json)? {
+            SaveDocumentShape::Bare => Self::decode_payload(json),
+            SaveDocumentShape::Envelope => {
+                let envelope: SaveEnvelope<'_> =
+                    serde_json::from_str(json).context("parsing save envelope")?;
+                if envelope.version != SAVE_ENVELOPE_VERSION {
+                    return Err(PersistenceInputError::UnsupportedEnvelopeVersion {
+                        artifact: "save file",
+                        version: envelope.version,
+                        expected: SAVE_ENVELOPE_VERSION,
+                    }
+                    .into());
+                }
+                validate_sha256_text("save file", &envelope.sha256)?;
+                verify_sha256(
+                    "save file",
+                    &envelope.sha256,
+                    envelope.payload.get().as_bytes(),
+                )?;
+                Self::decode_payload(envelope.payload.get())
+            }
+        }
+    }
+
+    /// Preflight the header from the payload text, then decode the payload once.
+    fn decode_payload(json: &str) -> Result<Self> {
+        let header_document = probe_header(json)?;
         // Reject a version this build has no schema for before asking serde to
         // decode its payload. This keeps version errors precise while still
         // making every field in the current header structurally mandatory.
-        let raw_version: u32 = serde_json::from_value(
-            header_document
-                .get("version")
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("save header has no version"))?,
-        )
-        .context("parsing save header version")?;
+        let raw_version = probe_header_version(header_document)?
+            .ok_or_else(|| anyhow::anyhow!("save header has no version"))?;
         let source_version = SaveFormatVersion::from_u32(raw_version)?;
         let header: SaveHeader =
-            serde_json::from_value(header_document).context("parsing save header")?;
+            serde_json::from_str(header_document.get()).context("parsing save header")?;
         header.validate()?;
-        // Value is appropriate for header preflight, but its object maps are
-        // key-sorted. Decode the payload from the original stream so ordered
-        // sequence maps retain their persisted execution order, and record
-        // every field the current graph does not own.
+        // Decode the payload from the original stream so ordered sequence maps
+        // retain their persisted execution order, and record every field the
+        // current graph does not own.
         let mut unknown = Vec::new();
+        let mut deserializer = serde_json::Deserializer::from_str(json);
         let mut save: Self =
-            serde_ignored::deserialize(serde_json::Deserializer::from_str(json), |path| {
-                unknown.push(path.to_string())
-            })
-            .context("parsing save payload")?;
+            serde_ignored::deserialize(&mut deserializer, |path| unknown.push(path.to_string()))
+                .context("parsing save payload")?;
+        // The typed parse stops at the closing brace; the probe above
+        // deliberately does not check the tail, so this parse owns it.
+        deserializer.end().context("parsing save payload")?;
         if let Some(first) = unknown.first() {
             bail!(
                 "save payload has unknown field at {first} (all: {})",
                 unknown.join(", ")
             );
         }
-        migrate_to_current(&document, &mut save, source_version)?;
+        if source_version != SaveFormatVersion::CURRENT {
+            // Only a document that needs migrating pays for the untyped tree:
+            // the migration chain inspects the raw document by JSON pointer.
+            let document: serde_json::Value =
+                serde_json::from_str(json).context("parsing save file")?;
+            migrate_to_current(&document, &mut save, source_version)?;
+        }
         save.engine
             .campaign()
             .validate_history_schema()
@@ -1396,6 +1664,9 @@ mod tests {
     }
 
     use super::*;
+    use crate::persistence_input::{
+        PersistenceInputError, SAVE_DOCUMENT_BYTES, THUMBNAIL_PNG_BYTES,
+    };
     use tempfile::tempdir;
 
     fn test_provenance() -> SaveProvenance {
@@ -2264,8 +2535,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("QuickSave.json");
         save.write_to(&path).expect("write ordered sequence save");
-        let document: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let sealed = fs::read(&path).unwrap();
+        let envelope: SaveEnvelope<'_> = serde_json::from_slice(&sealed).unwrap();
+        let document: serde_json::Value = serde_json::from_str(envelope.payload.get()).unwrap();
         let legacy: GameSaveFile = serde_json::from_value(document).unwrap();
         assert_ne!(
             robin_engine::replay::state_hash(&legacy.engine),
@@ -2588,6 +2860,161 @@ mod tests {
     }
 
     #[test]
+    fn oversized_save_file_is_rejected_before_its_bytes_are_read() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("oversized.json");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(SAVE_DOCUMENT_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let error = GameSaveFile::read_from(&path).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<PersistenceInputError>(),
+            Some(PersistenceInputError::TooLarge {
+                artifact: "save file",
+                limit: SAVE_DOCUMENT_BYTES,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn oversized_save_bytes_are_rejected_before_decoding() {
+        let error = GameSaveFile::decode_bytes(&vec![b' '; SAVE_DOCUMENT_BYTES + 1]).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<PersistenceInputError>(),
+            Some(PersistenceInputError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn save_envelope_round_trips_the_exact_payload() {
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let save = GameSaveFile::capture(&engine, &host, 7, "envelope".into());
+        let sealed = save.encode_storage().unwrap();
+        let envelope: SaveEnvelope<'_> = serde_json::from_slice(&sealed).unwrap();
+        assert_eq!(envelope.version, SAVE_ENVELOPE_VERSION);
+        assert_eq!(
+            envelope.sha256,
+            hex::encode(Sha256::digest(envelope.payload.get().as_bytes()))
+        );
+        let decoded =
+            GameSaveFile::decode_persisted(std::str::from_utf8(&sealed).unwrap()).unwrap();
+        assert_eq!(
+            decoded.replay_identity().unwrap(),
+            save.replay_identity().unwrap()
+        );
+    }
+
+    #[test]
+    fn save_envelope_rejects_a_tampered_payload() {
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let save = GameSaveFile::capture(&engine, &host, 7, "tampered".into());
+        let payload = serde_json::to_string(&save).unwrap();
+        let sha256 = hex::encode(Sha256::digest(payload.as_bytes()));
+        let tampered = payload.replacen("\"mission_id\":7", "\"mission_id\":8", 1);
+        assert_ne!(tampered, payload, "the fixture must contain the header id");
+        let envelope = serde_json::json!({
+            "version": SAVE_ENVELOPE_VERSION,
+            "sha256": sha256,
+            "payload": serde_json::from_str::<serde_json::Value>(&tampered).unwrap(),
+        });
+        let error = GameSaveFile::decode_persisted(&envelope.to_string()).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<PersistenceInputError>(),
+            Some(PersistenceInputError::ChecksumMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn save_envelope_rejects_an_unknown_field() {
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let save = GameSaveFile::capture(&engine, &host, 7, "unknown envelope".into());
+        let sealed = save.encode_storage().unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+        document["extra"] = 1.into();
+        let error = GameSaveFile::decode_persisted(&document.to_string()).unwrap_err();
+        assert!(format!("{error:#}").contains("unknown field"), "{error:#}");
+    }
+
+    #[test]
+    fn save_envelope_rejects_an_unsupported_version() {
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let save = GameSaveFile::capture(&engine, &host, 7, "future envelope".into());
+        let sealed = save.encode_storage().unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+        document["version"] = (SAVE_ENVELOPE_VERSION + 1).into();
+        let error = GameSaveFile::decode_persisted(&document.to_string()).unwrap_err();
+        let error = error.downcast::<PersistenceInputError>().unwrap();
+        assert!(matches!(
+            error,
+            PersistenceInputError::UnsupportedEnvelopeVersion {
+                version,
+                expected: SAVE_ENVELOPE_VERSION,
+                ..
+            } if version == SAVE_ENVELOPE_VERSION + 1
+        ));
+    }
+
+    #[test]
+    fn unwrapped_save_document_still_decodes() {
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let save = GameSaveFile::capture(&engine, &host, 7, "bare".into());
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("bare.json");
+        fs::write(&path, serde_json::to_vec(&save).unwrap()).unwrap();
+        let loaded = GameSaveFile::read_from(&path).unwrap();
+        assert_eq!(
+            loaded.replay_identity().unwrap(),
+            save.replay_identity().unwrap()
+        );
+    }
+
+    #[test]
+    fn header_preflight_borrows_the_header_from_the_input() {
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let save = GameSaveFile::capture(&engine, &host, 7, "preflight".into());
+        let json = serde_json::to_string(&save).unwrap();
+        let header = super::probe_header(&json).unwrap();
+        let start = json.as_bytes().as_ptr() as usize;
+        let end = start + json.len();
+        let pointer = header.get().as_ptr() as usize;
+        assert!(
+            pointer >= start && pointer < end,
+            "the probe must borrow the header, not copy it"
+        );
+
+        let document = serde_json::json!({
+            "header": serde_json::to_value(&save.header).unwrap(),
+            "engine": {},
+        })
+        .to_string();
+        assert!(super::probe_header(&document).is_ok());
+        assert!(
+            GameSaveFile::decode_persisted(&document).is_err(),
+            "the full decode still validates the payload"
+        );
+    }
+
+    #[test]
+    fn header_preflight_does_not_validate_the_payload() {
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let save = GameSaveFile::capture(&engine, &host, 7, "trailing".into());
+        let trailing = format!("{}x", serde_json::to_string(&save).unwrap());
+        assert!(super::probe_header(&trailing).is_ok());
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("trailing.json");
+        fs::write(&path, &trailing).unwrap();
+        assert!(GameSaveFile::read_from(&path).is_err());
+    }
+
+    #[test]
     fn unknown_payload_field_is_rejected() {
         let (engine, _) = fresh_engine();
         let host = Host::scratch(800.0, 600.0);
@@ -2850,6 +3277,64 @@ mod tests {
             let error = Thumbnail::read_from(&path).unwrap_err();
             assert!(error.to_string().contains(expected), "{error:#}");
         }
+    }
+
+    #[test]
+    fn thumbnail_with_absurd_dimensions_is_rejected_before_sizing_its_buffer() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("absurd.png");
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 65_535, 65_535);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        // An empty IDAT gets the decoder to its pixel boundary without a valid
+        // image body; the dimension budget must win over decode failure.
+        writer.write_chunk(png::chunk::IDAT, &[]).unwrap();
+        drop(writer);
+        fs::write(&path, bytes).unwrap();
+        let error = Thumbnail::read_from(&path).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<robin_assets::decode_budget::DecodeBudgetError>(),
+                Some(robin_assets::decode_budget::DecodeBudgetError::OverLimit { .. })
+            ),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn thumbnail_png_file_size_is_bounded() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("huge.png");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(THUMBNAIL_PNG_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let error = Thumbnail::read_from(&path).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<PersistenceInputError>(),
+            Some(PersistenceInputError::TooLarge {
+                artifact: "thumbnail",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn thumbnail_layout_rejects_an_absurd_dimension() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("absurd-layout.png");
+        // Serde and the public fields can bypass the checked constructor.
+        let thumbnail: Thumbnail = serde_json::from_value(serde_json::json!({
+            "width": 65_535, "height": 65_535, "pixels": []
+        }))
+        .unwrap();
+        let error = thumbnail.write_to(&path).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<robin_assets::decode_budget::DecodeBudgetError>(),
+            Some(robin_assets::decode_budget::DecodeBudgetError::OverLimit { .. })
+        ));
+        assert!(!path.exists());
     }
 
     #[test]
