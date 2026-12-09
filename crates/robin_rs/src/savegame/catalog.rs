@@ -270,9 +270,9 @@ impl SlotCatalog {
                 slot.is_autosave(),
                 "autosave replacement received a manual slot"
             );
-            if !slot.has_no_campaign_summary() {
-                slot.validate_published_metadata()?;
-            }
+            // Complete producer rows and wholly header-only rebuilt rows are
+            // admitted; a partial campaign summary is rejected.
+            slot.validate_published_metadata()?;
         }
         self.next_generation
             .checked_add(metadata.len() as u64)

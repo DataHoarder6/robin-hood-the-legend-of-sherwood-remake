@@ -378,12 +378,23 @@ impl SaveGame {
             && self.amulets.is_none()
     }
 
-    /// Campaign summary used only to render picker rows. It is refreshed the
-    /// next time the slot is written with a live payload.
+    /// Campaign summary used only to render picker rows. A wholly header-only
+    /// row is a rebuilt cache entry and is legitimate; a partial summary is a
+    /// producer bug because it claims campaign data it does not have.
     fn validate_campaign_summary(&self) -> Result<()> {
         if self.has_no_campaign_summary() {
+            return Ok(());
+        }
+        if self.campaign_progress.is_none()
+            || self.missions_done.is_none()
+            || self.missions_total.is_none()
+            || self.gang_size.is_none()
+            || self.ransom.is_none()
+            || self.blazons.is_none()
+            || self.amulets.is_none()
+        {
             anyhow::bail!(
-                "save index entry {:?} is missing required campaign summary metadata",
+                "save index entry {:?} has a partial campaign summary",
                 self.filename
             );
         }
