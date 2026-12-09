@@ -3155,6 +3155,13 @@ impl Campaign {
     ) {
         // First mission is always Sherwood -- skip it (index 0)
         for i in 1..self.missions.len() {
+            // A won mission is campaign progress, not a candidate: re-offering
+            // it here would also reset its status to Available below, losing
+            // the win and looping the campaign on the same missions forever.
+            // A completed mission is still reachable as a history replay.
+            if self.missions[i].status == MissionStatus::Won {
+                continue;
+            }
             if self.missions[i].is_accessible(self, profiles)
                 && !self.accessible_mission_indices.contains(&i)
             {
@@ -3765,6 +3772,21 @@ mod tests {
         campaign.missions[1].status = MissionStatus::Won;
         campaign.accessible_mission_indices = vec![2];
         assert_eq!(campaign.suggested_next_mission(), Some(2));
+    }
+
+    #[test]
+    fn a_won_mission_is_not_reoffered_as_accessible() {
+        let profiles = achievement_test_profiles();
+        let mut campaign = achievement_test_campaign(&profiles);
+        campaign.missions[1].status = MissionStatus::Won;
+        let sim = crate::sim_rng::SimulationContext::with_seed(1);
+
+        campaign.determine_accessible_missions(&sim, &profiles);
+
+        // Re-adding a completed mission also reset its status to Available,
+        // which lost the win and looped the campaign on the same mission.
+        assert!(!campaign.accessible_mission_indices.contains(&1));
+        assert_eq!(campaign.missions[1].status, MissionStatus::Won);
     }
 
     #[test]
