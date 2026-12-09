@@ -969,6 +969,7 @@ impl Campaign {
             .iter()
             .copied()
             .filter(|&idx| idx != sherwood_idx)
+            .filter(|&idx| self.mission_can_be_offered(idx))
             .min_by_key(|&idx| (mission_availability_rank(self, idx), idx))
     }
 
@@ -2609,6 +2610,9 @@ impl Campaign {
 
     /// Move all pending accessible missions into the main accessible list.
     pub fn swap_pending_to_accessible_missions(&mut self) {
+        // Pending entries survive a save too; a won or out-of-range one must
+        // not reach the reset loop below.
+        self.prune_accessible_missions();
         self.accessible_mission_indices
             .extend_from_slice(&self.pending_accessible_mission_indices);
         // Reset age for all pending missions before clearing
@@ -3153,31 +3157,69 @@ impl Campaign {
         sim: &crate::sim_rng::SimulationContext,
         profiles: &ProfileManager,
     ) {
+        // A restored save can carry pool entries that are stale: a mission won
+        // since the pools were written, or an index the catalogue no longer
+        // has. Prune before anything reads them.
+        self.prune_accessible_missions();
         self.collect_accessible_missions(profiles, false);
 
         // An empty purse must never strand the campaign. When nothing at all
         // is affordable, retry with the minimum ransom waived so the next
         // story mission stays reachable; story state, prerequisites, gang
         // size and the maximum ransom still gate the retry.
-        if self.accessible_mission_indices.is_empty() && !self.is_complete(profiles) {
+        if self.accessible_mission_indices.is_empty()
+            && !self.is_complete(profiles)
+            && self.collect_accessible_missions(profiles, true)
+        {
             tracing::warn!(
                 "Campaign: no affordable mission; waiving the minimum ransom for the next one"
             );
-            self.collect_accessible_missions(profiles, true);
         }
 
         self.select_missions(sim, false, profiles);
         self.select_missions(sim, true, profiles);
     }
 
-    /// Append every mission that may be offered right now.
+    /// Whether `mission_idx` may be offered at all: it exists in the catalogue
+    /// and has not already been won. A won mission is progress, not a
+    /// candidate; an out-of-range index can only come from a stale save.
+    fn mission_can_be_offered(&self, mission_idx: usize) -> bool {
+        self.missions
+            .get(mission_idx)
+            .is_some_and(|mission| mission.status != MissionStatus::Won)
+    }
+
+    /// Drop stale entries from both accessible pools.
+    fn prune_accessible_missions(&mut self) {
+        let accessible = std::mem::take(&mut self.accessible_mission_indices);
+        self.accessible_mission_indices = accessible
+            .into_iter()
+            .filter(|&idx| self.mission_can_be_offered(idx))
+            .collect();
+        let pending = std::mem::take(&mut self.pending_accessible_mission_indices);
+        self.pending_accessible_mission_indices = pending
+            .into_iter()
+            .filter(|&idx| self.mission_can_be_offered(idx))
+            .collect();
+    }
+
+    /// Append missions that may be offered right now, returning whether the
+    /// waiver pass added one.
     ///
     /// `allow_unaffordable` accepts a mission whose only unmet condition is
     /// its minimum ransom. It exists for the last-resort pass in
     /// [`Self::determine_accessible_missions`]; every other gate is checked
     /// in full, so a mission that is also blocked by story state, a
     /// prerequisite, the gang size or its maximum ransom is still refused.
-    fn collect_accessible_missions(&mut self, profiles: &ProfileManager, allow_unaffordable: bool) {
+    /// The waiver offers a single mission (obligatory first, then map
+    /// priority, then catalogue order) so it cannot widen the pool into a
+    /// state the obligation filter treats as impossible data.
+    fn collect_accessible_missions(
+        &mut self,
+        profiles: &ProfileManager,
+        allow_unaffordable: bool,
+    ) -> bool {
+        let mut waived: Option<usize> = None;
         // First mission is always Sherwood -- skip it (index 0)
         for i in 1..self.missions.len() {
             // A won mission is campaign progress, not a candidate: re-offering
@@ -3204,18 +3246,44 @@ impl Campaign {
                 continue;
             }
 
-            self.accessible_mission_indices.push(i);
-            self.missions[i].status = MissionStatus::Available;
-
-            if let Some(idx) = self.missions[i].profile_idx
-                && let Some(p) = profiles.missions.get(idx as usize)
-            {
-                tracing::info!(
-                    "New accessible mission: {} ({})",
-                    p.mission_name,
-                    p.mission_filename
-                );
+            if allow_unaffordable {
+                let candidate = self.missions[i].profile(profiles);
+                let better = match waived {
+                    Some(best) => {
+                        let best_profile = self.missions[best].profile(profiles);
+                        (!candidate.obligatory, candidate.priority, i)
+                            < (!best_profile.obligatory, best_profile.priority, best)
+                    }
+                    None => true,
+                };
+                if better {
+                    waived = Some(i);
+                }
+                continue;
             }
+
+            self.push_accessible_mission(i, profiles);
+        }
+
+        let Some(i) = waived else {
+            return false;
+        };
+        self.push_accessible_mission(i, profiles);
+        true
+    }
+
+    fn push_accessible_mission(&mut self, mission_idx: usize, profiles: &ProfileManager) {
+        self.accessible_mission_indices.push(mission_idx);
+        self.missions[mission_idx].status = MissionStatus::Available;
+
+        if let Some(idx) = self.missions[mission_idx].profile_idx
+            && let Some(p) = profiles.missions.get(idx as usize)
+        {
+            tracing::info!(
+                "New accessible mission: {} ({})",
+                p.mission_name,
+                p.mission_filename
+            );
         }
     }
 
@@ -3824,7 +3892,10 @@ mod tests {
 
     #[test]
     fn a_won_mission_is_not_reoffered_as_accessible() {
-        let profiles = achievement_test_profiles();
+        // The prologue is genuinely eligible otherwise (unlike the achievement
+        // fixture's default profile, which is expired and above its maximum
+        // ransom before the win check even runs).
+        let profiles = progression_test_profiles();
         let mut campaign = achievement_test_campaign(&profiles);
         campaign.missions[1].status = MissionStatus::Won;
         let sim = crate::sim_rng::SimulationContext::with_seed(1);
@@ -3835,6 +3906,7 @@ mod tests {
         // which lost the win and looped the campaign on the same mission.
         assert!(!campaign.accessible_mission_indices.contains(&1));
         assert_eq!(campaign.missions[1].status, MissionStatus::Won);
+        assert_ne!(campaign.suggested_next_mission(), Some(1));
     }
 
     /// A three-mission chain plus two deliberately locked siblings:
@@ -3948,6 +4020,47 @@ mod tests {
         assert!(!campaign.accessible_mission_indices.contains(&1));
         assert_eq!(campaign.missions[1].status, MissionStatus::Won);
         assert_eq!(campaign.missions[2].status, MissionStatus::Won);
+    }
+
+    #[test]
+    fn a_save_restored_pool_drops_a_won_mission() {
+        let profiles = progression_test_profiles();
+        let mut campaign = achievement_test_campaign(&profiles);
+        campaign.missions[1].status = MissionStatus::Won;
+        // A save restores the pools as they were: a mission won since they
+        // were written is still listed there.
+        campaign.accessible_mission_indices = vec![1];
+        campaign.pending_accessible_mission_indices = vec![1];
+        let sim = crate::sim_rng::SimulationContext::with_seed(1);
+
+        campaign.determine_accessible_missions(&sim, &profiles);
+
+        // A won mission is progress, not a candidate: neither the selection
+        // nor the suggestion may keep offering it.
+        assert!(!campaign.accessible_mission_indices.contains(&1));
+        assert!(!campaign.pending_accessible_mission_indices.contains(&1));
+        assert_ne!(campaign.suggested_next_mission(), Some(1));
+        assert_eq!(campaign.missions[1].status, MissionStatus::Won);
+    }
+
+    #[test]
+    fn the_ransom_fallback_offers_one_obligatory_mission() {
+        let mut profiles = progression_test_profiles();
+        // Two obligatory story missions, both unaffordable: the waiver must
+        // not put both in the candidate list, where the obligation filter
+        // would (rightly) treat the pair as impossible data and panic.
+        profiles.missions[1].obligatory = true;
+        profiles.missions[1].min_ransom = 5_000;
+        profiles.missions[2].obligatory = true;
+        profiles.missions[2].missions_required_to_be_done.clear();
+        let mut campaign = achievement_test_campaign(&profiles);
+        campaign.set_value(CampaignValue::Ransom, 100);
+        let sim = crate::sim_rng::SimulationContext::with_seed(1);
+
+        campaign.determine_accessible_missions(&sim, &profiles);
+
+        assert_eq!(campaign.accessible_mission_indices.len(), 1);
+        assert!(campaign.accessible_mission_indices.contains(&1));
     }
 
     #[test]
