@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(in crate::game_session) const MAX_PENDING_INPUT_FRAMES_PER_SEAT: usize = 128;
 /// Queued commands one seat may hold across every frame.
 pub(in crate::game_session) const MAX_PENDING_INPUTS_PER_SEAT: usize = 512;
+/// Hash samples kept per side. Older samples are either compared already or
+/// obsolete; a peer cannot grow this map by naming far-future frames.
+const MAX_HASH_SAMPLES: usize = 256;
 
 /// One seat's future inputs, with its entry count kept in step with the map.
 #[derive(Default, Serialize)]
@@ -185,12 +188,17 @@ impl NetworkReconciliation {
 
     pub(in crate::game_session) fn admit_remote_hash(&mut self, frame: u32, hash: u64) {
         self.peer_hashes.insert(frame, hash);
+        // Evict the largest frame: due comparisons (the smallest) are what the
+        // host still owes, and a flood cannot displace them.
+        while self.peer_hashes.len() > MAX_HASH_SAMPLES {
+            self.peer_hashes.pop_last();
+        }
     }
 
     pub(in crate::game_session) fn remember_local_hash(&mut self, frame: u32, hash: u64) {
         // Preserve the first pre-tick sample across repeated paused presentations.
         self.local_hashes.entry(frame).or_insert(hash);
-        while self.local_hashes.len() > 256 {
+        while self.local_hashes.len() > MAX_HASH_SAMPLES {
             self.local_hashes.pop_first();
         }
     }
@@ -471,6 +479,23 @@ mod tests {
             network
                 .take_due_comparisons(TimelineFrame::from_wire(75))
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn peer_hashes_are_capped_by_evicting_the_largest_frame() {
+        let mut network = NetworkReconciliation::default();
+        for frame in 0..MAX_HASH_SAMPLES as u32 + 32 {
+            network.admit_remote_hash(frame, u64::from(frame));
+        }
+        // Due samples are the smallest frames, so the flood cannot displace
+        // them: every retained frame is compared once the cursor passes.
+        let due = network.take_due_comparisons(TimelineFrame::from_wire(u32::MAX));
+        assert_eq!(due.len(), MAX_HASH_SAMPLES);
+        assert_eq!(due.first().map(|sample| sample.0), Some(0));
+        assert_eq!(
+            due.last().map(|sample| sample.0),
+            Some(MAX_HASH_SAMPLES as u32 - 1)
         );
     }
 }
