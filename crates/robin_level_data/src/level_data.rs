@@ -1529,6 +1529,34 @@ pub struct MaskRef {
     pub index: u16,
 }
 
+/// Authored metadata for a delayed `ApplyPatch` trigger.
+///
+/// Original mission scripts sometimes apply an animated patch from a timer
+/// callback instead of a direct target click. Replaying the complete callback
+/// to reverse such a patch would also repeat unrelated one-shot mission
+/// messages. The authored target/callback pair lets the engine reproduce just
+/// the patch effect while reversible-background-patch mode is active.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    robin_state_hash_derive::StateHash,
+    bitcode::Encode,
+    bitcode::Decode,
+)]
+pub struct DelayedPatchTrigger {
+    /// Script handle of the target that owns the delayed callback.
+    pub target_handle: i32,
+    /// Exact callback name used by the authored script.
+    pub callback: String,
+    /// Authored delay in simulation frames; descriptive only, since the
+    /// original timer owns the real scheduling.
+    pub delay_frames: u32,
+}
+
 /// A single patch (interactive terrain area) loaded from the proto-level.
 #[derive(
     Debug,
@@ -1550,6 +1578,10 @@ pub struct RawPatch {
     /// Extra navigation areas affected by one assembled asset transition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_motion_changes: Vec<PatchMotionChange>,
+    /// Optional authored trigger metadata for a delayed `ApplyPatch`.
+    /// Absent from the original binary format; JSON descriptors may declare it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delayed_trigger: Option<DelayedPatchTrigger>,
     pub start_animation_valid: bool,
     pub transition_animation_valid: bool,
     pub end_animation_valid: bool,
@@ -3610,6 +3642,7 @@ impl LoadedLevel {
                         pathfinder_sector: None,
                         pathfinder_layer: None,
                         additional_motion_changes: transition.motion_changes,
+                        delayed_trigger: None,
                         start_animation_valid: false,
                         transition_animation_valid: false,
                         end_animation_valid: false,
@@ -4408,6 +4441,7 @@ fn read_one_patch(reader: &mut ChunkReader, format: LevelFormat) -> Result<RawPa
         pathfinder_sector,
         pathfinder_layer,
         additional_motion_changes: Vec::new(),
+        delayed_trigger: None,
         start_animation_valid,
         transition_animation_valid,
         end_animation_valid,
@@ -6288,6 +6322,28 @@ fn receiving_plane_roundoff(points: [[f32; 3]; 3], position: [f64; 3]) -> f64 {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn delayed_patch_trigger_metadata_round_trips_and_defaults_absent() {
+        let trigger = DelayedPatchTrigger {
+            target_handle: 42,
+            callback: "ActivatedBySword".into(),
+            delay_frames: 25,
+        };
+        let json = serde_json::to_string(&trigger).unwrap();
+        let decoded: DelayedPatchTrigger = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, trigger);
+
+        // A patch written before this metadata existed keeps loading with no
+        // authored trigger rather than a fabricated one.
+        #[derive(Deserialize)]
+        struct Holder {
+            #[serde(default)]
+            delayed_trigger: Option<DelayedPatchTrigger>,
+        }
+        let holder: Holder = serde_json::from_str("{}").unwrap();
+        assert_eq!(holder.delayed_trigger, None);
+    }
 
     #[test]
     fn non_empty_animal_chunk_is_an_error_not_a_panic() {

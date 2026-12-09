@@ -8,6 +8,22 @@ use crate::messenger::{Message, MessageType, SimpleMessage};
 use crate::profiles::{MissionLocation, MissionProfile};
 use crate::sequence::SequenceElementRef;
 
+/// Whether a target callback is one whose only gameplay effect is applying
+/// patches. Direct `ActivatedBy*` calls and authored delayed `ApplyPatch`
+/// callbacks both qualify; the latter carry their trigger metadata from level
+/// load instead of from the first observed callback.
+fn is_patch_trigger_callback(fn_name: &str) -> bool {
+    fn_name.starts_with("ActivatedBy") || fn_name.starts_with("DelayedApplyPatch")
+}
+
+#[cfg(test)]
+#[test]
+fn patch_trigger_callbacks_include_authored_delayed_patch_names() {
+    assert!(is_patch_trigger_callback("ActivatedBySword"));
+    assert!(is_patch_trigger_callback("DelayedApplyPatchBridge"));
+    assert!(!is_patch_trigger_callback("CheckVictoryCondition"));
+}
+
 fn think_stimulus_debug_filter() -> Option<super::diagnostics::ExactOwnerFrame> {
     super::diagnostics::config().think_stimulus
 }
@@ -220,7 +236,7 @@ impl EngineInner {
         let binding = match key {
             ScriptVmKey::Target(handle)
                 if self.control.sim_config.reversible_background_patches
-                    && fn_name.starts_with("ActivatedBy") =>
+                    && is_patch_trigger_callback(fn_name) =>
             {
                 Some((handle, fn_name.to_owned()))
             }
@@ -278,8 +294,10 @@ impl EngineInner {
                 patch.repeat_activation = Some(binding.clone());
             }
         }
-        // TODO: delayed ApplyPatch commands need authored trigger metadata;
-        // replaying their complete scripts would repeat unrelated mission effects.
+        // Delayed ApplyPatch callbacks now carry authored trigger metadata from
+        // level load (see `DelayedPatchTrigger`). A callback whose patches were
+        // already recorded is short-circuited above, so replaying a reversible
+        // background patch never repeats unrelated one-shot mission effects.
         Ok(result)
     }
 

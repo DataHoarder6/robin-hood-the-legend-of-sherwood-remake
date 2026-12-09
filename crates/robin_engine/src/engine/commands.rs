@@ -27,7 +27,7 @@ use crate::campaign::{
     CampaignValue, MAXIMUM_AMULETS_NUMBER, MINIMUM_CLOVERS_AFTER_PURCHASE, PerkPurchaseState,
     SkillNode, perk_purchase_state,
 };
-use crate::element::{Command, EntityId};
+use crate::element::{Command, Entity, EntityId};
 use crate::pc_status::Perk;
 use crate::player_command::{PlayerCommand, PlayerId, PlayerInput};
 use crate::titbit::QuickAction;
@@ -287,6 +287,7 @@ impl EngineInner {
                 *pc_id,
                 crate::sequence::SequencePriority::Normal,
             ),
+            Unhorse { target } => self.unhorse_soldier(*target),
             // Per-PC gameplay policy, not a player gesture: the perk system
             // (and later the skill tree) sets it, and the value rides the
             // command stream so replays and peers agree.
@@ -1615,6 +1616,37 @@ impl EngineInner {
         self.manage_input_process_teleport(tcx, *dest, *layer, *sector, *target_frame);
     }
 
+    /// Dismount a live mounted soldier.
+    ///
+    /// The horse is a presentation/perception property (`SoldierData::rider`);
+    /// removing it never touches life points or consciousness. A dead,
+    /// unconscious or already-dismounted target is a rejected no-op and is
+    /// reported with a warning rather than fabricating a successful unhorse.
+    pub(crate) fn unhorse_soldier(&mut self, target: EntityId) {
+        let Some(entity) = self.world.entities.get(target) else {
+            tracing::warn!(?target, "unhorse target disappeared");
+            return;
+        };
+        let Entity::Soldier(soldier) = entity else {
+            tracing::warn!(?target, "unhorse target is not a soldier");
+            return;
+        };
+        if !soldier.soldier.is_mounted() {
+            tracing::warn!(?target, "unhorse target has no live mount");
+            return;
+        }
+        if soldier.element.posture().is_dead() || soldier.human.unconscious {
+            tracing::warn!(?target, "unhorse target is no longer conscious");
+            return;
+        }
+
+        if let Some(Entity::Soldier(soldier)) = self.world.entities.get_mut(target) {
+            assert!(soldier.soldier.unhorse(), "validated mount vanished");
+            soldier.actor.last_executed_rider_charge_order_id = None;
+        }
+        self.set_entity_posture(target, crate::element::Posture::Upright);
+    }
+
     /// Apply the "fight through, don't stop" perk to a set of PCs.
     ///
     /// The flag lives on `PcData` (serialised, state-hashed) and is read when a
@@ -1838,6 +1870,65 @@ impl EngineInner {
 #[cfg(test)]
 #[path = "commands/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod unhorse_tests {
+    use super::*;
+    use crate::element::{
+        ActorData, ActorSoldier, ElementData, ElementKind, HumanData, NpcData, SoldierData,
+    };
+
+    fn mounted_soldier(rider: bool) -> Entity {
+        Entity::Soldier(ActorSoldier {
+            element: {
+                let mut element =
+                    ElementData::from_initial_posture(crate::element::Posture::Upright);
+                element.kind = ElementKind::ActorSoldier;
+                element.active = true;
+                element
+            },
+            actor: ActorData::default(),
+            human: HumanData::default(),
+            npc: NpcData {
+                life_points: 100,
+                ..Default::default()
+            },
+            soldier: SoldierData {
+                rider,
+                cached_camp: crate::element::Camp::Lacklandists,
+                cached_max_life_points: 100,
+                ..Default::default()
+            },
+        })
+    }
+
+    #[test]
+    fn unhorse_command_removes_the_mount_but_not_the_life_points() {
+        let mut engine = EngineInner::new();
+        let id = engine.add_test_entity(mounted_soldier(true));
+        engine.unhorse_soldier(id);
+
+        let Entity::Soldier(soldier) = engine.ent(id) else {
+            unreachable!("fixture is a soldier")
+        };
+        assert!(!soldier.soldier.rider);
+        assert_eq!(soldier.npc.life_points, 100);
+        assert!(!soldier.human.unconscious);
+        assert!(!soldier.element.posture().is_dead());
+    }
+
+    #[test]
+    fn unhorse_command_on_an_unmounted_soldier_is_a_no_op() {
+        let mut engine = EngineInner::new();
+        let id = engine.add_test_entity(mounted_soldier(false));
+        engine.unhorse_soldier(id);
+        let Entity::Soldier(soldier) = engine.ent(id) else {
+            unreachable!("fixture is a soldier")
+        };
+        assert!(!soldier.soldier.rider);
+        assert_eq!(soldier.npc.life_points, 100);
+    }
+}
 
 #[cfg(test)]
 mod coop_ownership_tests {

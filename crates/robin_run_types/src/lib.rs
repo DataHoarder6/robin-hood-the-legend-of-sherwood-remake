@@ -126,7 +126,10 @@ pub const FRAME_TIME_MS: u32 = 40;
 /// earlier recordings are rejected rather than decoded with a shifted layout.
 /// Version 80 records the host-authoritative cooperative-pause decision in the
 /// canonical command stream, so a pause boundary is reproduced on replay.
-pub const REPLAY_SCHEMA_VERSION: u32 = 81;
+/// Version 82 adds the unhorse command and the two non-lethal simulation
+/// options; earlier recordings are rejected rather than decoded with a
+/// shifted command/simulation layout.
+pub const REPLAY_SCHEMA_VERSION: u32 = 82;
 
 /// Wire-format protocol version shared by the engine and the leaderboard wire
 /// protocol. Bump on any breaking change to `NetMsg` or
@@ -189,7 +192,9 @@ pub const REPLAY_SCHEMA_VERSION: u32 = 81;
 /// the seat acknowledgements that bound its barrier.
 /// Protocol 77 signs matchmaking announcements and start signals with the
 /// host's game identity key; unsigned or wrong-key listings are ignored.
-pub const NET_PROTOCOL_VERSION: u32 = 77;
+/// Protocol 78 carries the unhorse command and the non-lethal options in
+/// authoritative snapshots and the deterministic command stream.
+pub const NET_PROTOCOL_VERSION: u32 = 78;
 
 pub use artifact::ArtifactRefV1;
 pub use canonical::{

@@ -20,7 +20,9 @@ const NATIVE_SNAPSHOT_MAGIC: &[u8; 4] = b"RHNS";
 /// Version 16 adds the per-PC "no friendly-fire knockback" flag.
 /// Version 17 adds the authoritative extra-guards option to `SimConfig`.
 /// Version 18 adds the host-authoritative cooperative-pause gate state.
-const NATIVE_SNAPSHOT_VERSION: u32 = 19;
+/// Version 20 adds the non-lethal simulation options to `SimConfig`; older
+/// bitcode cannot be decoded safely after that layout change.
+const NATIVE_SNAPSHOT_VERSION: u32 = 20;
 const NATIVE_SNAPSHOT_HEADER_BYTES: usize = 8;
 
 /// Native codec form of the current nested [`EngineInner`] snapshot.
@@ -216,5 +218,39 @@ impl<'de> Deserialize<'de> for EngineInner {
         D: Deserializer<'de>,
     {
         deserialize_engine_inner(deserializer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authored_patch_trigger_metadata_survives_a_persisted_snapshot() {
+        let mut engine = EngineInner::new();
+        engine.control.sim_config.knock_out_instead_of_kill = true;
+        let mut patch = crate::patch::Patch::new();
+        patch.active = true;
+        patch.repeat_activation = Some((42, "DelayedApplyPatchBridge".into()));
+        engine.script_domains.interactables.patches.push(patch);
+
+        let json = serde_json::to_string(&engine).expect("serialize engine snapshot");
+        let restored: EngineInner =
+            serde_json::from_str(&json).expect("deserialize engine snapshot");
+
+        assert!(restored.control.sim_config.knock_out_instead_of_kill);
+        assert_eq!(
+            restored.script_domains.interactables.patches[0].repeat_activation,
+            Some((42, "DelayedApplyPatchBridge".into()))
+        );
+    }
+
+    #[test]
+    fn native_snapshot_round_trip_keeps_the_non_lethal_options() {
+        let mut engine = EngineInner::new();
+        engine.control.sim_config.unhorse_instead_of_kill = true;
+        let bytes = encode_native_engine_inner(&engine);
+        let restored = decode_native_engine_inner(&bytes).expect("native snapshot decode");
+        assert!(restored.control.sim_config.unhorse_instead_of_kill);
     }
 }

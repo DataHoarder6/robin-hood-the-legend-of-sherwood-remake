@@ -1,6 +1,36 @@
 use super::*;
 use crate::titbit_renderer::TitbitRenderer;
 
+/// Resolve the HUD's non-lethal badge colour with the same contrast guard the
+/// world outline pass uses. Keeping the policy in one place means the badge
+/// can never advertise a colour the renderer would refuse to draw.
+pub(super) fn hud_outline_color(preferences: &crate::host::FrontendPreferences) -> u16 {
+    let color = preferences.outline_color();
+    if robin_engine::gameplay_config::outline_contrast_ok(color) {
+        color.rgb565()
+    } else {
+        robin_engine::element_kinds::outline_colors::pc_default()
+    }
+}
+
+#[cfg(test)]
+mod hud_outline_tests {
+    use super::hud_outline_color;
+    use crate::host::FrontendPreferences;
+
+    #[test]
+    fn badge_uses_the_selected_contrast_checked_colour() {
+        let preferences = FrontendPreferences::default();
+        assert_eq!(
+            hud_outline_color(&preferences),
+            robin_engine::gameplay_config::OutlineColor::Classic.rgb565()
+        );
+        for color in robin_engine::gameplay_config::OutlineColor::ALL {
+            assert!(robin_engine::gameplay_config::outline_contrast_ok(color));
+        }
+    }
+}
+
 /// Render the health gauge (two-parchment composite) at the given position.
 ///
 /// Splits the top scroll into a "live" left portion (normal parchment)
@@ -218,6 +248,23 @@ impl HudDrawCtx<'_> {
                 );
             }
         }
+        self.draw_nonlethal_badge(sw, sh);
+    }
+
+    /// Small HUD badge shown while either non-lethal option is active. It uses
+    /// the player's contrast-checked outline colour so the indicator matches
+    /// the selection outlines drawn over the world.
+    fn draw_nonlethal_badge(&mut self, sw: u16, sh: u16) {
+        let preferences = self.frontend.preferences();
+        let gameplay = preferences.gameplay_config();
+        if !gameplay.knock_out_instead_of_kill && !gameplay.unhorse_instead_of_kill {
+            return;
+        }
+        let color = hud_outline_color(preferences);
+        let top = sh.saturating_sub(78) as i32;
+        let right = sw.saturating_sub(6) as i32;
+        self.renderer
+            .draw_rect_outline_screen(right - 60, top, right, top + 12, color);
     }
 
     /// Panel border frame (ornamental frame around the bottom panel).

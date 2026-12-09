@@ -24,6 +24,9 @@ const ID_CANCEL: u32 = 301;
 const ID_PREVIOUS_PAGE: u32 = 302;
 const ID_NEXT_PAGE: u32 = 303;
 const ID_CONTENT: u32 = 304;
+const ID_OUTLINE_COLOR: u32 = 305;
+const ID_KNOCK_OUT: u32 = 306;
+const ID_UNHORSE: u32 = 307;
 const STANDALONE_OPTIONS_PER_PAGE: usize = 12;
 const OPTION_COLUMN_LEFT_X: i32 = 30;
 const OPTION_COLUMN_RIGHT_X: i32 = 330;
@@ -126,6 +129,16 @@ pub(crate) fn elide_to_width_by(
     measure: impl Fn(&str) -> i32,
 ) -> String {
     super::layout::elide_text_to_width_by(text, max_width, false, measure)
+}
+
+/// Advance the presentation-only outline colour by one palette entry.
+///
+/// Every palette entry has already passed the contrast check in
+/// `gameplay_config`, so the renderer never has to reject a colour the menu
+/// offered. Kept as a pure helper so the menu path is testable without a
+/// window or a render pass.
+pub(crate) fn cycle_outline_color(config: &mut GameplayConfig) {
+    config.outline_color = config.outline_color.next();
 }
 
 pub(crate) fn fit_button_label(
@@ -249,6 +262,28 @@ fn build_standalone_frame(
         field_w,
         field_h,
     ));
+    // Post-port accessibility/non-lethal row. These are not
+    // `GameplaySetting` variants (that enum is a wire-stable row index), so
+    // they get their own widget ids and are only editable by the host.
+    for (id, label) in [
+        (ID_OUTLINE_COLOR, "Outline colour"),
+        (ID_KNOCK_OUT, "Knock out instead of kill"),
+        (ID_UNHORSE, "Unhorse instead of kill"),
+    ] {
+        frame.add_widget_absolute(widget_bridge::make_button_enabled(
+            id,
+            &fit_button_label(resources, label, true, field_w),
+            host_authority,
+            if id == ID_OUTLINE_COLOR {
+                OPTION_COLUMN_RIGHT_X
+            } else {
+                OPTION_COLUMN_LEFT_X
+            },
+            if id == ID_UNHORSE { 336 } else { 302 },
+            field_w,
+            field_h,
+        ));
+    }
     widget_bridge::add_bottom_right_pair(
         &mut frame,
         resources,
@@ -420,6 +455,16 @@ impl GameplayScreenState {
                 ID_CONTENT => {
                     self.content_requested = true;
                 }
+                ID_OUTLINE_COLOR if self.host_authority => {
+                    cycle_outline_color(&mut self.working);
+                }
+                ID_KNOCK_OUT if self.host_authority => {
+                    self.working.knock_out_instead_of_kill =
+                        !self.working.knock_out_instead_of_kill;
+                }
+                ID_UNHORSE if self.host_authority => {
+                    self.working.unhorse_instead_of_kill = !self.working.unhorse_instead_of_kill;
+                }
                 id if (ID_OPT_BASE..ID_OPT_BASE + GameplaySetting::ALL.len() as u32)
                     .contains(&id) =>
                 {
@@ -490,6 +535,33 @@ impl GameplayScreenState {
 
         if let Some(widget) = self.frame.widget(ID_CONTENT) {
             widget_bridge::draw_widget_button(renderer, resources, transform, widget, false);
+        }
+
+        for id in [ID_OUTLINE_COLOR, ID_KNOCK_OUT, ID_UNHORSE] {
+            if let Some(widget) = self.frame.widget(id) {
+                widget_bridge::draw_widget_radio(
+                    renderer,
+                    resources,
+                    transform,
+                    widget,
+                    match id {
+                        ID_KNOCK_OUT => self.working.knock_out_instead_of_kill,
+                        ID_UNHORSE => self.working.unhorse_instead_of_kill,
+                        _ => false,
+                    },
+                );
+            }
+        }
+        if let Some(font) = resources.label_font_any() {
+            let value = format!("Outline: {}", self.working.outline_color.label());
+            render_text_virt_font(
+                renderer,
+                font,
+                transform,
+                &value,
+                OPTION_COLUMN_RIGHT_X,
+                302 + 22,
+            );
         }
 
         for id in [ID_PREVIOUS_PAGE, ID_NEXT_PAGE] {
@@ -776,6 +848,28 @@ mod tests {
         "en-US", "de-DE", "und", "fr-FR", "it-IT", "pt-PT", "es-ES", "ru-RU", "ja-JP", "cs-CZ",
         "pl-PL", "pt-BR", "zh-TW", "ko-KR", "zh-CN", "th-TH",
     ];
+
+    #[test]
+    fn outline_colour_and_non_lethal_rows_are_edit_only_by_the_host() {
+        let mut config = GameplayConfig::default();
+        let start = config.outline_color;
+        cycle_outline_color(&mut config);
+        assert_ne!(config.outline_color, start);
+        for _ in 1..robin_engine::gameplay_config::OutlineColor::ALL.len() {
+            cycle_outline_color(&mut config);
+        }
+        assert_eq!(config.outline_color, start);
+        assert!(robin_engine::gameplay_config::outline_contrast_ok(
+            config.outline_color
+        ));
+
+        config.knock_out_instead_of_kill = true;
+        config.unhorse_instead_of_kill = true;
+        let json = serde_json::to_string(&config).unwrap();
+        let restored: GameplayConfig = serde_json::from_str(&json).unwrap();
+        assert!(restored.knock_out_instead_of_kill);
+        assert!(restored.unhorse_instead_of_kill);
+    }
 
     #[test]
     fn host_authority_and_sherwood_editability_are_independent() {

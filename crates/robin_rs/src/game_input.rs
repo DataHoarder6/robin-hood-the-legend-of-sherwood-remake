@@ -1271,6 +1271,15 @@ pub fn resolve_right_click(engine: &Engine, local_seat: PlayerId) -> Vec<PlayerC
     finish(resolve_right_click_stop(engine, local_seat))
 }
 
+/// Resolve the unhorse action against the currently hovered entity.
+///
+/// Only a live mounted soldier is a valid target; every other hover produces
+/// no command, so the input layer never guesses a target or mutates engine
+/// state itself. The returned command is host-authoritative simulation input.
+pub fn resolve_unhorse(host: &Host, engine: &Engine) -> Vec<PlayerCommand> {
+    host.frontend.unhorse_command(engine).into_iter().collect()
+}
+
 /// Resolve the posture-based stop for each selected PC.
 ///
 /// For the corpse-carry / shoulders-carry / helping-climb postures

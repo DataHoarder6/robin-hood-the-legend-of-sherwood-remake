@@ -52,6 +52,22 @@ const PRESET_LIST_W: i32 = COLUMN_W;
 const PRESET_LIST_ROW_H: i32 = 28;
 const PRESET_LIST_ROWS: usize = 4;
 
+/// Where the player changes the selection-outline colour.
+///
+/// Outline colour lives on the gameplay profile rather than `GraphicConfig`,
+/// because it must survive a profile swap without a renderer rebuild. The
+/// graphics screen only points at it; the actual contrast validation lives in
+/// `robin_engine::gameplay_config` and is shared with the renderer.
+pub(crate) fn outline_colour_hint() -> &'static str {
+    "Outline colour and contrast: Gameplay options"
+}
+
+#[cfg(test)]
+#[test]
+fn outline_colour_hint_names_the_owning_screen() {
+    assert!(outline_colour_hint().contains("Gameplay"));
+}
+
 /// Labels for the scaling radio column.
 fn scale_modes() -> &'static [TextureScaleMode] {
     crate::shader_preset::available_texture_scale_modes()
@@ -536,6 +552,9 @@ impl GraphicsScreen {
                         self.parameter_y - 24,
                     );
                 }
+            }
+            if self.page == 0 {
+                render_text_virt_font(renderer, font, transform, outline_colour_hint(), 30, 410);
             }
             if self.page == 2 && !self.parameter_status.is_empty() {
                 let status = truncate_to_pixel_width(

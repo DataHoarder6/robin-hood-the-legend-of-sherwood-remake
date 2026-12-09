@@ -637,6 +637,59 @@ pub struct SoldierData {
     pub summoned: bool,
 }
 
+impl SoldierData {
+    /// Whether this body still owns its horse. A staged or summoned rider
+    /// keeps the authored flag but has no live mount to lose.
+    pub fn is_mounted(&self) -> bool {
+        self.rider && !self.staged
+    }
+
+    /// Dismount this soldier without changing life points or consciousness.
+    ///
+    /// Returns `false` when there was no mount to lose, so callers can report
+    /// a rejected unhorse instead of silently claiming success.
+    pub fn unhorse(&mut self) -> bool {
+        if !self.rider {
+            return false;
+        }
+        self.rider = false;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SoldierData;
+
+    #[test]
+    fn unhorse_clears_the_mount_without_touching_health() {
+        let mut soldier = SoldierData {
+            rider: true,
+            cached_max_life_points: 100,
+            ..Default::default()
+        };
+        assert!(soldier.is_mounted());
+        assert!(soldier.unhorse());
+        assert!(!soldier.rider);
+        assert!(!soldier.is_mounted());
+        assert_eq!(soldier.cached_max_life_points, 100);
+        assert!(
+            !soldier.unhorse(),
+            "a second unhorse has no mount to remove"
+        );
+    }
+
+    #[test]
+    fn staged_bodies_are_not_live_mounts() {
+        let soldier = SoldierData {
+            rider: true,
+            staged: true,
+            ..Default::default()
+        };
+        assert!(!soldier.is_mounted());
+    }
+}
+
 /// Civilian-specific data.
 #[derive(
     Debug,

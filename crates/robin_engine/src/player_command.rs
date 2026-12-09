@@ -720,6 +720,15 @@ pub enum PlayerCommand {
         pc_id: EntityId,
     },
 
+    /// Dismount a mounted soldier without killing them.
+    ///
+    /// The target keeps all life points and consciousness; only `rider` and
+    /// the mounted posture/order are cleared. Host-authoritative because it
+    /// changes shared world state rather than the issuing seat's selection.
+    Unhorse {
+        target: EntityId,
+    },
+
     // ── Sequence-based interactions ──────────────────────────────
     /// Launch an interaction sequence (attack, heal, tie, search, etc.).
     ///
@@ -1606,6 +1615,7 @@ impl PlayerCommand {
         matches!(
             self,
             Self::ReleaseTacticalControl
+                | Self::Unhorse { .. }
                 | Self::SetGoldenEyeMode { .. }
                 | Self::SetMenToBlazonConversionMode { .. }
                 | Self::RegisterPeasantName { .. }

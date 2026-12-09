@@ -1,5 +1,31 @@
 # Post-port Features
 
+- **Non-lethal Merry Men.** A new `Unhorse` command (default key `U`, applied
+  to the hovered soldier) dismounts a live rider without spending life points,
+  causing unconsciousness, or leaving a corpse. Two opt-in gameplay options
+  also spare lethal blows: “Knock out instead of kill” leaves a hostile NPC
+  alive but unconscious, and “Unhorse instead of kill” dismounts a rider and
+  leaves them conscious. Both default off, so original-parity sessions and
+  existing profiles keep every shipped death; they are authoritative
+  simulation settings and travel in commands, snapshots, replays and peer
+  snapshots. The HUD shows a small outline-coloured badge while either option
+  is active.
+
+- **Authored delayed patch triggers.** Level descriptors may declare
+  `DelayedPatchTrigger` metadata on a patch (target handle, callback name and
+  authored frame delay). With reversible background patches enabled, level
+  loading records that metadata as the patch's remembered activation target,
+  so a delayed `ApplyPatch` callback replays only the patch effect instead of
+  re-running mission-only messages and one-shot variables. Existing binary
+  levels without the metadata keep dynamic discovery unchanged.
+
+- **Player-configurable outline colour.** Options → Gameplay offers a
+  presentation-only outline palette (Classic green, Amber, Cyan, Violet), also
+  used by the new HUD badge. Every palette entry is checked with a WCAG 2.1
+  contrast calculation against the shipped in-game background colours and must
+  reach 3:1; a colour failing that check falls back to the native green in the
+  renderer. This changes no engine state, save, replay or state hash.
+
 - **Map rotation.** `[` and `]` turn the camera in 22.5° steps up to ±45°;
   `\` resets it. Terrain, sprites, decals, overlays and mouse picking share one
   transform, and directional sprites select the matching view row so characters
@@ -2342,10 +2368,6 @@ A list of which additional features we have added, which ones we might still wan
 - **Multiplayer follow-ups**
   - Sign matchmaking announcements with the game identity key so a peer
     cannot advertise a game under another host's endpoint id.
-
-- Add a method to unhorse horsed soldiers without killing them; no-kill runs
-  are annoying with horses.
-  - Add an option for Merry Men to knock people out instead of killing them.
 
 ### Code Quality
 

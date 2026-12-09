@@ -969,12 +969,24 @@ pub(crate) fn render_selection_outlines_gpu(
             && engine
                 .tactical_selection(host.local_seat)
                 .contains(&entity_id);
-        // TODO(XAG 102): the outline colour should be player-configurable
-        // and verified at 4.5:1/3:1 against every in-game background.
-        let outline_color_565 = if is_selected_tactical && hulk_running && !is_focused {
+        // XAG 102: the player may choose the selection/hover outline colour.
+        // A choice that fails the 3:1 non-text contrast check against the
+        // shipped backgrounds is refused here and falls back to the native
+        // green, so profile data can never make an outline illegible.
+        let selected_color = host.frontend.preferences().outline_color();
+        let player_outline = if robin_engine::gameplay_config::outline_contrast_ok(selected_color) {
+            selected_color.rgb565()
+        } else {
+            tracing::warn!(
+                ?selected_color,
+                "outline colour failed contrast check; using classic"
+            );
             robin_engine::element_kinds::outline_colors::pc_default()
+        };
+        let outline_color_565 = if is_selected_tactical && hulk_running && !is_focused {
+            player_outline
         } else if is_focused || is_action_marked {
-            elem.outline_colors[OutlineColorName::Default as usize]
+            player_outline
         } else {
             elem.active_outline_color()
         };

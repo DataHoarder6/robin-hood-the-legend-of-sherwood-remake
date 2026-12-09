@@ -86,6 +86,9 @@ pub enum GameKey {
     /// Non-rebindable cooperative pause toggle (P). Host-authoritative in
     /// multiplayer; Esc/DisplayMenu stays the local modal binding.
     CoopPause,
+    /// Non-rebindable unhorse action (U). Targets the currently hovered
+    /// mounted soldier; translated to a host-authoritative player command.
+    Unhorse,
 }
 
 // The persisted key-config rows occupy the prefix before reserved/debug keys.
@@ -164,6 +167,8 @@ pub enum GameAction {
     SwitchTask,
     /// Toggle the host-authoritative cooperative pause (P).
     CoopPause,
+    /// Dismount the hovered mounted soldier without killing them (U).
+    Unhorse,
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +278,7 @@ impl InputTranslator {
         self.bindings[GameKey::DisplayMenu] = Some(Escape);
         self.bindings[GameKey::SherwoodTrading] = Some(KeyT);
         self.bindings[GameKey::CoopPause] = Some(KeyP);
+        self.bindings[GameKey::Unhorse] = Some(KeyU);
         // CapsLock already drives SwitchMaskedDisplay (masked sprite
         // edges), so the reveal key is a distinct, unused binding.
         self.bindings[GameKey::RevealHiddenCharacters] = Some(KeyO);
@@ -618,6 +624,9 @@ impl InputTranslator {
                 if key_released(keys, prev, self.key(GameKey::ToggleCloak)) {
                     actions.push(GameAction::ToggleCloak);
                 }
+                if key_released(keys, prev, self.key(GameKey::Unhorse)) {
+                    actions.push(GameAction::Unhorse);
+                }
 
                 if key_released(keys, prev, self.key(GameKey::RequestInfo)) {
                     actions.push(GameAction::DisplayInfo);
@@ -961,6 +970,25 @@ mod tests {
 
     fn keys_down(keys: &[KeyCode]) -> BTreeSet<KeyCode> {
         keys.iter().copied().collect()
+    }
+
+    #[test]
+    fn unhorse_key_emits_one_action_on_release() {
+        let mut t = make_translator();
+        assert_eq!(t.get_binding(GameKey::Unhorse), Some(KeyCode::KeyU));
+        let down = keys_down(&[KeyCode::KeyU]);
+        let none = keys_down(&[]);
+        t.prev_keys = none.clone();
+        let actions = t.translate_keyboard(&down, TranslationFlags::ALL);
+        assert!(!actions.contains(&GameAction::Unhorse));
+        let actions = t.translate_keyboard(&none, TranslationFlags::ALL);
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| **action == GameAction::Unhorse)
+                .count(),
+            1
+        );
     }
 
     #[test]

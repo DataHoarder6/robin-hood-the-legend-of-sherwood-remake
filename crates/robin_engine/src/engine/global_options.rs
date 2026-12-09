@@ -66,6 +66,12 @@ pub struct SimConfig {
     /// Opt-in animated terrain reversibility, resolved when loading the level.
     #[serde(default)]
     pub reversible_background_patches: bool,
+    /// Leave a Merry Man's lethal blow's victim alive but unconscious.
+    #[serde(default)]
+    pub knock_out_instead_of_kill: bool,
+    /// Dismount a rider instead of killing them with a lethal blow.
+    #[serde(default)]
+    pub unhorse_instead_of_kill: bool,
     /// Deterministic item rules selected by the active profile.
     #[serde(default = "ItemGameplayConfig::classic")]
     pub item_gameplay: ItemGameplayConfig,
@@ -155,6 +161,8 @@ pub enum RankedSimulationConfigField {
     ExcludeRequiredKillsFromPreservedLives,
     ReusableCloaks,
     ReversibleBackgroundPatches,
+    KnockOutInsteadOfKill,
+    UnhorseInsteadOfKill,
     ItemGameplay,
     NoiseDistractionFeedback,
     Diplomacy,
@@ -197,6 +205,8 @@ impl RankedSimulationConfigField {
                 "sim_config.exclude_required_kills_from_preserved_lives"
             }
             Self::ReversibleBackgroundPatches => "sim_config.reversible_background_patches",
+            Self::KnockOutInsteadOfKill => "sim_config.knock_out_instead_of_kill",
+            Self::UnhorseInsteadOfKill => "sim_config.unhorse_instead_of_kill",
             Self::ReusableCloaks => "sim_config.reusable_cloaks",
             Self::ItemGameplay => "sim_config.item_gameplay",
             Self::NoiseDistractionFeedback => "sim_config.noise_distraction_feedback",
@@ -413,6 +423,8 @@ profile_gameplay_projection! {
     exclude_required_kills_from_preserved_lives,
     reusable_cloaks,
     reversible_background_patches,
+    knock_out_instead_of_kill,
+    unhorse_instead_of_kill,
     item_gameplay,
     noise_distraction_feedback,
     sherwood_trading,
@@ -450,6 +462,8 @@ impl SimConfig {
             exclude_required_kills_from_preserved_lives: true,
             reusable_cloaks: true,
             reversible_background_patches: false,
+            knock_out_instead_of_kill: false,
+            unhorse_instead_of_kill: false,
             item_gameplay: ItemGameplayConfig::default(),
             noise_distraction_feedback: true,
             diplomacy: true,
@@ -509,6 +523,8 @@ impl SimConfig {
             exclude_required_kills_from_preserved_lives,
             reusable_cloaks,
             reversible_background_patches,
+            knock_out_instead_of_kill,
+            unhorse_instead_of_kill,
             item_gameplay,
             noise_distraction_feedback,
             diplomacy,
@@ -542,6 +558,8 @@ impl SimConfig {
                 expected_exclude_required_kills_from_preserved_lives,
             reusable_cloaks: expected_reusable_cloaks,
             reversible_background_patches: expected_reversible_background_patches,
+            knock_out_instead_of_kill: expected_knock_out_instead_of_kill,
+            unhorse_instead_of_kill: expected_unhorse_instead_of_kill,
             item_gameplay: expected_item_gameplay,
             noise_distraction_feedback: expected_noise_distraction_feedback,
             diplomacy: expected_diplomacy,
@@ -584,6 +602,10 @@ impl SimConfig {
                 .then_some(RankedSimulationConfigField::ExcludeRequiredKillsFromPreservedLives),
             (reversible_background_patches != expected_reversible_background_patches)
                 .then_some(RankedSimulationConfigField::ReversibleBackgroundPatches),
+            (knock_out_instead_of_kill != expected_knock_out_instead_of_kill)
+                .then_some(RankedSimulationConfigField::KnockOutInsteadOfKill),
+            (unhorse_instead_of_kill != expected_unhorse_instead_of_kill)
+                .then_some(RankedSimulationConfigField::UnhorseInsteadOfKill),
             (reusable_cloaks != expected_reusable_cloaks)
                 .then_some(RankedSimulationConfigField::ReusableCloaks),
             (item_gameplay != expected_item_gameplay)
@@ -641,6 +663,8 @@ impl SimConfig {
             exclude_required_kills_from_preserved_lives: true,
             reusable_cloaks: true,
             reversible_background_patches: false,
+            knock_out_instead_of_kill: false,
+            unhorse_instead_of_kill: false,
             item_gameplay: ItemGameplayConfig::classic(),
             noise_distraction_feedback: true,
             diplomacy: true,

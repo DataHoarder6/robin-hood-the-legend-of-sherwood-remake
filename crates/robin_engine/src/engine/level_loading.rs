@@ -4847,14 +4847,29 @@ impl EngineInner {
                     apply_sector_index: apply_sector_idx,
                     ..Default::default()
                 });
-            self.script_domains
-                .interactables
-                .patches
-                .last_mut()
-                .expect("just inserted patch")
-                .configure_background_reversal(
-                    self.control.sim_config.reversible_background_patches,
-                );
+            {
+                let enabled = self.control.sim_config.reversible_background_patches;
+                let patch = self
+                    .script_domains
+                    .interactables
+                    .patches
+                    .last_mut()
+                    .expect("just inserted patch");
+                patch.configure_background_reversal(enabled);
+                // Authored delayed triggers supply the same binding a direct
+                // target callback would have discovered at runtime. Recording
+                // it at load means a reversible patch can be replayed by its
+                // own effect without re-running the callback's mission-only
+                // messages and one-shot variables.
+                if enabled
+                    && patch.animated
+                    && !patch.definitive
+                    && let Some(trigger) = &raw.delayed_trigger
+                {
+                    patch.repeat_activation =
+                        Some((trigger.target_handle, trigger.callback.clone()));
+                }
+            }
         }
 
         // Wire door↔patch connections. In the original game

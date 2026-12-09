@@ -254,6 +254,49 @@ use crate::combat::{self, SwordAttackerContext, SwordDamageParams, SwordDefender
 use crate::element::{ActionState, Entity, EntityId, EyeStatus, Posture};
 use crate::weapons::SwordStrike;
 
+/// Which non-lethal replacement, if any, a spared lethal blow should use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NonLethalOutcome {
+    /// The shipped lethal outcome is unchanged.
+    Kill,
+    /// Dismount the rider and leave them conscious.
+    Unhorse,
+    /// Leave the victim alive but unconscious.
+    KnockOut,
+}
+
+/// Pure policy for the Merry Men non-lethal options.
+///
+/// Both switches are off for original-parity sessions, so every shipped
+/// death is preserved. A scripted/source-less hit never spares a victim, and
+/// a rider with the unhorse option on is unhorsed before the knock-out option
+/// is considered. Life points are already clamped by the caller; this only
+/// decides what the lethal cascade must not do.
+pub(super) fn nonlethal_outcome(
+    config: &crate::engine::SimConfig,
+    attacker_is_pc: bool,
+    victim_is_npc: bool,
+    victim_is_mounted: bool,
+    friendly_fire_suppressed: bool,
+    life_points_after: i16,
+) -> NonLethalOutcome {
+    if life_points_after > 0
+        || !attacker_is_pc
+        || !victim_is_npc
+        || friendly_fire_suppressed
+        || (!config.knock_out_instead_of_kill && !config.unhorse_instead_of_kill)
+    {
+        return NonLethalOutcome::Kill;
+    }
+    if config.unhorse_instead_of_kill && victim_is_mounted {
+        NonLethalOutcome::Unhorse
+    } else if config.knock_out_instead_of_kill {
+        NonLethalOutcome::KnockOut
+    } else {
+        NonLethalOutcome::Kill
+    }
+}
+
 /// Validated strike produced by [`EngineInner::sword_damage_prelude`] and
 /// read by every later phase of [`EngineInner::apply_sword_damage`].
 /// Transient per-call state, never persisted.
@@ -780,6 +823,28 @@ impl EngineInner {
         let friendly_fire_damage_suppressed =
             self.friendly_fire_damage_suppressed(attacker_id, victim_id);
 
+        // A Merry Man's non-lethal option is resolved before the mutable
+        // damage borrow so the lethal cascade below sees the spared life
+        // points. Original-parity sessions leave both flags off and are
+        // completely unaffected by this branch.
+        let nonlethal_attacker = attacker_id
+            .map(|id| {
+                self.expect_entity(id, "non-lethal sword attacker")
+                    .kind()
+                    .is_pc()
+            })
+            .unwrap_or(false);
+        let nonlethal_victim = self
+            .get_entity(victim_id)
+            .is_some_and(|entity| entity.kind().is_npc());
+        let victim_is_mounted = self
+            .get_entity(victim_id)
+            .and_then(|entity| entity.soldier_data())
+            .is_some_and(|soldier| soldier.is_mounted());
+        // `SimConfig` is Copy; take the snapshot before the mutable victim
+        // borrow so the non-lethal policy cannot alias it.
+        let sim_config = self.control.sim_config;
+
         // Apply damage (requires mutable access to human_data + life_points)
         let victim = self.expect_entity_mut(victim_id, "apply_sword_damage victim");
         let (human, lp) = victim
@@ -787,6 +852,35 @@ impl EngineInner {
             .expect("apply_sword_damage victim must be human");
 
         let (result, cutting_inflicted) = combat::receive_sword_damage(tcx.sim, human, lp, &params);
+
+        // A lethal blow the player asked to spare is clamped to one life
+        // point. Unhorsing keeps the rider conscious; knocking out sets the
+        // same concussion state the ordinary knockout cascade produces, so
+        // the existing side-effect block below still owns the whole tail.
+        let mut spared_unhorse = false;
+        let mut spared_knockout = false;
+        match nonlethal_outcome(
+            &sim_config,
+            nonlethal_attacker,
+            nonlethal_victim,
+            victim_is_mounted,
+            friendly_fire_damage_suppressed,
+            *lp,
+        ) {
+            NonLethalOutcome::Kill => {}
+            NonLethalOutcome::Unhorse => {
+                *lp = 1;
+                human.concussion_of_the_brain = 0;
+                human.unconscious = false;
+                spared_unhorse = true;
+            }
+            NonLethalOutcome::KnockOut => {
+                *lp = 1;
+                human.concussion_of_the_brain = 100;
+                human.unconscious = true;
+                spared_knockout = true;
+            }
+        }
 
         // The perk gates the life-point assignment and nothing else.  The
         // protection draws above already happened, so `result` still reports
@@ -816,6 +910,20 @@ impl EngineInner {
             .get_entity(victim_id)
             .map(get_life_points)
             .unwrap_or(raw_life_points_after);
+
+        if spared_unhorse {
+            let unhorsed = match self.world.entities.get_mut(victim_id) {
+                Some(Entity::Soldier(soldier)) => {
+                    soldier.actor.last_executed_rider_charge_order_id = None;
+                    soldier.soldier.unhorse()
+                }
+                _ => false,
+            };
+            assert!(unhorsed, "validated mounted victim vanished");
+            self.set_entity_posture(victim_id, crate::element::Posture::Upright);
+        } else if spared_knockout {
+            self.set_entity_posture(victim_id, crate::element::Posture::Lying);
+        }
 
         // Human life updates invoke death handling synchronously, before
         // Sword-damage reception returns to sword-damage translation. In
@@ -3861,6 +3969,67 @@ mod provoke_tests {
     fn exact_provoke_threshold_remains_exclusive() {
         assert!(provoke_roll_succeeds(9, 50));
         assert!(!provoke_roll_succeeds(10, 50));
+    }
+}
+
+#[cfg(test)]
+mod nonlethal_policy_tests {
+    use super::{NonLethalOutcome, nonlethal_outcome};
+    use crate::engine::SimConfig;
+
+    fn decide(config: &SimConfig, mounted: bool, lp: i16) -> NonLethalOutcome {
+        nonlethal_outcome(config, true, true, mounted, false, lp)
+    }
+
+    #[test]
+    fn parity_configuration_never_spares_a_lethal_blow() {
+        let config = SimConfig::default();
+        assert!(!config.knock_out_instead_of_kill);
+        assert!(!config.unhorse_instead_of_kill);
+        assert_eq!(decide(&config, true, 0), NonLethalOutcome::Kill);
+        assert_eq!(decide(&config, false, -20), NonLethalOutcome::Kill);
+    }
+
+    #[test]
+    fn knock_out_option_spares_only_pc_against_npc_lethal_hits() {
+        let config = SimConfig {
+            knock_out_instead_of_kill: true,
+            ..Default::default()
+        };
+        assert_eq!(decide(&config, false, 0), NonLethalOutcome::KnockOut);
+        assert_eq!(decide(&config, true, 0), NonLethalOutcome::KnockOut);
+        assert_eq!(decide(&config, false, 1), NonLethalOutcome::Kill);
+        assert_eq!(
+            nonlethal_outcome(&config, false, true, false, false, 0),
+            NonLethalOutcome::Kill,
+            "a scripted kill must stay a kill"
+        );
+        assert_eq!(
+            nonlethal_outcome(&config, true, false, false, false, 0),
+            NonLethalOutcome::Kill,
+            "a PC victim must not be knocked out by this option"
+        );
+        assert_eq!(
+            nonlethal_outcome(&config, true, true, false, true, 0),
+            NonLethalOutcome::Kill,
+            "a suppressed friendly hit did not land"
+        );
+    }
+
+    #[test]
+    fn unhorse_option_takes_precedence_for_mounted_victims() {
+        let config = SimConfig {
+            unhorse_instead_of_kill: true,
+            knock_out_instead_of_kill: true,
+            ..Default::default()
+        };
+        assert_eq!(decide(&config, true, 0), NonLethalOutcome::Unhorse);
+        assert_eq!(decide(&config, false, 0), NonLethalOutcome::KnockOut);
+        let unhorse_only = SimConfig {
+            unhorse_instead_of_kill: true,
+            ..Default::default()
+        };
+        assert_eq!(decide(&unhorse_only, false, 0), NonLethalOutcome::Kill);
     }
 }
 

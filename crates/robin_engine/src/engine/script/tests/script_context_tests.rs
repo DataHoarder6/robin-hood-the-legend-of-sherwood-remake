@@ -643,6 +643,35 @@ fn repeated_patch_target_skips_one_shot_vm_and_respects_config_and_locks() {
 }
 
 #[test]
+fn authored_delayed_patch_trigger_replays_the_patch_without_the_callback() {
+    let sim = crate::sim_rng::test_context();
+    let assets = LevelAssets::new();
+    let mut engine = EngineInner::new();
+    engine.control.sim_config.reversible_background_patches = true;
+    let mut patch = crate::patch::Patch::new();
+    patch.active = true;
+    patch.applied = true;
+    // Authored metadata would be installed by level loading; the test supplies
+    // the exact same binding to prove the delayed callback is short-circuited.
+    patch.repeat_activation = Some((42, "DelayedApplyPatchBridge".into()));
+    engine.script_domains.interactables.patches.push(patch);
+    let callback = |engine: &mut EngineInner| {
+        engine.call_script_vm_inner(
+            TickCtx::new(&sim, &assets),
+            ScriptVmKey::Target(42),
+            "DelayedApplyPatchBridge",
+            &[],
+            crate::natives::ScriptCallFrame::default(),
+            &mut Vec::new(),
+        )
+    };
+    assert_eq!(callback(&mut engine).unwrap(), 1);
+    assert!(!engine.script_domains.interactables.patches[0].applied);
+    assert_eq!(callback(&mut engine).unwrap(), 1);
+    assert!(engine.script_domains.interactables.patches[0].applied);
+}
+
+#[test]
 fn target_callback_discovers_two_patch_bindings_and_restores_them_from_save() {
     use crate::vm::{Opcode, Quad};
     let instruction = |opcode: Opcode, symbol: u16, immediate: i32| {

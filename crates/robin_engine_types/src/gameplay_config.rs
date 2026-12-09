@@ -24,6 +24,131 @@ pub const fn effective_ale_potency(authored_beer: u16, is_vip: bool, reliable_al
     }
 }
 
+/// Player-facing colour for selection/hover outlines.
+///
+/// This is a presentation-only profile choice: it never enters deterministic
+/// simulation state, saves, replays or state hashes directly. Every variant is
+/// checked against the in-game background palette by [`outline_contrast_ok`]
+/// before the renderer uses it.
+#[repr(u8)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    robin_state_hash_derive::StateHash,
+    bitcode::Encode,
+    bitcode::Decode,
+    Default,
+)]
+pub enum OutlineColor {
+    /// The shipped bright-green Merry Man outline.
+    #[default]
+    Classic = 0,
+    Amber = 1,
+    Cyan = 2,
+    Violet = 3,
+}
+
+impl OutlineColor {
+    pub const ALL: [Self; 4] = [Self::Classic, Self::Amber, Self::Cyan, Self::Violet];
+
+    /// Linear RGB565 value handed to the outline tint pipeline.
+    pub const fn rgb565(self) -> u16 {
+        let [r, g, b] = self.rgb8();
+        ((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | ((b as u16 & 0xF8) >> 3)
+    }
+
+    /// Exact 8-bit palette colour (the pre-quantisation source of `rgb565`).
+    pub const fn rgb8(self) -> [u8; 3] {
+        match self {
+            Self::Classic => [165, 255, 82],
+            Self::Amber => [255, 200, 72],
+            Self::Cyan => [96, 232, 255],
+            Self::Violet => [224, 170, 255],
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic green",
+            Self::Amber => "Amber",
+            Self::Cyan => "Cyan",
+            Self::Violet => "Violet",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Classic => Self::Amber,
+            Self::Amber => Self::Cyan,
+            Self::Cyan => Self::Violet,
+            Self::Violet => Self::Classic,
+        }
+    }
+}
+
+/// Representative in-game background colours used for outline contrast checks.
+///
+/// These are the dominant terrain/sky tones of the shipped missions. The
+/// renderer is not required to sample the frame buffer: a colour that passes
+/// against every entry remains legible wherever an outline can appear.
+pub const OUTLINE_BACKGROUND_RGB: [[u8; 3]; 4] = [
+    [24, 38, 26],  // woodland shade
+    [74, 92, 54],  // grass
+    [104, 96, 84], // stone / road
+    [56, 72, 104], // dusk sky / night
+];
+
+/// Minimum WCAG contrast ratio accepted for a non-text gameplay indicator.
+/// The 4.5:1 text threshold is reported separately in tests but is not
+/// required of every outline, which is a large, thick graphical object.
+pub const OUTLINE_MIN_CONTRAST: f32 = 3.0;
+
+fn srgb_channel_to_linear(channel: u8) -> f32 {
+    let value = f32::from(channel) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Relative luminance of an 8-bit RGB colour, per WCAG 2.1.
+pub fn relative_luminance(rgb: [u8; 3]) -> f32 {
+    let [r, g, b] = rgb;
+    0.2126 * srgb_channel_to_linear(r)
+        + 0.7152 * srgb_channel_to_linear(g)
+        + 0.0722 * srgb_channel_to_linear(b)
+}
+
+/// WCAG contrast ratio (1.0..=21.0) between two 8-bit RGB colours.
+pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let lighter = la.max(lb);
+    let darker = la.min(lb);
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+/// Lowest contrast the colour reaches against any in-game background.
+pub fn minimum_outline_contrast(color: OutlineColor) -> f32 {
+    let rgb = color.rgb8();
+    OUTLINE_BACKGROUND_RGB
+        .iter()
+        .map(|&background| contrast_ratio(rgb, background))
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// Whether a colour can be used for selection outlines without becoming
+/// indistinguishable from a shipped background.
+pub fn outline_contrast_ok(color: OutlineColor) -> bool {
+    minimum_outline_contrast(color) >= OUTLINE_MIN_CONTRAST
+}
+
 /// Independently switchable deterministic item rules.
 #[derive(
     Debug,
@@ -277,6 +402,24 @@ pub struct GameplayConfig {
     #[serde(default)]
     pub reversible_background_patches: bool,
 
+    /// When a Merry Man lands a hit that would kill a hostile human, leave
+    /// them alive but unconscious instead. Explicit story/script kills and
+    /// damage from other sources are unchanged. Off by default so original
+    /// parity sessions keep every shipped death.
+    #[serde(default)]
+    pub knock_out_instead_of_kill: bool,
+
+    /// When a hit that would kill a mounted soldier lands, dismount them and
+    /// leave them conscious instead of killing them. Off by default; this is
+    /// the no-kill-run convenience asked for in `docs/NEW_FEATURES.md`.
+    #[serde(default)]
+    pub unhorse_instead_of_kill: bool,
+
+    /// Player-selected selection/hover outline colour. Presentation-only;
+    /// validated against the in-game background palette before rendering.
+    #[serde(default)]
+    pub outline_color: OutlineColor,
+
     /// Deterministic item rebalances. Missing data preserves shipped behavior.
     #[serde(default = "ItemGameplayConfig::classic")]
     pub item_gameplay: ItemGameplayConfig,
@@ -424,6 +567,9 @@ impl Default for GameplayConfig {
             show_production_forecast: true,
             reusable_cloaks: true,
             reversible_background_patches: false,
+            knock_out_instead_of_kill: false,
+            unhorse_instead_of_kill: false,
+            outline_color: OutlineColor::Classic,
             item_gameplay: ItemGameplayConfig::default(),
             item_previews: ItemPreviewConfig::default(),
             noise_distraction_feedback: true,
@@ -474,6 +620,9 @@ impl GameplayConfig {
             show_production_forecast: true,
             reusable_cloaks: false,
             reversible_background_patches: false,
+            knock_out_instead_of_kill: false,
+            unhorse_instead_of_kill: false,
+            outline_color: OutlineColor::Classic,
             item_gameplay: ItemGameplayConfig::classic(),
             item_previews: ItemPreviewConfig::classic(),
             noise_distraction_feedback: false,
@@ -506,7 +655,10 @@ impl GameplayConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{GameplayConfig, ItemGameplayConfig, ItemPreviewConfig};
+    use super::{
+        GameplayConfig, ItemGameplayConfig, ItemPreviewConfig, OUTLINE_BACKGROUND_RGB,
+        OUTLINE_MIN_CONTRAST, OutlineColor, contrast_ratio, outline_contrast_ok,
+    };
 
     #[test]
     fn background_reversal_is_opt_in_and_persisted() {
@@ -525,6 +677,60 @@ mod tests {
             serde_json::from_str::<GameplayConfig>(&serde_json::to_string(&config).unwrap())
                 .unwrap()
                 .reversible_background_patches
+        );
+    }
+
+    #[test]
+    fn no_kill_options_are_opt_in_and_persisted() {
+        let missing: GameplayConfig = serde_json::from_str("{}").unwrap();
+        assert!(!missing.knock_out_instead_of_kill);
+        assert!(!missing.unhorse_instead_of_kill);
+        assert!(!GameplayConfig::default().knock_out_instead_of_kill);
+        assert!(!GameplayConfig::migrated().unhorse_instead_of_kill);
+        assert_eq!(missing.outline_color, OutlineColor::Classic);
+
+        let enabled = GameplayConfig {
+            knock_out_instead_of_kill: true,
+            unhorse_instead_of_kill: true,
+            outline_color: OutlineColor::Cyan,
+            ..GameplayConfig::default()
+        };
+        let round_trip: GameplayConfig =
+            serde_json::from_str(&serde_json::to_string(&enabled).unwrap()).unwrap();
+        assert!(round_trip.knock_out_instead_of_kill);
+        assert!(round_trip.unhorse_instead_of_kill);
+        assert_eq!(round_trip.outline_color, OutlineColor::Cyan);
+    }
+
+    #[test]
+    fn every_outline_preset_passes_the_in_game_contrast_check() {
+        assert!((contrast_ratio([0, 0, 0], [255, 255, 255]) - 21.0).abs() < 0.001);
+        for color in OutlineColor::ALL {
+            let ratio = super::minimum_outline_contrast(color);
+            assert!(
+                ratio >= OUTLINE_MIN_CONTRAST,
+                "{:?} only reached {ratio:.2}:1 against {:?}",
+                color,
+                OUTLINE_BACKGROUND_RGB
+            );
+            assert!(outline_contrast_ok(color), "{:?} was rejected", color);
+        }
+        // A dim outline on a bright background is genuinely unreadable; the
+        // check must reject it rather than accepting every choice blindly.
+        assert!(contrast_ratio([80, 80, 80], [100, 100, 100]) < OUTLINE_MIN_CONTRAST);
+    }
+
+    #[test]
+    fn outline_palette_cycles_without_skipping_a_choice() {
+        let mut color = OutlineColor::Classic;
+        for expected in OutlineColor::ALL {
+            assert_eq!(color, expected);
+            color = color.next();
+        }
+        assert_eq!(color, OutlineColor::Classic);
+        assert_eq!(
+            OutlineColor::Amber.rgb565(),
+            ((255 & 0xF8) << 8) | ((200 & 0xFC) << 3) | ((72 & 0xF8) >> 3)
         );
     }
 

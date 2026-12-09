@@ -109,6 +109,7 @@ pub struct FrontendPreferences {
     quick_action_cursor_pulse: bool,
     diplomacy_visuals: bool,
     show_teammate_cursors: bool,
+    outline_color: robin_engine::gameplay_config::OutlineColor,
     gameplay_config: robin_engine::gameplay_config::GameplayConfig,
 }
 
@@ -139,6 +140,7 @@ impl FrontendPreferences {
             quick_action_cursor_pulse: graphics.quick_action_cursor_pulse,
             diplomacy_visuals: graphics.diplomacy_visuals,
             show_teammate_cursors: multiplayer.show_teammate_cursors,
+            outline_color: gameplay.outline_color,
             gameplay_config: gameplay,
         }
     }
@@ -183,6 +185,11 @@ impl FrontendPreferences {
     }
     pub fn show_teammate_cursors(&self) -> bool {
         self.show_teammate_cursors
+    }
+    /// Player-selected outline colour, copied from the profile at menu apply
+    /// time. Presentation-only: it never reaches deterministic engine state.
+    pub fn outline_color(&self) -> robin_engine::gameplay_config::OutlineColor {
+        self.outline_color
     }
 }
 
@@ -606,6 +613,24 @@ impl HostFrontend {
     pub fn preferences(&self) -> &FrontendPreferences {
         &self.preferences
     }
+
+    /// Resolve the unhorse action against this frontend's hovered target.
+    ///
+    /// The frontend owns the hover sample but never mutates simulation state;
+    /// the caller feeds the returned command through normal admission, so
+    /// replay and multiplayer see exactly the same command.
+    pub fn unhorse_command(
+        &self,
+        engine: &engine_api::Engine,
+    ) -> Option<engine_player_command::PlayerCommand> {
+        let target = self.input.feedback.focused_entity_id?;
+        let mounted = engine
+            .get_entity(target)
+            .and_then(|entity| entity.soldier_data())
+            .is_some_and(|soldier| soldier.is_mounted());
+        mounted.then_some(engine_player_command::PlayerCommand::Unhorse { target })
+    }
+
     pub fn diagnostics(&self) -> &crate::frontend_diagnostics::FrontendDiagnostics {
         &self.diagnostics
     }

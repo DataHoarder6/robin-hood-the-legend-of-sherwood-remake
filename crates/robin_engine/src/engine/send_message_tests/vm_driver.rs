@@ -124,6 +124,42 @@ fn reversible_patch_target_keeps_clickable_visual_through_queued_spent_animation
     }
 }
 
+#[test]
+fn delayed_patch_trigger_metadata_reproduces_only_the_patch_effect() {
+    let sim = crate::sim_rng::test_context();
+    let assets = LevelAssets::new();
+    let trigger = crate::level_data::DelayedPatchTrigger {
+        target_handle: 77,
+        callback: "DelayedApplyPatchBridge".into(),
+        delay_frames: 25,
+    };
+    let mut engine = EngineInner::new();
+    engine.control.sim_config.reversible_background_patches = true;
+    let mut patch = crate::patch::Patch::new();
+    patch.active = true;
+    patch.applied = true;
+    patch.repeat_activation = Some((trigger.target_handle, trigger.callback.clone()));
+    engine.script_domains.interactables.patches.push(patch);
+
+    // No mission VM is installed: completing twice without an error proves the
+    // callback's one-shot script body was never replayed.
+    for expected in [false, true] {
+        let result = engine.call_script_vm_inner(
+            TickCtx::new(&sim, &assets),
+            ScriptVmKey::Target(trigger.target_handle),
+            &trigger.callback,
+            &[],
+            crate::natives::ScriptCallFrame::default(),
+            &mut Vec::new(),
+        );
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(
+            engine.script_domains.interactables.patches[0].applied,
+            expected
+        );
+    }
+}
+
 fn animated_bonus(object_type: crate::element::ObjectType, active: bool) -> Entity {
     Entity::Bonus(crate::element::ElementBonus {
         element: {
