@@ -622,7 +622,7 @@ pub(crate) fn encode_profile_archive(manager: &PlayerProfileManager) -> std::io:
     let serialized = serde_json::to_string(&ProfileArchiveEnvelope {
         schema_version: PROFILE_ARCHIVE_SCHEMA_VERSION,
         sha256,
-        manager: std::borrow::Cow::Borrowed(manager_raw),
+        manager: std::borrow::Cow::Borrowed(&*manager_raw),
     })
     .map_err(|error| std::io::Error::other(ProfileArchiveError::Malformed(error)))?;
     if serialized.len() > crate::persistence_input::PROFILE_ARCHIVE_BYTES {
