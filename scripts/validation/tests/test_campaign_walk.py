@@ -1897,6 +1897,74 @@ class ReplicatedInputSkewTest(unittest.TestCase):
                          ("script_win_leave", "/command", "QuitMissionRequested"))
 
 
+class DeadSeatWaitTest(unittest.TestCase):
+    """A wait for another seat's cursor must name a seat that is gone.
+
+    A supervised display that expired under a long row took both games with
+    it, and the leave wait then spent its whole barrier deadline: `cursors_aligned`
+    only ever sees live peers, so a dead seat can never satisfy it.
+    """
+
+    def driver(self, host_alive=True, guest_alive=True):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        run.latest = {
+            0: {"frame": 0, "multiplayer": {"admission": "waiting_for_start"}},
+            1: {"frame": 0, "multiplayer": {"admission": "running"}},
+        }
+        run.peers = [
+            types.SimpleNamespace(seat=0, name="host", alive=lambda: host_alive,
+                                  exit_status=lambda: 1),
+            types.SimpleNamespace(seat=1, name="peer1", alive=lambda: guest_alive,
+                                  exit_status=lambda: 1),
+        ]
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.post = mock.Mock()
+        run.poll = mock.Mock()
+        return run
+
+    def assert_names_dead_seat(self, run, wait, seat):
+        with mock.patch.object(suite.time, "sleep"):
+            with self.assertRaises(suite.ScenarioDeadline) as caught:
+                wait()
+        message = str(caught.exception)
+        self.assertIn(seat, message)
+        self.assertIn("exited with status 1", message)
+        self.assertEqual(run.poll.call_count, 0,
+                         "a dead seat is named before another sample is read")
+
+    def test_a_leave_confirmation_names_a_dead_guest(self):
+        run = self.driver(guest_alive=False)
+        self.assert_names_dead_seat(
+            run, lambda: run.confirm_win_leave(run.peers[0], "walk_result_leave"), "peer1")
+        run.post.assert_not_called()
+
+    def test_a_leave_confirmation_names_a_dead_host(self):
+        run = self.driver(host_alive=False)
+        self.assert_names_dead_seat(
+            run, lambda: run.confirm_win_leave(run.peers[0], "walk_result_leave"), "host")
+        run.post.assert_not_called()
+
+    def test_a_cursor_wait_names_a_dead_seat(self):
+        run = self.driver(guest_alive=False)
+        self.assert_names_dead_seat(
+            run, lambda: run.wait_for_cursors("commit campaign choice 10"), "peer1")
+
+
+class SupervisionBudgetTest(unittest.TestCase):
+    """A supervised child's TTL is a backstop, never the row's own end."""
+
+    def test_every_supervised_child_outlives_the_row(self):
+        for budget in (600, 1800, 3600):
+            expanded = {"budget_s": budget}
+            self.assertEqual(suite.row_budget_s(expanded), budget)
+            self.assertEqual(suite.supervised_budget_s(expanded),
+                             budget + suite.SUPERVISION_MARGIN_S)
+            self.assertGreater(suite.supervised_budget_s(expanded), budget)
+
+    def test_the_default_row_budget_applies_when_the_row_names_none(self):
+        self.assertEqual(suite.row_budget_s({}), suite.DEFAULT_BUDGET_S)
+
+
 class SherwoodChoiceDeploymentTest(unittest.TestCase):
     """D29: committing a Sherwood choice must deploy the chosen mission."""
 

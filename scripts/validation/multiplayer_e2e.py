@@ -133,7 +133,22 @@ HQ_DISMISSAL_BUDGET = 4
 # map input and the row stops dismissing.
 HQ_DISMISSAL_BUDGET = 4
 DEFAULT_BUDGET_S = 600
+# Every supervised child runs in a transient unit whose RuntimeMaxSec is a
+# backstop for a dead driver, never the way a scenario ends. It therefore sits
+# one margin above the row's own budget: a shorter child budget (the display's
+# old fixed 1800 s against H39's 3600 s) ends a healthy row early.
+SUPERVISION_MARGIN_S = 30
 BOOT_S = 120
+
+
+def row_budget_s(expanded):
+    """The scenario's own budget, the one the driver's alarm enforces."""
+    return int(expanded.get("budget_s", DEFAULT_BUDGET_S))
+
+
+def supervised_budget_s(expanded):
+    """The backstop TTL for a unit started on this scenario's behalf."""
+    return row_budget_s(expanded) + SUPERVISION_MARGIN_S
 
 # The host publishes the game's Sherwood index on `/state.campaign`; every walk
 # decision reads that key. This constant is only the fallback for a legacy state
@@ -1499,8 +1514,11 @@ class Peer:
         self.seat = spec["seat"]
         self.role = spec["role"]
         # One X server per peer: a window is how a seat presses a key, and two
-        # windows on one display cannot say whose key it was.
-        self.xvfb, self.display = start_display(scenario.run, scenario.id)
+        # windows on one display cannot say whose key it was. Its unit TTL is
+        # the scenario's backstop: the display must outlive the row, not end it
+        # halfway through.
+        self.xvfb, self.display = start_display(
+            scenario.run, scenario.id, supervised_budget_s(scenario.expanded))
         self.start = spec.get("start", "launch")
         self.name = name
         self.scenario = scenario
@@ -1564,7 +1582,7 @@ class Peer:
         # new session. The transient unit is the real owner: its TTL bounds the
         # host even when nobody remains to call `signal()` or the run's finally.
         unit = supervised.unit_name(f"{self.scenario.id}-{self.name}-{self.launches}")
-        budget = int(self.scenario.expanded.get("budget_s", DEFAULT_BUDGET_S)) + 30
+        budget = supervised_budget_s(self.scenario.expanded)
         wrapped = supervised.command(argv, unit=unit, budget_s=budget, env=env)
         with self.log.open("a") as handle:
             self.process = subprocess.Popen(wrapped, cwd=self.cwd, env=env,
@@ -2023,6 +2041,21 @@ class ScenarioRun:
             return False
         return max(frames) - min(frames) <= max_skew
 
+    def require_live(self, description):
+        """Fail now when a seat this wait needs has exited.
+
+        A wait reads the frame cursor from every seat. A dead peer publishes no
+        further sample, so the wait can only end at its deadline; naming the
+        exited seat and its status keeps that deadline for a seat that is alive
+        but stuck. Faults are not dispatched inside these waits, so a seat that
+        is gone here will not come back on its own.
+        """
+        for peer in self.peers:
+            if not peer.alive():
+                raise ScenarioDeadline(
+                    f"{peer.name} (seat {peer.seat}) exited with status "
+                    f"{peer.exit_status()} while waiting to {description}")
+
     def wait_for_cursors(self, description):
         """Poll until both live seats publish the same frame cursor.
 
@@ -2037,13 +2070,15 @@ class ScenarioRun:
         """
         deadline = time.monotonic() + BARRIER_DEADLINE_S
         while time.monotonic() < deadline:
+            self.require_live(description)
             if self.cursors_aligned():
                 return
             self.poll()
             time.sleep(0.1)
         frames = ", ".join(
-            f"seat {peer.seat}={(self.latest.get(peer.seat) or {}).get('frame')}"
-            for peer in self.peers if peer.alive())
+            f"seat {peer.seat} ({peer.name}) "
+            f"frame={(self.latest.get(peer.seat) or {}).get('frame')}"
+            for peer in self.peers)
         raise ScenarioDeadline(
             f"frame cursors stayed apart while waiting to {description}: {frames}")
 
@@ -2150,6 +2185,7 @@ class ScenarioRun:
         start = (self.latest.get(peer.seat) or {}).get("frame")
         deadline = time.monotonic() + BARRIER_DEADLINE_S
         while time.monotonic() < deadline:
+            self.require_live("confirm the leave after the win prompt")
             self.poll()
             frame = (self.latest.get(peer.seat) or {}).get("frame")
             # The leave is replicated: a predicting client that receives it
@@ -2162,9 +2198,15 @@ class ScenarioRun:
                 break
             time.sleep(0.1)
         else:
+            observed = ", ".join(
+                f"seat {other.seat} ({other.name}) "
+                f"frame={(self.latest.get(other.seat) or {}).get('frame')} "
+                f"admission={((self.latest.get(other.seat) or {}).get('multiplayer') or {}).get('admission')}"
+                for other in self.peers)
             raise ScenarioDeadline(
-                f"{peer.name}: the frame did not advance after the win prompt, "
-                "or the seats' cursors did not align for the leave confirmation")
+                f"{peer.name}: the frame did not advance after the win prompt "
+                f"(start frame {start}), or the seats' cursors did not align for "
+                f"the leave confirmation: {observed}")
         self.post(peer, name, "/command", "QuitMissionRequested",
                   "player leave confirmation")
 
@@ -3288,7 +3330,7 @@ def display_lock_path():
     return Path(tempfile.gettempdir()) / "robin-xvfb-display.lock"
 
 
-def start_display(run, scope):
+def start_display(run, scope, budget_s):
     # Xvfb used to publish its display over an inherited `-displayfd` pipe. A
     # systemd service cannot inherit that pipe, so allocate a display number
     # under a lock and wait for its socket instead. The reservation is only
@@ -3313,7 +3355,7 @@ def start_display(run, scope):
         env = os.environ.copy()
         argv = supervised.command(
             ["Xvfb", display, "-screen", "0", "1280x1024x24", "-nolisten", "tcp", "-ac"],
-            unit=unit, budget_s=1800, env=env,
+            unit=unit, budget_s=budget_s, env=env,
         )
         with (run / "xvfb.log").open("w") as log:
             xvfb = subprocess.Popen(argv, cwd=run, env=env, start_new_session=True,
@@ -3372,7 +3414,7 @@ def run_scenario(identifier, expanded, options, evidence):
         signal.signal(signal.SIGINT, interrupted)
         signal.signal(signal.SIGTERM, interrupted)
         signal.signal(signal.SIGALRM, interrupted)
-        signal.alarm(int(expanded.get("budget_s", DEFAULT_BUDGET_S)))
+        signal.alarm(row_budget_s(expanded))
         verify_client(options.binary, {"binary_sha256": summary["binary_sha256"]})
         scenario.start()
         results, failures = scenario.judge()
