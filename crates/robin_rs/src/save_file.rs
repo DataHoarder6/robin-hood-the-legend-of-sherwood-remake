@@ -592,7 +592,7 @@ impl SaveFormatVersion {
                 return Ok(version);
             }
             match version.next() {
-                Some(next) => version = next,
+                Some((next, _)) => version = next,
                 None => break,
             }
         }
@@ -608,9 +608,14 @@ impl SaveFormatVersion {
         Self::from_u32(raw).is_ok()
     }
 
-    fn next(self) -> Option<Self> {
+    /// The next version and the migration that produces it.
+    ///
+    /// A version step and its migration are one value, so a new variant cannot
+    /// be added without a migration: `migrate_to_current` has no placeholder
+    /// arm to leave behind.
+    fn next(self) -> Option<(Self, SaveMigration)> {
         match self {
-            Self::V96 => Some(Self::V97),
+            Self::V96 => Some((Self::V97, migrate_96_to_97)),
             Self::V97 => None,
         }
     }
@@ -903,24 +908,23 @@ const COOP_RULE_POINTERS: &[(&str, bool)] = &[
     ),
 ];
 
+/// One migration step: decode `save` from the version before the target into
+/// the target's schema.
+type SaveMigration = fn(&serde_json::Value, &mut GameSaveFile) -> Result<()>;
+
 /// Decode `save` from `from` into the current schema.
 ///
-/// Every version has exactly one arm, so adding a [`SaveFormatVersion`]
-/// variant is a compile error until its migration exists.
+/// The chain carries each step's migration (`SaveFormatVersion::next`), so
+/// adding a version without its migration does not compile.
 fn migrate_to_current(
     document: &serde_json::Value,
     save: &mut GameSaveFile,
     from: SaveFormatVersion,
 ) -> Result<()> {
     let mut version = from;
-    while version != SaveFormatVersion::CURRENT {
-        match version {
-            SaveFormatVersion::V96 => migrate_96_to_97(document, save)?,
-            SaveFormatVersion::V97 => unreachable!("the loop stops at the current version"),
-        }
-        version = version
-            .next()
-            .expect("a non-current version has a successor");
+    while let Some((next, migration)) = version.next() {
+        migration(document, save)?;
+        version = next;
     }
     Ok(())
 }
@@ -936,7 +940,7 @@ fn migrate_to_current(
 /// back as an explicit all-zero team, which is the same v96 behaviour and is
 /// therefore accepted. A future bump that makes a v96 field required needs a
 /// real migration arm here.
-fn migrate_96_to_97(document: &serde_json::Value, save: &GameSaveFile) -> Result<()> {
+fn migrate_96_to_97(document: &serde_json::Value, save: &mut GameSaveFile) -> Result<()> {
     use robin_engine::coop::{CoopRules, MAX_PLAYERS};
 
     for &(pointer, required) in COOP_RULE_POINTERS {
@@ -1595,14 +1599,29 @@ mod tests {
         );
     }
 
-    /// A version-96 document: a current capture with every field added after
-    /// v96 removed and the version label set to 96.
+    /// The `CoopRules` field set serialized at v96, from
+    /// `git show c64fe2e5a:crates/robin_engine/src/coop.rs`:
+    /// `team` is the v97 addition and `campaign` the v99 one. A new field must
+    /// update this list, the migration and the strip below.
+    const V96_COOP_FIELDS: &[&str] = &[
+        "assignments",
+        "control",
+        "duplicate_choices",
+        "enemy_health_per_duplicate",
+        "players",
+    ];
+
+    /// A version-96 document: a current capture with the post-v96 fields this
+    /// test knows about removed and the version label set to 96.
     ///
-    /// The repository has no committed historical v96 capture, so this is
-    /// synthesized; it is exactly the field set the current graph decodes with
-    /// defaults for a v96 save, which is what `migrate_96_to_97` asserts.
+    /// The strip list is derived from the v96 source (`c64fe2e5a`): every name
+    /// removed here is absent there, and `V96_COOP_FIELDS` pins what a v96
+    /// `CoopRules` did serialize. This is not a genuine v96 capture - producing
+    /// one requires building the v96 commit - and it deliberately keeps other
+    /// post-v96 defaulted fields, which the current graph reads through
+    /// `#[serde(default)]`.
     fn version_96_document(save: GameSaveFile) -> serde_json::Value {
-        fn strip_additions(value: &mut serde_json::Value) {
+        fn strip_post_v96_additions(value: &mut serde_json::Value) {
             match value {
                 serde_json::Value::Object(map) => {
                     map.remove("prevent_victory_in_combat");
@@ -1617,19 +1636,19 @@ mod tests {
                         coop.remove("team");
                     }
                     for child in map.values_mut() {
-                        strip_additions(child);
+                        strip_post_v96_additions(child);
                     }
                 }
                 serde_json::Value::Array(values) => {
                     for child in values {
-                        strip_additions(child);
+                        strip_post_v96_additions(child);
                     }
                 }
                 _ => {}
             }
         }
         let mut document = serde_json::to_value(save).unwrap();
-        strip_additions(&mut document);
+        strip_post_v96_additions(&mut document);
         document["header"]["version"] = serde_json::json!(96);
         document
     }
@@ -1664,7 +1683,7 @@ mod tests {
     #[test]
     fn migration_chain_is_contiguous() {
         let mut chain = vec![SaveFormatVersion::MIN_SUPPORTED];
-        while let Some(next) = chain.last().copied().unwrap().next() {
+        while let Some((next, _)) = chain.last().copied().unwrap().next() {
             chain.push(next);
         }
         assert_eq!(chain.first(), Some(&SaveFormatVersion::MIN_SUPPORTED));
@@ -1730,7 +1749,7 @@ mod tests {
     }
 
     #[test]
-    fn version_96_fixture_carries_no_team_field() {
+    fn version_96_fixture_coop_owners_match_the_v96_source() {
         let (engine, _) = fresh_engine();
         let host = Host::scratch(800.0, 600.0);
         let document = version_96_document(GameSaveFile::capture(
@@ -1739,6 +1758,9 @@ mod tests {
             7,
             "v96 fixture".into(),
         ));
+        // Every serialized `SimConfig` in the v96 save graph
+        // (`c64fe2e5a`): the two control configs are mandatory, the campaign
+        // restart image and its pre-mission snapshot are optional.
         for pointer in [
             "/engine/control/sim_config/coop",
             "/engine/control/mission_start_sim_config/coop",
@@ -1747,7 +1769,8 @@ mod tests {
                 .pointer(pointer)
                 .and_then(|owner| owner.as_object())
                 .unwrap_or_else(|| panic!("v96 fixture must carry {pointer}"));
-            assert!(!owner.contains_key("team"), "{pointer}");
+            let fields = owner.keys().map(String::as_str).collect::<Vec<_>>();
+            assert_eq!(fields.as_slice(), V96_COOP_FIELDS, "{pointer}");
         }
         for pointer in [
             "/engine/mission_domain/campaign/pre_mission_sim_config/coop",
@@ -1755,12 +1778,21 @@ mod tests {
         ] {
             match document.pointer(pointer) {
                 None | Some(serde_json::Value::Null) => {}
-                Some(owner) => assert!(
-                    !owner.as_object().expect(pointer).contains_key("team"),
-                    "{pointer}"
-                ),
+                Some(owner) => {
+                    let fields = owner
+                        .as_object()
+                        .expect(pointer)
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>();
+                    assert_eq!(fields.as_slice(), V96_COOP_FIELDS, "{pointer}");
+                }
             }
         }
+        assert!(
+            document.pointer("/header/cooperative_campaign").is_none(),
+            "v96 has no cooperative campaign header"
+        );
     }
 
     #[test]
