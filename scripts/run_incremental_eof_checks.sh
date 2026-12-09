@@ -5,8 +5,7 @@ set -euo pipefail
 # shellcheck source=scripts/lib/parity_common.sh
 source "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/lib/parity_common.sh"
 
-# Incrementally attest exact EOF for completed native recordings while capture
-# is still active.  This is deliberately separate from final corpus validation:
+# This is deliberately separate from final corpus validation:
 # it never freezes a corpus-wide manifest. It takes the shared outer/native
 # locks only by nonblocking admission and holds them for its single attempt, so
 # a production phase transition can trigger the watchdog instead of queueing

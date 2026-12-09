@@ -5,8 +5,7 @@ set -euo pipefail
 # shellcheck source=scripts/lib/parity_common.sh
 source "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/lib/parity_common.sh"
 
-# Atomically rewrite one immutable snapshot of native parity traces with the
-# block geometry compiled into an authenticated runner.  The runner itself
+# The runner itself
 # owns the hard-link/binding recovery protocol and proves semantic equality
 # before publishing each replacement.  This driver adds frozen membership,
 # durable per-artifact attempts, bounded concurrency, and completion evidence.

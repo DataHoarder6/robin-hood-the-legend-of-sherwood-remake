@@ -2,8 +2,7 @@
 # Run one corpus-wide operation under an authoritative SQLite lease.
 set -euo pipefail
 
-# Run one corpus-wide operation under an authoritative SQLite lease.  The
-# wrapped command is responsible for its own artifact-level crash recovery;
+# The wrapped command is responsible for its own artifact-level crash recovery;
 # this supervisor only keeps the corpus lease truthful and terminal.
 
 if (( $# < 10 )) || [[ "$9" != -- ]]; then

@@ -6,7 +6,6 @@ set -euo pipefail
 source "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/lib/parity_common.sh"
 result_validator="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/parity_result.py"
 
-# Claim and attest independent replay records against one SQLite authority.
 # Local mode reaches that authority through SSH and stages only the claimed
 # native artifact. Remote mode reads the authoritative artifact in place.
 

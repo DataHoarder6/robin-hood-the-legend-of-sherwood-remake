@@ -5,8 +5,7 @@ set -euo pipefail
 # shellcheck source=scripts/lib/parity_common.sh
 source "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/lib/parity_common.sh"
 
-# Normalize one drained parity corpus to native bitcode with durable per-trace
-# evidence. For production, PINNED_RUNNER_OR_BUNDLE is an immutable bundle
+# For production, PINNED_RUNNER_OR_BUNDLE is an immutable bundle
 # directory and TRUST_SHA256 is RUNNER_BUNDLE_SHA256_V1:
 #   sha256("schema16-runner-bundle-v1\n" +
 #          "SHA256SUMS=<sha256(SHA256SUMS)>\n" +

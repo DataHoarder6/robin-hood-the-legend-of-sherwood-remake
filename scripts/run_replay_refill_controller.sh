@@ -2,8 +2,7 @@
 # Keep a digest-bound distributed replay pool supplied as conversion publishes new native artifacts.
 set -euo pipefail
 
-# Keep a digest-bound distributed replay pool supplied as conversion publishes
-# new native artifacts.  SQLite work keys and renewable claims prevent duplicate
+# SQLite work keys and renewable claims prevent duplicate
 # execution across this controller and any independent workers.
 
 if (( $# != 8 )); then

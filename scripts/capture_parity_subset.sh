@@ -2,8 +2,7 @@
 # Re-record a chosen subset of parity replays with an explicit input seed per replay.
 set -euo pipefail
 
-# Re-record a chosen subset of parity replays with an explicit input seed per
-# replay, instead of re-deriving seeds from a base like
+# Re-record a chosen subset of parity replays instead of re-deriving seeds from a base like
 # the original-game capture helper does. Corpora that were
 # filled in across several shard runs used different PARITY_INPUT_SEED_BASE
 # values, so the only way to reproduce an existing trace is to read the seed
