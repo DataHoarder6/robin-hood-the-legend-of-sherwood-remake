@@ -13,6 +13,7 @@ use crate::save_file::{GameSaveFile, SaveProvenance, Thumbnail};
 pub(crate) use crate::savegame::autosave_store::payload_exists;
 use crate::savegame::autosave_store::*;
 pub use crate::savegame::autosave_store::{AUTOSAVE_SLOT_COUNT, AutosaveManifest};
+use crate::savegame::cache::CacheRead;
 use crate::savegame::{SaveGame, SaveGameManager};
 use anyhow::{Context, Result, bail};
 use robin_engine::engine::Engine;
@@ -340,6 +341,7 @@ impl AutosaveCoordinator {
         thumbnail: Option<Thumbnail>,
         reason: AutosaveReason,
     ) -> Result<()> {
+        manager.require_writable()?;
         let (job, planned) = self.prepare_job(manager, request, thumbnail, reason)?;
         self.writer.submit(job)?;
         self.schedule
@@ -454,6 +456,9 @@ fn metadata_from_payload(
     if !metadata.is_autosave() {
         bail!("generated autosave filename was not classified as an autosave");
     }
+    // Manifest admission is identity-only so a rebuilt cache can be admitted;
+    // a live capture still has to carry its complete display summary.
+    metadata.validate_published_metadata()?;
     Ok(metadata)
 }
 
@@ -464,9 +469,14 @@ fn write_job(job: &AutosaveJob) -> Result<AutosaveCompletion> {
         reason = ?job.reason,
         "Writing autosave"
     );
-    let existing_manifest =
-        load_manifest(&job.save_directory)?.unwrap_or_else(|| job.manifest_seed.clone());
-    existing_manifest.validate()?;
+    let existing_manifest = match load_manifest(&job.save_directory)? {
+        CacheRead::Loaded(manifest) => manifest,
+        CacheRead::Missing => job.manifest_seed.clone(),
+        CacheRead::Invalid { problem, .. } => {
+            bail!("autosave manifest is unusable ({problem}); reopen the save store before writing")
+        }
+    };
+    existing_manifest.validate_identity()?;
     garbage_collect_orphans(&job.save_directory, &existing_manifest)?;
     let manifest = commit_generation(
         existing_manifest,
@@ -816,10 +826,10 @@ mod tests {
             saves: vec![save],
         };
         persist_manifest(directory.path().to_str().unwrap(), &manifest).unwrap();
-        assert_eq!(
-            load_manifest(directory.path().to_str().unwrap()).unwrap(),
-            Some(manifest)
-        );
+        match load_manifest(directory.path().to_str().unwrap()).unwrap() {
+            CacheRead::Loaded(loaded) => assert_eq!(loaded, manifest),
+            _ => panic!("published autosave manifest must load"),
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -870,9 +880,10 @@ mod tests {
             } if committed == filename
         ));
 
-        let manifest = load_manifest(&save_directory)
-            .unwrap()
-            .expect("published autosave manifest");
+        let manifest = match load_manifest(&save_directory).unwrap() {
+            CacheRead::Loaded(manifest) => manifest,
+            _ => panic!("published autosave manifest must load"),
+        };
         assert_eq!(manifest.saves.len(), 1);
         assert_eq!(manifest.saves[0].filename, filename);
         let restored =

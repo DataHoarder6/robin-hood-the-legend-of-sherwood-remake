@@ -125,6 +125,7 @@ impl SaveGameManager {
     }
 
     pub fn remove(&mut self, index: usize) -> Result<()> {
+        self.require_writable()?;
         self.finish_background()?;
         let slot = self
             .catalog
@@ -275,6 +276,8 @@ impl SaveGameManager {
     /// as ExQuickSave.
     ///
     pub fn copy_files(&mut self, src: usize, dst: usize) -> Result<(), String> {
+        self.require_writable()
+            .map_err(|error| format!("{error:#}"))?;
         self.finish_background()
             .map_err(|error| format!("{error:#}"))?;
         self.ensure_no_pending_delete()

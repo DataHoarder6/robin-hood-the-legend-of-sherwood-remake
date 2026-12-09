@@ -29,7 +29,10 @@ impl Default for AutosaveManifest {
 }
 
 impl AutosaveManifest {
-    pub(crate) fn validate(&self) -> Result<()> {
+    /// Admission checks that a rebuilt manifest can satisfy from payload
+    /// headers alone. The display summary is not part of the manifest's
+    /// authority; producers that hold the payload validate it strictly.
+    pub(crate) fn validate_identity(&self) -> Result<()> {
         if self.version != AUTOSAVE_MANIFEST_VERSION {
             bail!(
                 "unsupported autosave manifest version: expected {}, got {}",
@@ -45,7 +48,7 @@ impl AutosaveManifest {
         }
         let mut filenames = std::collections::BTreeSet::new();
         for save in &self.saves {
-            save.validate_published_metadata()?;
+            save.validate_identity()?;
             if !crate::savegame::is_generated_autosave_filename(&save.filename) {
                 bail!(
                     "autosave manifest contains non-autosave filename {:?}",
@@ -60,6 +63,35 @@ impl AutosaveManifest {
             }
         }
         Ok(())
+    }
+}
+
+/// Payloads a manifest rebuild could and could not decode. Callers decide
+/// whether a partial manifest may be used: read-only may, a durable
+/// replacement may not (orphan collection must never delete a skipped save).
+pub(crate) struct AutosaveScan {
+    pub(crate) manifest: AutosaveManifest,
+    pub(crate) skipped: Vec<(String, String)>,
+}
+
+impl AutosaveScan {
+    pub(crate) fn new(mut saves: Vec<SaveGame>, skipped: Vec<(String, String)>) -> Self {
+        // The manifest is oldest-first: `staged_manifest` appends a new
+        // generation and evicts from the front. Keep the newest slots in that
+        // same order so a rebuilt manifest composes with later commits.
+        saves.sort_by(|left, right| {
+            (left.timestamp.parse::<u64>().ok(), left.filename.as_str())
+                .cmp(&(right.timestamp.parse::<u64>().ok(), right.filename.as_str()))
+        });
+        let excess = saves.len().saturating_sub(AUTOSAVE_SLOT_COUNT);
+        saves = saves.split_off(excess);
+        Self {
+            manifest: AutosaveManifest {
+                version: AUTOSAVE_MANIFEST_VERSION,
+                saves,
+            },
+            skipped,
+        }
     }
 }
 
@@ -97,7 +129,7 @@ pub(crate) fn commit_generation(
     mut cleanup_generation: impl FnMut(&str) -> Result<()>,
 ) -> Result<AutosaveManifest> {
     let (manifest, evicted_filenames) = staged_manifest(existing, metadata);
-    manifest.validate()?;
+    manifest.validate_identity()?;
     write_payload().context("committing autosave payload before manifest publication")?;
     publish_manifest(&manifest).context("publishing autosave manifest after payload commit")?;
     for filename in evicted_filenames {

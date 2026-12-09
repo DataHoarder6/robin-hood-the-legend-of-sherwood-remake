@@ -6,7 +6,7 @@
 //!
 //!   `<save_dir>/<filename>.json`  → full payload ([`save_file::GameSaveFile`])
 //!   `<save_dir>/<filename>_thumb.png` → thumbnail
-//!   `<save_dir>/saves.json`       → slot index / metadata
+//!   `<save_dir>/saves.json`       → rebuildable slot metadata cache
 //!
 //! Special slot filenames (Continue/QuickSave/Restart/Sherwood) are
 //! defined in [`save_file::special_slots`]. Browser Restart is an in-memory
@@ -32,6 +32,7 @@ use crate::save_file::{
 
 pub(crate) mod autosave_store;
 mod background;
+pub(crate) mod cache;
 mod catalog;
 mod index;
 mod load;
@@ -219,6 +220,32 @@ impl SaveGame {
         }
     }
 
+    /// Metadata derivable from one payload header alone, for an index rebuild.
+    ///
+    /// The campaign summary is not in the header; it stays `None` until the
+    /// slot is written again with a live engine and profile table. The label
+    /// falls back to the mission name because autosaves carry no display text.
+    pub(crate) fn from_header(filename: &str, header: &SaveHeader) -> Result<Self> {
+        let mut save = SaveGame::new(
+            filename.to_owned(),
+            if header.display_text.trim().is_empty() {
+                header.provenance.mission_name.clone()
+            } else {
+                header.display_text.clone()
+            },
+            header.mission_id,
+        );
+        save.version = header.version;
+        save.timestamp = header.timestamp_unix.to_string();
+        save.multiplayer_diagnostic = header.multiplayer_diagnostic;
+        save.cooperative_campaign = header.cooperative_campaign;
+        save.mission_name = header.provenance.mission_name.clone();
+        save.player_profile_id = Some(header.provenance.player_profile_id);
+        save.player_name = header.provenance.player_name.clone();
+        save.validate_identity()?;
+        Ok(save)
+    }
+
     pub fn is_special(&self) -> bool {
         self.special.is_some() || self.is_autosave()
     }
@@ -289,7 +316,9 @@ impl SaveGame {
         self.campaign_progress = Some(campaign.get_progression(profiles));
     }
 
-    pub(crate) fn validate_published_metadata(&self) -> Result<()> {
+    /// Filename/special agreement plus every field that loading and resuming
+    /// trust. A rebuilt cache entry satisfies this from its payload header.
+    pub(crate) fn validate_identity(&self) -> Result<()> {
         SlotName::validate(&self.filename).map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
             self.special == SpecialSlot::from_filename(&self.filename),
@@ -334,6 +363,12 @@ impl SaveGame {
         if self.player_name.trim().is_empty() {
             anyhow::bail!("save index entry {:?} has no player name", self.filename);
         }
+        Ok(())
+    }
+
+    /// Campaign summary used only to render picker rows. It is refreshed the
+    /// next time the slot is written with a live payload.
+    fn validate_campaign_summary(&self) -> Result<()> {
         if self.campaign_progress.is_none()
             || self.missions_done.is_none()
             || self.missions_total.is_none()
@@ -348,6 +383,13 @@ impl SaveGame {
             );
         }
         Ok(())
+    }
+
+    /// Identity plus the display summary: every producer that holds the
+    /// payload must call this before publishing an entry.
+    pub(crate) fn validate_published_metadata(&self) -> Result<()> {
+        self.validate_identity()?;
+        self.validate_campaign_summary()
     }
 }
 
@@ -410,6 +452,9 @@ pub struct SaveGameManager {
     operation_error_reported: bool,
     save_directory: String,
     next_id: u32,
+    /// Set only by the recovery opener. Reads are authoritative; every durable
+    /// mutation is refused with this reason.
+    read_only_reason: Option<String>,
     /// Browser Restart is a session checkpoint, not a durable/manual save.
     /// Its metadata and payload are published together after successful capture.
     session_restart: Option<std::sync::Arc<PreparedGameSave>>,
@@ -474,8 +519,14 @@ fn next_store_owner() -> u64 {
     .expect("save owner identity space exhausted")
 }
 
+/// Schema version of the `saves.json` metadata cache. The index is derived
+/// data: an index of any other version is quarantined and rebuilt from the
+/// self-describing slot payloads, never interpreted.
+pub(crate) const SAVE_INDEX_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SaveIndex<Slot = SaveGame> {
+    version: u32,
     saves: Vec<Slot>,
     next_id: u32,
     /// Compatibility metadata only; the caller always supplies runtime authority.
@@ -512,6 +563,7 @@ impl SaveGameManager {
             operation_error_reported: false,
             save_directory,
             next_id: 0,
+            read_only_reason: None,
             session_restart: None,
         }
     }
@@ -530,6 +582,23 @@ impl SaveGameManager {
             "save storage is disabled during replay playback"
         );
         Ok(())
+    }
+
+    /// Refuse every durable mutation of a store opened by the recovery path.
+    /// Reads, preflight, resume and loading stay available.
+    pub(crate) fn require_writable(&self) -> Result<()> {
+        if let Some(reason) = &self.read_only_reason {
+            anyhow::bail!("save store is read-only: {reason}");
+        }
+        Ok(())
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only_reason.is_some()
+    }
+
+    pub fn read_only_reason(&self) -> Option<&str> {
+        self.read_only_reason.as_deref()
     }
 
     /// Create a manager rooted at the active profile's save subdirectory
@@ -561,6 +630,35 @@ impl SaveGameManager {
         self.require_storage()
             .expect("save directory requires storage authority");
         &self.save_directory
+    }
+
+    /// Open the active profile's store without any durable mutation.
+    ///
+    /// Used by the recovery dialog: a cache that cannot be read or rebuilt must
+    /// never turn into an empty writable store, and must never hide the slots
+    /// that are still decodable on disk.
+    pub fn open_read_only_for_context(
+        application_context: &crate::host::ApplicationContext,
+        reason: &str,
+    ) -> Result<Self, String> {
+        let dir = application_context
+            .active_profile_save_directory()
+            .map_err(|error| format!("save manager requires an active profile: {error}"))?;
+        let dir_str = dir.to_string_lossy().into_owned();
+        #[cfg(not(target_arch = "wasm32"))]
+        let manager = Self::open_read_only(&dir_str, reason)?;
+        // The browser has no desktop manual-index backend; only its autosave
+        // manifest is durable. Opening it read-only still refuses every write.
+        #[cfg(target_arch = "wasm32")]
+        let manager = {
+            let mut manager = Self::new(dir_str);
+            manager.read_only_reason = Some(reason.to_owned());
+            manager
+                .load_autosaves()
+                .map_err(|error| format!("load autosave manifest: {error:#}"))?;
+            manager
+        };
+        Ok(manager)
     }
 
     pub fn saves(&self) -> impl ExactSizeIterator<Item = &SaveGame> + DoubleEndedIterator {

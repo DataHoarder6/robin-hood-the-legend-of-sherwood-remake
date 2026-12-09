@@ -107,7 +107,7 @@ impl SlotCatalog {
             name.as_str()
         );
         if state != SlotState::Draft {
-            metadata.validate_published_metadata()?;
+            metadata.validate_identity()?;
         }
         self.insert_validated(name, metadata, state)
     }
@@ -143,7 +143,7 @@ impl SlotCatalog {
             "cannot replace catalog slot identity"
         );
         if state != SlotState::Draft {
-            metadata.validate_published_metadata()?;
+            metadata.validate_identity()?;
         }
         let entry = &mut self.entries[index];
         entry.metadata = metadata;
@@ -201,7 +201,7 @@ impl SlotCatalog {
                 "duplicate save slot name"
             );
             if entry.state == SlotState::Published {
-                entry.metadata.validate_published_metadata()?;
+                entry.metadata.validate_identity()?;
                 published.push(&entry.metadata);
             }
         }
@@ -215,7 +215,7 @@ impl SlotCatalog {
                 slot.is_autosave(),
                 "autosave replacement received a manual slot"
             );
-            slot.validate_published_metadata()?;
+            slot.validate_identity()?;
         }
         self.next_generation
             .checked_add(metadata.len() as u64)
@@ -325,11 +325,13 @@ mod tests {
         assert_eq!(slots.len(), 1);
         assert!(std::ptr::eq(slots[0], catalog.get(0).unwrap()));
         let owned = super::super::SaveIndex {
+            version: super::super::SAVE_INDEX_VERSION,
             saves: slots.iter().map(|slot| (*slot).clone()).collect::<Vec<_>>(),
             next_id: 7,
             save_directory: "test-root".into(),
         };
         let borrowed = super::super::SaveIndex {
+            version: owned.version,
             saves: slots,
             next_id: owned.next_id,
             save_directory: owned.save_directory.clone(),

@@ -1,31 +1,103 @@
 use super::*;
+use crate::savegame::cache::{CacheBytes, CacheRead, quarantine_invalid_cache};
 
 pub(crate) fn manifest_path(save_directory: &str) -> PathBuf {
     Path::new(save_directory).join(AUTOSAVE_MANIFEST_FILE)
 }
 
-pub(crate) fn load_manifest(save_directory: &str) -> Result<Option<AutosaveManifest>> {
-    use crate::persistence_input::{AUTOSAVE_MANIFEST_BYTES, read_utf8};
+pub(crate) fn load_manifest(save_directory: &str) -> Result<CacheRead<AutosaveManifest>> {
+    use crate::persistence_input::{AUTOSAVE_MANIFEST_BYTES, PersistenceInputError, read_bounded};
 
     let path = manifest_path(save_directory);
-    let text = match read_utf8(&path, AUTOSAVE_MANIFEST_BYTES, "autosave manifest") {
-        Ok(text) => text,
+    let bytes = match read_bounded(&path, AUTOSAVE_MANIFEST_BYTES, "autosave manifest") {
+        Ok(bytes) => bytes,
+        Err(PersistenceInputError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CacheRead::Missing);
+        }
+        Err(PersistenceInputError::TooLarge { .. }) => {
+            // Never buffer an oversize manifest. Its evidence stays at its
+            // path and is quarantined by a bounded streaming copy before
+            // anything replaces the file.
+            return Ok(CacheRead::Invalid {
+                bytes: CacheBytes::OnDisk,
+                problem: format!(
+                    "autosave manifest exceeds the {AUTOSAVE_MANIFEST_BYTES}-byte metadata limit"
+                ),
+            });
+        }
         Err(error) => {
-            let error = std::io::Error::from(error);
-            if error.kind() == std::io::ErrorKind::NotFound {
-                return Ok(None);
-            }
             return Err(error).with_context(|| format!("reading {}", path.display()));
         }
     };
+    match decode_manifest(&bytes) {
+        Ok(manifest) => Ok(CacheRead::Loaded(manifest)),
+        Err(problem) => Ok(CacheRead::Invalid {
+            bytes: CacheBytes::Retained(bytes),
+            problem: format!("{problem:#}"),
+        }),
+    }
+}
+
+fn decode_manifest(bytes: &[u8]) -> Result<AutosaveManifest> {
     let manifest: AutosaveManifest =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    manifest.validate()?;
-    Ok(Some(manifest))
+        serde_json::from_slice(bytes).context("parsing autosave manifest")?;
+    manifest.validate_identity()?;
+    Ok(manifest)
+}
+
+/// Enumerate committed autosave payloads and rebuild their metadata from the
+/// payload header. Undecodable payloads are reported, never deleted.
+pub(crate) fn rebuild_manifest(save_directory: &str) -> Result<AutosaveScan> {
+    let directory = Path::new(save_directory);
+    let entries = std::fs::read_dir(directory)
+        .with_context(|| format!("enumerating autosave directory {}", directory.display()))?;
+    let mut saves = Vec::new();
+    let mut skipped = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "reading an entry from autosave directory {}",
+                directory.display()
+            )
+        })?;
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("reading file type for {}", entry.path().display()))?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !crate::savegame::is_generated_autosave_filename(stem) {
+            continue;
+        }
+        let filename = stem.to_owned();
+        match crate::save_file::SaveHeader::read_from_payload(&entry.path())
+            .and_then(|header| SaveGame::from_header(&filename, &header))
+        {
+            Ok(save) => saves.push(save),
+            Err(error) => skipped.push((name, format!("{error:#}"))),
+        }
+    }
+    Ok(AutosaveScan::new(saves, skipped))
+}
+
+/// Preserve an unusable manifest beside the live one. Never moves it: a later
+/// failure leaves the original in place for the next attempt.
+pub(crate) fn quarantine_manifest(save_directory: &str, bytes: &CacheBytes) -> Result<String> {
+    let path = manifest_path(save_directory);
+    Ok(quarantine_invalid_cache(&path, bytes)
+        .map_err(anyhow::Error::msg)?
+        .display()
+        .to_string())
 }
 
 pub(crate) fn persist_manifest(save_directory: &str, manifest: &AutosaveManifest) -> Result<()> {
-    manifest.validate()?;
+    manifest.validate_identity()?;
     let bytes = serde_json::to_vec_pretty(manifest).context("serializing autosave manifest")?;
     crate::save_file::atomic_write(&manifest_path(save_directory), &bytes)
 }
