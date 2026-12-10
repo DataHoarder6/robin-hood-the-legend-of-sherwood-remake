@@ -626,7 +626,7 @@ impl BugReportModalState {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn description(&self) -> &str {
         &self.field.edit_text
     }

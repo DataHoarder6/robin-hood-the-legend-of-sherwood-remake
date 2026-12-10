@@ -1,6 +1,8 @@
 //! Durable index publication boundary. Accepts only a data snapshot and the
 //! caller-bound root; it cannot change runtime slot identity or lifecycle.
-use super::{SaveGame, SaveIndex, SpecialSaveRecovery};
+#[cfg(not(target_arch = "wasm32"))]
+use super::SpecialSaveRecovery;
+use super::{SaveGame, SaveIndex};
 use crate::save_file;
 use std::path::Path;
 

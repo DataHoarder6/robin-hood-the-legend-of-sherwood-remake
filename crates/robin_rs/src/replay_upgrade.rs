@@ -545,6 +545,7 @@ fn verify_hashes(captured: &[(u64, u64)], verified: &[(u64, u64)]) -> Result<()>
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
     use super::*;
 
     #[cfg(not(target_arch = "wasm32"))]

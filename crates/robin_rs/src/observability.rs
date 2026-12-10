@@ -306,7 +306,7 @@ pub(crate) fn state_document() -> Option<serde_json::Value> {
 /// The crash hook runs inside a panic, which may have happened while this very
 /// thread held the surface: blocking there would turn a crash into a hang.
 /// `None` means "not available right now", not "nothing happened".
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn state_document_if_unlocked() -> Option<serde_json::Value> {
     match SURFACE.try_lock() {
         Ok(surface) => document(&surface),
