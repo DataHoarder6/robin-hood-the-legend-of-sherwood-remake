@@ -13,12 +13,17 @@ export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 
 # One tagged commit with the given crate version and an integration ref at it.
+# The happy fixture carries the release-notes manifest entry and section that
+# a real tag must have; residual variants below mutate one tree at a time.
 fixture() {
     local dir=$1 crate_version=$2
-    mkdir -p "$dir/crates/robin_rs"
+    mkdir -p "$dir/crates/robin_rs" "$dir/docs/releases"
     git -C "$dir" init -q -b main
     printf '[package]\nname = "robin_rs"\nversion = "%s"\n' "$crate_version" \
         >"$dir/crates/robin_rs/Cargo.toml"
+    printf '{"v0.3.0": {"new_features": [], "commits": []}}\n' \
+        >"$dir/docs/releases/whats-new.json"
+    printf '# Released\n\n## v0.3.0\n' >"$dir/docs/RELEASE_NOTES.md"
     git -C "$dir" add .
     git -C "$dir" commit -qm init
     git -C "$dir" tag v0.3.0
@@ -79,6 +84,26 @@ expect_pass 'bumped tree and matching binary' 'verified release tag v0.3.0' \
     run_verify "$work/after" 0.3.0 "$binary"
 expect_fail 'binary built from a different version' "expected 'robin 0.3.0+<commit>'" \
     run_verify "$work/after" 0.3.0 "$old_binary"
+
+# The tagged tree must carry the manifest entry and the notes section before
+# anything publishes from it (the manual and workflow paths share this check).
+for variant in no-manifest-entry no-notes-section; do
+    d=$work/$variant
+    fixture "$d" 0.3.0
+    if [[ $variant == no-manifest-entry ]]; then
+        printf '{}\n' >"$d/docs/releases/whats-new.json"
+    else
+        printf '# Released\n' >"$d/docs/RELEASE_NOTES.md"
+    fi
+    git -C "$d" add .
+    git -C "$d" commit -qm "docs: strip $variant"
+    git -C "$d" tag -f v0.3.0
+    git -C "$d" update-ref refs/remotes/origin/fork/main HEAD
+done
+expect_fail 'tag tree without a manifest entry' 'whats-new manifest' \
+    run_verify "$work/no-manifest-entry" 0.3.0 "$binary"
+expect_fail 'tag tree without a notes section' 'RELEASE_NOTES.md' \
+    run_verify "$work/no-notes-section" 0.3.0 "$binary"
 
 # A commit after the tag must not publish as that tag.
 printf 'more' >>"$work/after/crates/robin_rs/Cargo.toml"

@@ -47,12 +47,15 @@ summary=$work/summary.json
 fixture() { # NAME VERSION [EXISTING_TAG]
     local name=$1 version=$2 existing=${3:-}
     REPO=$work/$name
-    mkdir -p "$REPO/crates/robin_rs" "$REPO/scripts/release"
+    mkdir -p "$REPO/crates/robin_rs" "$REPO/scripts/release" "$REPO/docs/releases"
     git init --quiet -b main "$REPO"
     printf '[package]\nname = "robin_rs"\nversion = "%s"\n' "$version" \
         >"$REPO/crates/robin_rs/Cargo.toml"
-    git -C "$REPO" add -- crates/robin_rs/Cargo.toml
-    git -C "$REPO" commit -qm 'chore: base' -- crates/robin_rs/Cargo.toml
+    printf '{"v%s": {"new_features": [], "commits": []}}\n' "$version" \
+        >"$REPO/docs/releases/whats-new.json"
+    printf '# Released\n\n## v%s\n' "$version" >"$REPO/docs/RELEASE_NOTES.md"
+    git -C "$REPO" add -- crates/robin_rs/Cargo.toml docs/releases/whats-new.json docs/RELEASE_NOTES.md
+    git -C "$REPO" commit -qm 'chore: base' -- crates/robin_rs/Cargo.toml docs/releases/whats-new.json docs/RELEASE_NOTES.md
     git -C "$REPO" tag v0.4.0
     if [ -n "$existing" ]; then git -C "$REPO" tag "$existing"; fi
     git init --quiet --bare "$REPO.git"
@@ -148,6 +151,27 @@ run "$(git -C "$REPO" rev-parse HEAD)" "$work/robin" "$summary"
 expect_status 1 'H23 not observed is refused'
 expect_reason 'the reason is named' 'h23-not-observed'
 if [ -n "$(remote_tag v0.5.0)" ]; then fail 'a refused release still pushed a tag'; else pass 'a refused release pushes no tag'; fi
+
+# 5b. The candidate tree must carry the manifest entry and the notes section:
+# a tag without them publishes an invented-free release body, so refuse first.
+fixture nonotes 0.5.0
+printf '# Released\n' >"$REPO/docs/RELEASE_NOTES.md"
+git -C "$REPO" add -- docs/RELEASE_NOTES.md
+git -C "$REPO" commit -qm 'docs: drop notes section'
+run "$(git -C "$REPO" rev-parse HEAD)" "$work/robin" "$summary"
+expect_status 1 'a candidate without a notes section is refused'
+expect_reason 'the notes reason is named' 'release-notes-missing'
+expect_absent 'no tag is cut without notes' 'tagged'
+if [ -z "$(remote_tag v0.5.0)" ]; then pass 'no tag pushed without notes'; else fail 'tag pushed without notes'; fi
+
+fixture nomanifest 0.5.0
+printf '{}\n' >"$REPO/docs/releases/whats-new.json"
+git -C "$REPO" add -- docs/releases/whats-new.json
+git -C "$REPO" commit -qm 'docs: drop manifest entry'
+run "$(git -C "$REPO" rev-parse HEAD)" "$work/robin" "$summary"
+expect_status 1 'a candidate without a manifest entry is refused'
+expect_reason 'the manifest reason is named' 'whats-new-manifest-missing'
+expect_absent 'no tag is cut without a manifest entry' 'tagged'
 
 # 6. The verification preflight is part of the contract.
 fixture unverified 0.5.0

@@ -50,6 +50,16 @@ crate_version=$(
 [[ "${crate_version}" == "${version}" ]] ||
     fail "crates/robin_rs/Cargo.toml says ${crate_version}, expected ${version}"
 
+# The tagged tree must carry the release notes for this tag: a tag without the
+# manifest entry or the notes section publishes a body with no features, and
+# the manual path (RELEASES.md step 7) shares this gate with the workflow.
+git show "${tag}":docs/releases/whats-new.json 2>/dev/null |
+    grep -q "\"${tag}\"" ||
+    fail "whats-new manifest at ${tag} names no ${tag} entry; refusing to publish"
+git show "${tag}":docs/RELEASE_NOTES.md 2>/dev/null |
+    grep -q "^## ${tag}$" ||
+    fail "docs/RELEASE_NOTES.md at ${tag} has no '## ${tag}' section; refusing to publish"
+
 # The shipped identity is what the player sees. clap renders `robin <version>+<hash>`;
 # the +<hash> suffix is what distinguishes a real build from a stale source tree.
 if [[ -n "${binary}" ]]; then

@@ -71,6 +71,14 @@ if ! jq -e '.verdicts.H23 == "observed"' "$summary" >/dev/null 2>&1; then
     die 'h23-not-observed'
 fi
 
+# Fail closed on the candidate tree itself, not the checkout: the tag moves to
+# $candidate, so its manifest entry and notes section must be there (the same
+# `git show <sha>:... | grep '^## vX.Y.Z'` the manual RELEASES.md path uses).
+git show "$candidate":docs/releases/whats-new.json 2>/dev/null |
+    grep -q "\"$tag\"" || die "whats-new-manifest-missing: $candidate names no $tag entry"
+git show "$candidate":docs/RELEASE_NOTES.md 2>/dev/null |
+    grep -q "^## $tag\$" || die "release-notes-missing: $candidate has no '## $tag' section"
+
 # The verification script is run by the release workflow at the pushed tag; the
 # preflight above proves it is present and that this checkout carries no drift
 # the tag would hide.
