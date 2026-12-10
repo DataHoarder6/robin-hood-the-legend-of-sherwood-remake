@@ -374,6 +374,23 @@ def suite_exit_code(verdict):
 # ── Campaign walk (pure decision) ────────────────────────────────────────
 
 
+def undisclosed_completed_rose(before, after):
+    """Whether the completed count proves a resolution happened.
+
+    The proof is the pair, taken in order, never either sample alone: a
+    strict increase the driver itself observed between the pre-conversion
+    baseline and the readback sample. An undisclosed baseline (`None`, or
+    a non-int) proves nothing and fails closed, as does a non-int
+    readback; a well-typed pair proves a rise only when it strictly
+    increases.
+    """
+    if not isinstance(before, int) or isinstance(before, bool):
+        return False
+    if not isinstance(after, int) or isinstance(after, bool):
+        return False
+    return after > before
+
+
 def campaign_hq_index(facts):
     """The Sherwood index the game published, with a legacy-state fallback.
 
@@ -2611,6 +2628,63 @@ class ScenarioRun:
             raise RuntimeError(f"{host.name}: /host-debug {description} returned {reply!r}")
         return reply.get("sherwood_hud")
 
+    def blazon_pseudo_facts(self, host, index):
+        """The committed mission's blazon-event facts from `/host-debug`.
+
+        A Pseudo mission (mission 2, "Defend Lincoln") is a blazon campaign
+        event, not a playable launch: it has no level file and a zero
+        beam-me quota, so the Sherwood zone can never admit a team into it
+        and the normal StartMission gate (`mission_requirements_met`) can
+        never open. `sherwood_deployment` publishes every fact the HUD
+        blazon branch needs — `mission_type`, the blazon threshold, the
+        campaign's current blazon value, and both conversion predicates —
+        read straight from the mission profile and campaign values, never
+        recomputed by the driver. Returns the deployment dict only when it
+        names this mission as a Pseudo and every blazon fact is well-typed;
+        any partial or mismatched payload returns `None`. A payload that
+        names this mission as a Pseudo but is otherwise partial is NOT a
+        playable mission either — `commit_choice` treats that case as
+        fail-closed (see `pseudo_payload_incomplete`) instead of falling
+        through to the playable path that hung H39/H40.
+        """
+        surface = self.hq_surface(host, "HQ pseudo blazon facts")
+        deployment = surface.get("deployment") if isinstance(surface, dict) else None
+        if not isinstance(deployment, dict) or deployment.get("mission_idx") != index:
+            return None
+        if deployment.get("mission_type") != "Pseudo" \
+                or deployment.get("is_pseudo") is not True:
+            return None
+        needed = deployment.get("blazons_to_win")
+        current = deployment.get("blazons_current")
+        for value in (needed, current):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                return None
+        for flag in ("can_convert_merry_men", "can_convert_money",
+                     "can_convert_mission"):
+            if not isinstance(deployment.get(flag), bool):
+                return None
+        return deployment
+
+    def pseudo_payload_incomplete(self, host, index):
+        """Whether `/host-debug` names this mission a Pseudo, incompletely.
+
+        The fail-closed half of `blazon_pseudo_facts`: the deployment names
+        this mission and says Pseudo (`mission_type`/`is_pseudo`), but the
+        blazon facts are missing or ill-typed, so `blazon_pseudo_facts`
+        returned `None`. A Pseudo with partial facts is still a Pseudo —
+        routing it to the playable deploy would hang exactly as H39/H40
+        did — so `commit_choice` raises before any post on this answer.
+        A payload that does not name a Pseudo at all returns `False` and
+        the playable path proceeds untouched.
+        """
+        surface = self.hq_surface(host, "HQ pseudo payload completeness")
+        deployment = surface.get("deployment") if isinstance(surface, dict) else None
+        if not isinstance(deployment, dict) \
+                or deployment.get("mission_idx") != index:
+            return False
+        return deployment.get("mission_type") == "Pseudo" \
+            or deployment.get("is_pseudo") is True
+
     def compose_hq_mission_team(self, host, index):
         """Select the men the chosen mission needs, as a player reads its icons.
 
@@ -2621,6 +2695,11 @@ class ScenarioRun:
         from `/host-debug`; the selection is the same replicated player
         command the portrait bar sends, and the deployment message that walks
         the men into the zone is posted right after the commit.
+
+        A Pseudo blazon event is composed differently: there is no team to
+        admit (quota 0), so the driver selects the gang's convertible
+        peasants — the men a player would send to the blazon altar — instead
+        of chasing beam-me slots that can never fill.
 
         Only host-controllable PCs can ever arrive: the msg-1000 walk reads
         the host seat's selection (`seats[0]`), and under Assigned control
@@ -2717,10 +2796,13 @@ class ScenarioRun:
                 return control == "Exclusive"
             return owner == host_seat
 
-        required = [f"character={profile}"
-                    for profile in deployment.get("required_characters") or []]
-        required += [f"action={action}"
-                     for action in deployment.get("required_actions") or []]
+        is_pseudo = deployment.get("is_pseudo") is True
+        required = [] if is_pseudo else (
+            [f"character={profile}"
+             for profile in deployment.get("required_characters") or []]
+            + [f"action={action}"
+               for action in deployment.get("required_actions") or []]
+        )
         chosen = []
         chosen_set = set()
         covered = set()
@@ -2774,12 +2856,49 @@ class ScenarioRun:
                                   mission_idx=index, requirement=requirement)
         quota = deployment.get("beam_mes")
         quota = max(quota if isinstance(quota, int) else 0, len(chosen))
-        for candidate in candidates:
-            if len(chosen) >= quota:
-                break
-            if candidate["pc_id"] not in chosen_set and selectable(candidate):
-                chosen.append(candidate["pc_id"])
-                chosen_set.add(candidate["pc_id"])
+        if is_pseudo:
+            # A Pseudo has no beam-me slots to fill: the men it needs are
+            # the gang's convertible peasants, selected so the HUD's
+            # men-to-blazon conversion has a team to convert. /host-debug
+            # publishes that roster directly (`convertible_pc_ids`, the
+            # non-VIP gang members in roster order); composing from it —
+            # rather than required-character satisfiers and quota filler —
+            # is what a player picking the ConvertPeasants button does.
+            convertible = deployment.get("convertible_pc_ids")
+            if not isinstance(convertible, list):
+                self.events.event("hq_pseudo_convertible_unpublished",
+                                  peer=host.name, mission_idx=index)
+                raise ScenarioDeadline(
+                    f"{host.name}: mission {index} is a Pseudo blazon event "
+                    f"but /host-debug published no convertible-peasant "
+                    f"roster, so the driver cannot compose the conversion "
+                    f"team — failing before any select is posted")
+            by_pc_id = {candidate["pc_id"]: candidate for candidate in candidates}
+            for pc_id in convertible:
+                if isinstance(pc_id, int) and not isinstance(pc_id, bool) \
+                        and pc_id not in chosen_set:
+                    candidate = by_pc_id.get(pc_id)
+                    if candidate is None or not selectable(candidate):
+                        self.events.event("hq_pseudo_convertible_unselectable",
+                                          peer=host.name, mission_idx=index,
+                                          pc_id=pc_id)
+                        raise ScenarioDeadline(
+                            f"{host.name}: mission {index} is a Pseudo, but "
+                            f"convertible PC {pc_id} is not host-selectable "
+                            f"under {control} control; the conversion team "
+                            f"would be short before any select is posted")
+                    chosen.append(pc_id)
+                    chosen_set.add(pc_id)
+            self.events.event("hq_pseudo_team_composed", peer=host.name,
+                              mission_idx=index, pc_ids=list(chosen),
+                              convertible=list(convertible))
+        if not is_pseudo:
+            for candidate in candidates:
+                if len(chosen) >= quota:
+                    break
+                if candidate["pc_id"] not in chosen_set and selectable(candidate):
+                    chosen.append(candidate["pc_id"])
+                    chosen_set.add(candidate["pc_id"])
         if not chosen:
             return
 
@@ -3066,6 +3185,169 @@ class ScenarioRun:
         raise ScenarioDeadline(
             f"{host.name}: StartMission confirmation never entered mission {index}")
 
+    def resolve_pseudo_from_hq(self, host, index):
+        """Resolve a Pseudo blazon event through the real HUD conversion.
+
+        A Pseudo never launches: `mission_requirements_met` is false for it
+        forever (quota 0 admits nobody), so the playable StartMission path
+        can only hang. The game's own resolution is the men-to-blazon
+        branch: with conversion mode on, the HUD gate is
+        `can_convert_merry_men_to_blazons(next)`, the StartMission click
+        asks to convert, and confirming runs
+        `CampaignConvertSelectedPeasantsToBlazons` over the selected team —
+        crediting blazons and staying in Sherwood. When the campaign's
+        blazon value reaches the profile's `number_of_blazons_to_win`,
+        `try_consume_blazons_for_pseudo_in_sherwood` wins the event,
+        subtracts the cost, and re-derives accessible missions.
+
+        The driver repeats that real interaction, bounded, until `/state`
+        proves the resolution: the pseudo gone from `accessible` (and
+        `completed_mission_count` up by one). Shortfall is named, never
+        hidden: unconvertible gang, insufficient blazons after conversion,
+        or a gate that never opens all fail loudly with the published
+        facts in the message. Nothing here fabricates entry — the proof is
+        the game's own next `/state` sample.
+        """
+        facts = self.blazon_pseudo_facts(host, index)
+        if facts is None:
+            raise ScenarioDeadline(
+                f"{host.name}: mission {index} was suggested as a Pseudo "
+                f"blazon event, but /host-debug published no well-typed "
+                f"blazon facts for it, so the driver cannot resolve it "
+                f"honestly — failing instead of hanging on StartMission")
+        self.events.event("hq_pseudo_resolution_started", peer=host.name,
+                          mission_idx=index, deployment=facts)
+        team = facts.get("convertible_pc_ids")
+        if not isinstance(team, list) or not team:
+            raise ScenarioDeadline(
+                f"{host.name}: mission {index} is a Pseudo needing "
+                f"{facts.get('blazons_to_win')} blazon(s) (current "
+                f"{facts.get('blazons_current')}), but the gang has no "
+                f"convertible peasants published; the men-to-blazon "
+                f"conversion cannot field a team — failing before engage")
+        if not facts.get("can_convert_merry_men"):
+            raise ScenarioDeadline(
+                f"{host.name}: mission {index} is a Pseudo the HUD refuses "
+                f"to convert (can_convert_merry_men false: "
+                f"blazons {facts.get('blazons_current')} of "
+                f"{facts.get('blazons_to_win')} needed, gang peasants below "
+                f"quotation) — failing instead of hanging on the closed "
+                f"blazon gate")
+        # The men-to-blazon HUD sequence, in UI order: turn conversion mode
+        # on (the mission-description ConvertPeasants choice), then the
+        # StartMission click and its REALLY_CONVERT_PEASANTS confirmation.
+        # `dispatch_sherwood_mission_choice` sends no msg-1000 walk for a
+        # conversion choice, and neither does the driver.
+        self.post(host, "walk_blazon_on", "/command",
+                  {"SetMenToBlazonConversionMode": {"on": True}},
+                  f"campaign walk blazon on {index}")
+        deadline = time.monotonic() + BARRIER_DEADLINE_S
+        held = (None, time.monotonic())
+        dismissals = 0
+        surface = None
+        # The pre-conversion completed count, captured from the readiness
+        # samples themselves: the resolution proof is a rise between this
+        # pair and a later sample, never a count the driver assumed.
+        baseline_completed = None
+        while time.monotonic() < deadline:
+            sample = self.answer(host, "/state", None, "Pseudo conversion state")
+            if isinstance(sample, dict):
+                count = (sample.get("campaign") or {}).get(
+                    "completed_mission_count")
+                if isinstance(count, int) and not isinstance(count, bool):
+                    baseline_completed = count
+            surface = self.hq_surface(host, "Pseudo conversion readiness")
+            if isinstance(surface, dict) and surface.get("start_mission_enabled"):
+                break
+            frame = sample.get("frame") if isinstance(sample, dict) else None
+            admission = ((sample or {}).get("multiplayer") or {}).get("admission")
+            held, dismissals = self.dismiss_held_surface(
+                frame, admission, held, dismissals, HQ_DISMISSAL_BUDGET,
+                "hq_pseudo_readiness_dismissed")
+            time.sleep(0.1)
+        else:
+            self.events.event("hq_pseudo_readiness_surface", peer=host.name,
+                              mission_idx=index, surface=surface)
+            raise ScenarioDeadline(
+                f"{host.name}: Pseudo mission {index} conversion gate "
+                f"(can_convert_merry_men) never opened at the HQ; published "
+                f"surface {surface!r}")
+        rect = surface.get("start_mission") if isinstance(surface, dict) else None
+        if (not isinstance(rect, dict)
+                or not isinstance(rect.get("w"), int) or rect["w"] <= 0
+                or not isinstance(rect.get("h"), int) or rect["h"] <= 0):
+            raise RuntimeError(
+                f"{host.name}: /host-debug published no usable StartMission "
+                f"rect for the Pseudo conversion: {surface!r}")
+        point = (rect["x"] + rect["w"] // 2, rect["y"] + rect["h"] // 2)
+        input_worker.client_xtest_click(host.display, point[0], point[1], self.run)
+        self.events.event("hq_pseudo_conversion_clicked", peer=host.name,
+                          mission_idx=index, rect=rect, point=list(point))
+        deadline = time.monotonic() + BARRIER_DEADLINE_S
+        while time.monotonic() < deadline:
+            surface = self.hq_surface(host, "Pseudo conversion confirmation")
+            if isinstance(surface, dict) and surface.get("confirmation") == "start_mission":
+                break
+            time.sleep(0.1)
+        else:
+            raise ScenarioDeadline(
+                f"{host.name}: the Pseudo conversion click opened no Yes/No "
+                f"confirmation")
+        input_worker.client_key(host.display, "Return", self.run)
+        self.events.event("hq_pseudo_conversion_confirmed", peer=host.name,
+                          mission_idx=index)
+        # Proof: the pseudo resolved — gone from accessible, the completed
+        # count up from the pre-conversion value, and a fresh mission
+        # suggested (or campaign complete). The conversion may span more
+        # than one press when the first leaves the threshold unmet, so the
+        # readback is a bounded loop over successive samples — never a
+        # single sample, never an invented entry. The baseline is the
+        # pre-conversion sample the readiness loop already published: it is
+        # captured before the click, so a rise can only mean the cascade
+        # fired between that pair, never a count the driver assumed.
+        before_completed = baseline_completed
+        if before_completed is None:
+            baseline = self.answer(host, "/state", None,
+                                   "Pseudo pre-conversion completed count")
+            if isinstance(baseline, dict):
+                before_completed = (baseline.get("campaign") or {}).get(
+                    "completed_mission_count")
+        deadline = time.monotonic() + BARRIER_DEADLINE_S
+        held = (None, time.monotonic())
+        dismissals = 0
+        while time.monotonic() < deadline:
+            try:
+                sample = self.answer(host, "/state", None,
+                                     "Pseudo resolution readback")
+            except RuntimeError:
+                time.sleep(0.1)
+                continue
+            posted = sample.get("campaign") or {}
+            completed = posted.get("completed_mission_count")
+            accessible = posted.get("accessible_mission_indices") or []
+            resolved = (index not in accessible
+                        and isinstance(completed, int)
+                        and undisclosed_completed_rose(before_completed, completed)
+                        and (posted.get("suggested_choice") is not None
+                             or posted.get("complete") is True
+                             or posted.get("next_mission_idx") is None))
+            if resolved:
+                self.events.event("hq_pseudo_resolved", peer=host.name,
+                                  mission_idx=index, frame=sample.get("frame"),
+                                  completed_mission_count=completed,
+                                  accessible=list(accessible))
+                return
+            admission = ((sample or {}).get("multiplayer") or {}).get("admission")
+            held, dismissals = self.dismiss_held_surface(
+                sample.get("frame"), admission, held, dismissals,
+                HQ_DISMISSAL_BUDGET, "hq_pseudo_entry_dismissed")
+            time.sleep(0.1)
+        raise ScenarioDeadline(
+            f"{host.name}: Pseudo mission {index} never resolved after the "
+            f"men-to-blazon conversion (blazons still short of "
+            f"{facts.get('blazons_to_win')}, or the campaign never "
+            f"re-derived)")
+
     def commit_choice(self, state, step, host):
         """Commit the game's suggestion, deploy it, and read its event back.
 
@@ -3090,6 +3372,44 @@ class ScenarioRun:
         # that is still predicting ahead when it arrives replays it late, so
         # the new generation can start from divergent sequence allocation.
         self.wait_for_cursors(f"commit campaign choice {index}")
+        # A Pseudo is never launched — it has no level and a zero beam-me
+        # quota, so the playable sequence below (select, blazon-off,
+        # msg-1000 walk, StartMission) can never admit a team into it. The
+        # game resolves it through the men-to-blazon conversion instead.
+        # Detect that from the published profile fact before any select is
+        # posted, compose the conversion team, and resolve it through the
+        # real HUD blazon branch; the walk then continues from the game's
+        # own next suggestion. A missing or partial blazon payload fails
+        # closed in `resolve_pseudo_from_hq` — never a silent fall-through
+        # to the playable path that hung H39/H40 on mission 2.
+        pseudo_facts = self.blazon_pseudo_facts(host, index)
+        if pseudo_facts is None and self.pseudo_payload_incomplete(host, index):
+            # The surface names a Pseudo but its blazon facts are partial:
+            # neither the playable deploy (quota 0 admits nobody) nor the
+            # conversion branch (no honest gate/roster to drive) can
+            # proceed. Fail before any select is posted — exactly the
+            # silent fall-through that hung H39/H40 for 90s.
+            self.events.event("hq_pseudo_facts_incomplete", peer=host.name,
+                              mission_idx=index)
+            raise ScenarioDeadline(
+                f"{host.name}: mission {index} is published as a Pseudo "
+                f"blazon event, but /host-debug published no well-typed "
+                f"blazon facts for it, so the driver cannot resolve it "
+                f"honestly and must not fall through to the playable "
+                f"deploy — failing before any post")
+        if pseudo_facts is not None:
+            self.compose_hq_mission_team(host, index)
+            self.post(host, "command", "/command", body,
+                      f"campaign walk choose pseudo {index}")
+            self.resolve_pseudo_from_hq(host, index)
+            # A pseudo never enters a level, so no entry is bound for it;
+            # the resolution proof above is the game's own /state record.
+            # Committing never fabricates an entry: record the choice with
+            # `entered_idx` left unset and a `pseudo_resolved` event as the
+            # observable outcome instead.
+            self.events.event("campaign_pseudo_resolved", peer=host.name,
+                              mission_idx=index)
+            return
         # Compose the team the chosen mission needs before the deployment
         # message walks it across the log: the HUD gate is the live
         # requirements check, so a blind commit can leave StartMission hidden.

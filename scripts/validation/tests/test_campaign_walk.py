@@ -57,6 +57,244 @@ def state(facts=_DEFAULT_FACTS, presentation=None, **overrides):
     return sample
 
 
+class PseudoBlazonGateTest(unittest.TestCase):
+    """Mission 2 (Pseudo, quota 0) must never take the playable HQ path.
+
+    H39/H40 r4: the driver selected Robin, posted blazon-off + msg-1000,
+    saw `campaign_deployment_admitted`, then waited 90s for a StartMission
+    gate the Sherwood zone can never open (team < 0 admits nobody for a
+    zero-quota Pseudo). The regression: a Pseudo composition selects the
+    published convertible peasants, and a Pseudo commit resolves through
+    the men-to-blazon HUD branch with a `/state` proof — never a played
+    entry, never a hang.
+    """
+
+    def pseudo_deployment(self, **overrides):
+        deployment = {
+            "mission_idx": 2,
+            "committed": False,
+            "control": "Shared",
+            "mission_type": "Pseudo",
+            "is_pseudo": True,
+            "beam_mes": 0,
+            "required_characters": [0],
+            "required_actions": [],
+            "team_requirements_met": False,
+            "blazons_to_win": 3,
+            "blazons_current": 0,
+            "can_convert_merry_men": True,
+            "can_convert_money": True,
+            "can_convert_mission": True,
+            "convertible_pc_ids": [52, 53, 54, 55, 56, 57, 58, 59, 60],
+            "candidates": [
+                {"pc_id": 51, "campaign_character": 0, "profile_index": 0,
+                 "selected": True, "owning_seat": 0,
+                 "satisfies": ["character:0"]},
+                {"pc_id": 52, "campaign_character": 1, "profile_index": 7,
+                 "selected": False, "owning_seat": None, "satisfies": []},
+                {"pc_id": 53, "campaign_character": 2, "profile_index": 7,
+                 "selected": False, "owning_seat": None, "satisfies": []},
+                {"pc_id": 54, "campaign_character": 3, "profile_index": 8,
+                 "selected": False, "owning_seat": None, "satisfies": []},
+                {"pc_id": 55, "campaign_character": 4, "profile_index": 7,
+                 "selected": False, "owning_seat": None, "satisfies": []},
+                {"pc_id": 56, "campaign_character": 5, "profile_index": 7,
+                 "selected": False, "owning_seat": None, "satisfies": []},
+                {"pc_id": 57, "campaign_character": 6, "profile_index": 7,
+                 "selected": False, "owning_seat": None, "satisfies": []},
+                {"pc_id": 58, "campaign_character": 7, "profile_index": 8,
+                 "selected": False, "owning_seat": None, "satisfies": []},
+                {"pc_id": 59, "campaign_character": 8, "profile_index": 8,
+                 "selected": False, "owning_seat": None, "satisfies": []},
+                {"pc_id": 60, "campaign_character": 9, "profile_index": 8,
+                 "selected": False, "owning_seat": None, "satisfies": []},
+            ],
+        }
+        deployment.update(overrides)
+        return deployment
+
+    def bare_run(self):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", display=":99",
+                                     alive=lambda: True)
+        run.peers = [host]
+        run.run = Path("/tmp/evidence")
+        run.trace = []
+        run.choices = []
+        run.latest = {0: {"frame": 100}}
+        run.events_cursor = 0
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.poll = mock.Mock()
+        run.wait_for_cursors = mock.Mock()
+        run.dismiss_held_surface = mock.Mock(
+            side_effect=lambda frame, admission, held, dismissals,
+            budget, event: (held, dismissals))
+        return run, host
+
+    def tracking_answer(self, run, deployment, resolved=False):
+        live = {"selected": set(), "frame": 100, "reads": 0,
+                "converted": False}
+        completed_before = 13
+
+        def answer(peer, path, body, description):
+            live["reads"] += 1
+            if path == "/state":
+                frame = live["frame"]
+                live["frame"] += 1
+                # The conversion takes effect when the driver confirms it
+                # (the Return keypress, mocked separately): model that
+                # boundary explicitly, so pre-conversion readbacks publish
+                # the unresolved campaign and post-conversion readbacks
+                # publish the resolved one — never both at once.
+                if resolved and live["converted"]:
+                    facts = campaign_facts(
+                        current_mission=0, accessible_mission_indices=[31],
+                        suggested_choice=31, completed_mission_count=14,
+                        awaiting_choice=True)
+                else:
+                    facts = campaign_facts(
+                        current_mission=0, accessible_mission_indices=[2],
+                        suggested_choice=2,
+                        completed_mission_count=completed_before,
+                        awaiting_choice=True)
+                return {"frame": frame, "map": "sherwood",
+                        "multiplayer": {"admission": "not_required"},
+                        "campaign": facts}
+            if live["reads"] == 1:
+                return {"sherwood_hud": {"deployment": deployment,
+                                         "start_mission_enabled": True,
+                                         "start_mission": {"x": 0, "y": 0,
+                                                           "w": 10, "h": 10},
+                                         "confirmation": None}}
+            published = dict(deployment)
+            published["candidates"] = [
+                {**c, "selected": c.get("pc_id") in live["selected"]}
+                for c in deployment.get("candidates") or []
+            ]
+            return {"sherwood_hud": {"deployment": published,
+                                     "start_mission_enabled": True,
+                                     "start_mission": {"x": 0, "y": 0,
+                                                       "w": 10, "h": 10},
+                                     "confirmation": "start_mission"}}
+
+        def post(peer, name, path, body, description):
+            if body == "UnselectAllPcs":
+                live["selected"].clear()
+            elif isinstance(body, dict) and "SelectPc" in body:
+                live["selected"].add(body["SelectPc"]["pc_id"]["Pc"])
+            return {"ok": True}
+
+        return answer, post
+
+    def test_pseudo_composition_selects_convertible_peasants_not_quota(self):
+        run, host = self.bare_run()
+        deployment = self.pseudo_deployment()
+        answer, track_post = self.tracking_answer(run, deployment)
+        run.answer = mock.Mock(side_effect=answer)
+        posts = []
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body))
+            return track_post(peer, name, path, body, description)
+
+        run.post = mock.Mock(side_effect=post)
+        run.compose_hq_mission_team(host, 2)
+        selected = [body["SelectPc"]["pc_id"]["Pc"]
+                    for _name, _path, body in posts
+                    if isinstance(body, dict) and "SelectPc" in body]
+        # Only the convertible peasants: Robin is a VIP here and the
+        # playable required-character path never runs for a Pseudo.
+        self.assertEqual(selected, [52, 53, 54, 55, 56, 57, 58, 59, 60])
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_pseudo_team_composed", names)
+
+    def test_pseudo_commit_resolves_through_blazon_branch_and_proves_state(self):
+        run, host = self.bare_run()
+        deployment = self.pseudo_deployment()
+        answer, track_post = self.tracking_answer(run, deployment,
+                                                  resolved=True)
+        run.answer = mock.Mock(side_effect=answer)
+        posts = []
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body))
+            return track_post(peer, name, path, body, description)
+
+        run.post = mock.Mock(side_effect=post)
+        facts = campaign_facts(current_mission=0, awaiting_choice=True,
+                               suggested_choice=2,
+                               accessible_mission_indices=[2])
+        sample = state(facts, map="sherwood")
+        step = suite.campaign_walk_step(sample, "won")
+        self.assertEqual(step["action"], "choose_next")
+        self.assertEqual(step["mission_idx"], 2)
+        clicks, keys = [], []
+
+        def converted_key(display, name, evidence):
+            # The Return that confirms the conversion is the boundary
+            # between the unresolved and resolved campaign facts.
+            keys.append(name)
+            # `tracking_answer` closes over `live` in its own scope; flip
+            # it through the answer mock's closure cell.
+            for cell in answer.__closure__ or ():
+                try:
+                    value = cell.cell_contents
+                except ValueError:
+                    continue
+                if isinstance(value, dict) and "converted" in value:
+                    value["converted"] = True
+
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite.input_worker, "client_xtest_click",
+                                  lambda display, x, y, evidence, button=1:
+                                  clicks.append((x, y))), \
+                mock.patch.object(suite.input_worker, "client_key",
+                                  converted_key):
+            run.commit_choice(sample, step, host)
+        # The playable deploy sequence is never posted for a Pseudo:
+        # blazon-off and the msg-1000 walk are exactly what hung H39/H40.
+        bodies = [body for _name, _path, body in posts]
+        self.assertNotIn({"SetMenToBlazonConversionMode": {"on": False}},
+                         bodies)
+        self.assertNotIn(
+            {"DispatchStartupMessage": {"msg": 1000, "arg1": 0, "arg2": 0}},
+            bodies)
+        self.assertIn({"SetMenToBlazonConversionMode": {"on": True}}, bodies)
+        self.assertIn({"CampaignSelectNextMission": {"mission_idx": 2}},
+                      bodies)
+        self.assertEqual(clicks, [(5, 5)])
+        self.assertEqual(keys, ["Return"])
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_pseudo_resolved", names)
+        self.assertIn("campaign_pseudo_resolved", names)
+        # No entry is ever bound for a level that never launched.
+        self.assertEqual(run.choices, [])
+
+    def test_pseudo_without_published_facts_fails_closed_before_deploy(self):
+        run, host = self.bare_run()
+        deployment = self.pseudo_deployment(can_convert_merry_men=None)
+        answer, track_post = self.tracking_answer(run, deployment)
+        run.answer = mock.Mock(side_effect=answer)
+        posts = []
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body))
+            return track_post(peer, name, path, body, description)
+
+        run.post = mock.Mock(side_effect=post)
+        self.assertIsNone(run.blazon_pseudo_facts(host, 2))
+        facts = campaign_facts(current_mission=0, awaiting_choice=True,
+                               suggested_choice=2,
+                               accessible_mission_indices=[2])
+        sample = state(facts, map="sherwood")
+        step = suite.campaign_walk_step(sample, "won")
+        with self.assertRaises(suite.ScenarioDeadline):
+            with mock.patch.object(suite.time, "sleep"):
+                run.commit_choice(sample, step, host)
+        # Nothing was deployed: no select, no blazon mode, no walk.
+        self.assertEqual(posts, [])
+
+
 class CampaignWalkStepTest(unittest.TestCase):
     def test_walk_step_ends_then_answers(self):
         step = suite.campaign_walk_step(state(), "won")
