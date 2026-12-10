@@ -217,7 +217,7 @@ fn hash_streaming(path: &Path) -> Result<([u8; 32], u64), String> {
 
 fn copy_file_create_new(source: &Path, destination: &Path) -> Result<(), anyhow::Error> {
     let input = std::fs::File::open(source)
-        .map_err(|error| anyhow::Error::new(error))
+        .map_err(anyhow::Error::new)
         .with_context(|| format!("opening quarantine source {}", source.display()))?;
     // `atomic_copy` replaces its destination; quarantine must never clobber
     // an earlier copy, so stage through the create-new publication policy.
