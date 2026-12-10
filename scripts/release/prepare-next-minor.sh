@@ -46,6 +46,15 @@ head_tag=$(git tag --points-at HEAD | grep '^v[0-9]' | sort -V | tail -1 || true
 if [ -n "$head_tag" ] &&
    grep -q "\"$head_tag\"" "$manifest" &&
    grep -q "^version = \"${head_tag#v}\"\$" "$cargo"; then
+    # A matching version is not a prepared release on its own: the tagged
+    # tree must also carry the manifest entry and the notes section, or this
+    # no-op would bless a tag whose notes were never generated.
+    git show "HEAD:docs/releases/whats-new.json" 2>/dev/null |
+        grep -q "\"$head_tag\"" ||
+        fail 'whats-new-manifest-entry-missing'
+    git show "HEAD:docs/RELEASE_NOTES.md" 2>/dev/null |
+        grep -q "^## ${head_tag}\$" ||
+        fail 'release-notes-section-missing'
     printf '%s\n' "${head_tag#v}"
     exit 0
 fi
@@ -83,6 +92,13 @@ rollback() {
         if [ -n "${provisional:-}" ] &&
            [ "$(git rev-parse --verify -q "refs/tags/$tag^{commit}" 2>/dev/null || true)" = "$base_commit" ]; then
             git tag -d "$tag" >/dev/null
+        fi
+        # A failure after this run's bump commit (e.g. the provisional `git
+        # tag` itself, or the tag move) leaves HEAD on that commit with the
+        # files reverted below: reset HEAD to the pre-run commit too, but
+        # only when HEAD is exactly that one commit of ours.
+        if [ -n "${bump_commit:-}" ] && [ "$(git rev-parse HEAD)" = "$bump_commit" ]; then
+            git reset --hard --quiet "$base_commit" || true
         fi
         for path in "${touched[@]}"; do cp -- "$scratch/$(basename -- "$path")" "$path"; done
         git reset --quiet -- "${touched[@]}" || true
@@ -132,6 +148,7 @@ if git diff --cached --quiet; then
     fail 'preparation-made-no-change'
 fi
 git commit --quiet -m "release: bump to $next"
+bump_commit=$(git rev-parse HEAD)
 git tag -f "$tag" -m "$tag" HEAD >&2
 provisional=
 trap - EXIT
