@@ -419,13 +419,12 @@ fn legacy_save_keys_for_removed_ai_global_fields_still_load() {
     // `door_rally_points` under `ai.global`, all always serialized there.
     // The toggles are presentation-only (RH-026) and the rally list was
     // deleted outright (5ecf366bd), so current saves never write them.
-    // The toggles stay deserializable (`#[serde(default,
-    // skip_serializing)]`) and decode to `false`; the strict v96 save
-    // boundary tolerates the deleted rally key by JSON pointer. This
-    // engine-level load proves the toggles discard their values and that
-    // none of the legacy keys moves the state hash. `door_rally_points`
-    // carries a non-empty v96-shaped payload to prove its elements are
-    // consumed and discarded rather than ignored by position.
+    // At engine level the toggles are `#[serde(skip)]` (never restored)
+    // and the rally key is simply unknown, which `from_value` ignores by
+    // default; the strict unknown-field rejection and its version-gated
+    // v96 tolerance live at the save boundary (`decode_payload` in
+    // `save_file.rs`) and are proven there. This load proves none of the
+    // legacy keys restores live state or moves the state hash.
     let mut document: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&EngineInner::new()).unwrap()).unwrap();
     let global = document

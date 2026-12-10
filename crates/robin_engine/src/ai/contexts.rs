@@ -471,19 +471,18 @@ pub struct AiGlobalState {
     // Debug display toggles. `attribute_display` gates the AI-log overlay and
     // `speech_display` the Babylon console banner: presentation only, so
     // neither enters a save or the state hash (RH-026). Both were serialized
-    // before v97, so the fields stay deserializable to decode genuine v96
-    // documents: `skip_serializing` keeps the keys out of current saves while
-    // `default` decodes an absent key to `false` (matching
-    // `clear_runtime_only_state` in `ai::persisted`); a present v96 value is
-    // parsed for `bool` and discarded. `#[serde(skip)]` would exclude the keys
-    // from the field set entirely and route v96 documents to the unknown-field
-    // arm before migration.
-    #[serde(default, skip_serializing)]
+    // before v97; genuine v96 saves carrying them are tolerated at the
+    // version-gated save boundary (`decode_payload` in `save_file.rs`),
+    // which discards these keys before migration. They must not become
+    // deserializable here: a present v96 `true` would otherwise restore
+    // into live state, and the engine's own serde restore never runs
+    // `clear_runtime_only_state`.
+    #[serde(skip)]
     #[state_hash(skip)]
     pub attribute_display: bool,
     /// `BABYLON` console toggle. No engine consumer yet: the speech overlay
     /// it names is not ported (TODO).
-    #[serde(default, skip_serializing)]
+    #[serde(skip)]
     #[state_hash(skip)]
     pub speech_display: bool,
     /// `GOLDENEYE` cheat. Gameplay state, not presentation: while set,

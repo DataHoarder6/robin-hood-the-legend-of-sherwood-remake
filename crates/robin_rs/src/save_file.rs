@@ -1616,16 +1616,23 @@ impl GameSaveFile {
         // The typed parse stops at the closing brace; the probe above
         // deliberately does not check the tail, so this parse owns it.
         deserializer.end().context("parsing save payload")?;
-        // Genuine v96 saves carry `engine.ai.global.door_rally_points`, always
-        // serialized there; the field was deleted outright in 5ecf366bd and
-        // the current graph owns no home for it. Tolerate exactly that one
-        // legacy key at this boundary — by source version and pointer — so
-        // `migrate_96_to_97` can run. Every other unknown field, and this
-        // key in any other version, still fails below.
+        // Genuine v96 saves carry three `engine.ai.global` keys removed at
+        // v97, all always serialized there: the presentation-only toggles
+        // (RH-026, `#[serde(skip)]` — a present value must never restore
+        // into live state) and `door_rally_points` (deleted outright in
+        // 5ecf366bd). Tolerate exactly those legacy keys at this boundary —
+        // by source version and pointer — so `migrate_96_to_97` can run.
+        // Every other unknown field, and these keys in any other version,
+        // still fails below.
+        const V96_REMOVED_AI_GLOBAL_KEYS: &[&str] = &[
+            "engine.ai.global.attribute_display",
+            "engine.ai.global.door_rally_points",
+            "engine.ai.global.speech_display",
+        ];
         let unknown: Vec<String> = if source_version == SaveFormatVersion::V96 {
             unknown
                 .into_iter()
-                .filter(|path| path != "engine.ai.global.door_rally_points")
+                .filter(|path| !V96_REMOVED_AI_GLOBAL_KEYS.contains(&path.as_str()))
                 .collect()
         } else {
             unknown
@@ -2225,11 +2232,11 @@ mod tests {
         let schema = HistoricalSaveSchema::version_96();
         let missing = schema.missing_required(&document);
         // These v96 fields were removed by design before v97 (RH-026
-        // toggles 331edf326; rally list 5ecf366bd) and are load-tolerated,
-        // never re-serialized: the toggles deserialize-and-discard in
-        // `AiGlobalState`, the rally key is filtered at the v96 boundary
-        // in `decode_payload`. Any other missing field is a migration
-        // hole and must fail here.
+        // toggles 331edf326; rally list 5ecf366bd) and are load-tolerated
+        // at the version-gated boundary in `decode_payload` (the toggles
+        // stay `#[serde(skip)]` so a present value never restores), never
+        // re-serialized. Any other missing field is a migration hole and
+        // must fail here.
         const REMOVED_AT_V97: &[&str] = &[
             "engine.ai.global.attribute_display",
             "engine.ai.global.door_rally_points",
@@ -2306,8 +2313,10 @@ mod tests {
         ));
         // A genuine v96 save carries the three `ai.global` keys removed at
         // v97 (RH-026 toggles; rally list 5ecf366bd). The projected fixture
-        // never writes them, so inject all three: true must decode to false
-        // and the rally elements must be discarded, not rejected as unknown.
+        // never writes them, so inject all three: the boundary must
+        // tolerate them (not reject as unknown), the toggles must not
+        // restore (`#[serde(skip)]` decodes to false), and the decoded
+        // save must equal the same document without the legacy keys.
         let global = document["engine"]["ai"]["global"]
             .as_object_mut()
             .expect("v96 fixture ai.global object");
@@ -2342,6 +2351,30 @@ mod tests {
         assert_eq!(
             robin_engine::replay::state_hash(&first.engine),
             robin_engine::replay::state_hash(&second.engine)
+        );
+        // The injected legacy toggles must not restore into live state.
+        assert!(!first.engine.ai_global().attribute_display);
+        assert!(!first.engine.ai_global().speech_display);
+        // And the three tolerated keys must change nothing else: the same
+        // document without them decodes to the same save.
+        let mut without_legacy = document.clone();
+        let global = without_legacy["engine"]["ai"]["global"]
+            .as_object_mut()
+            .expect("v96 fixture ai.global object");
+        for key in ["attribute_display", "speech_display", "door_rally_points"] {
+            assert!(global.shift_remove(key).is_some(), "injected {key}");
+        }
+        let plain_path = directory.path().join("v96-plain.json");
+        fs::write(&plain_path, serde_json::to_vec(&without_legacy).unwrap()).unwrap();
+        let plain =
+            GameSaveFile::read_from(&plain_path).expect("v96 save without legacy keys decodes");
+        assert_eq!(
+            first.replay_identity().unwrap(),
+            plain.replay_identity().unwrap()
+        );
+        assert_eq!(
+            robin_engine::replay::state_hash(&first.engine),
+            robin_engine::replay::state_hash(&plain.engine)
         );
 
         let (mut restored, restored_assets) = fresh_engine();
