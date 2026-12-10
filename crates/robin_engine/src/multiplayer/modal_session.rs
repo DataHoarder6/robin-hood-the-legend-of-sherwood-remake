@@ -1929,7 +1929,7 @@ mod tests {
         );
     }
 
-    fn visible(from: u8, occurrence: u64, text_id: u32) -> VisibleModalRequest {
+    fn visible(from: u8, occurrence: u64, text_id: i32) -> VisibleModalRequest {
         VisibleModalRequest {
             from: PlayerId(from),
             instance: ModalInstanceId {
@@ -1943,7 +1943,7 @@ mod tests {
         }
     }
 
-    fn progress(session_id: MultiplayerSessionId, occurrence: u64, text_id: u32) -> ModalProgress {
+    fn progress(session_id: MultiplayerSessionId, occurrence: u64, text_id: i32) -> ModalProgress {
         ModalProgress {
             instance: ModalInstanceId {
                 session_id,
@@ -1971,7 +1971,7 @@ mod tests {
     #[test]
     fn visible_modal_requests_evict_the_oldest_of_one_seat() {
         let (host, _input, _output) = fixture();
-        for text_id in 0..=MAX_VISIBLE_MODAL_REQUESTS_PER_SEAT as u32 {
+        for text_id in 0..=MAX_VISIBLE_MODAL_REQUESTS_PER_SEAT as i32 {
             host.record_visible_modal_request(visible(1, text_id as u64, text_id))
                 .unwrap();
         }
@@ -2015,11 +2015,11 @@ mod tests {
     fn pending_modal_openings_are_deduped_and_capped() {
         let (client, input, _output) = fixture();
         let session_id = client.session_id().unwrap();
-        for text_id in 0..=MAX_PENDING_MODAL_OPENINGS as u32 {
+        for text_id in 0..=MAX_PENDING_MODAL_OPENINGS as i32 {
             input
                 .send(NetEvent::ModalProgress(progress(
                     session_id,
-                    u64::from(text_id) + 1,
+                    text_id as u64 + 1,
                     text_id,
                 )))
                 .unwrap();
@@ -2046,10 +2046,10 @@ mod tests {
             opened_frame: 0,
             occurrence,
         };
-        for text_id in 0..MAX_LOCAL_MODAL_PROPOSALS as u32 {
+        for text_id in 0..MAX_LOCAL_MODAL_PROPOSALS as i32 {
             client
                 .propose_modal_dismiss(
-                    instance(u64::from(text_id) + 1),
+                    instance(text_id as u64 + 1),
                     ModalKind::PopupText { text_id },
                     DialogResult::Completed,
                 )
@@ -2060,7 +2060,7 @@ mod tests {
                 .propose_modal_dismiss(
                     instance(MAX_LOCAL_MODAL_PROPOSALS as u64 + 1),
                     ModalKind::PopupText {
-                        text_id: MAX_LOCAL_MODAL_PROPOSALS as u32
+                        text_id: MAX_LOCAL_MODAL_PROPOSALS as i32
                     },
                     DialogResult::Completed,
                 )
