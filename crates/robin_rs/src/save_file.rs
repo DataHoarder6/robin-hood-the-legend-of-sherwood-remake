@@ -889,10 +889,16 @@ impl SaveHeader {
 
 /// Streams a save payload only until its complete header has been decoded.
 ///
-/// Unlike the `deserialize_map` probes, this visitor is driven on a
-/// caller-owned deserializer that deliberately never calls `end()`: the
-/// caller wants the header alone and accepts a truncated tail after it.
-/// That precondition is what makes the early return sound here.
+/// Unlike the `deserialize_map` probes, this visitor is driven through
+/// `deserialize_any` on a caller-owned deserializer that deliberately never
+/// calls `end()`: the caller wants the header alone and accepts a truncated
+/// tail after it. `serde_json`'s `deserialize_map`/`deserialize_struct`
+/// unconditionally call `end_map()` after `visit_map` returns and turn a
+/// cursor still sitting on `,` into a `TrailingComma` error, which would
+/// discard a successfully decoded header. `deserialize_any` has no such
+/// obligation, so the early return — with the rest of the map unread — is
+/// sound here.
+/// Precondition: the caller must not call `end()` afterwards.
 struct HeaderOnly(SaveHeader);
 
 impl<'de> Deserialize<'de> for HeaderOnly {
@@ -923,7 +929,7 @@ impl<'de> Deserialize<'de> for HeaderOnly {
             }
         }
 
-        deserializer.deserialize_map(HeaderVisitor)
+        deserializer.deserialize_any(HeaderVisitor)
     }
 }
 
