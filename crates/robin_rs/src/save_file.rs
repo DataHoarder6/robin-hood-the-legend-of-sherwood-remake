@@ -3138,6 +3138,36 @@ mod tests {
     }
 
     #[test]
+    fn sealed_payload_header_reads_back_via_read_from_payload() {
+        let (engine, _) = fresh_engine();
+        let host = Host::scratch(800.0, 600.0);
+        let save = GameSaveFile::capture(&engine, &host, 7, "sealed header".into());
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("sealed.json");
+        // The production write path seals the payload in the storage envelope.
+        save.write_to(&path).unwrap();
+
+        // Regression pin: a sealed slot file must yield its header on an
+        // index rebuild, not be skipped as a headerless document.
+        let header = SaveHeader::read_from_payload(&path).unwrap();
+        assert_eq!(header.magic, save.header.magic);
+        assert_eq!(header.version, save.header.version);
+        assert_eq!(header.mission_id, save.header.mission_id);
+
+        // Flipping a payload byte without re-sealing fails the envelope
+        // checksum before any header is adopted.
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        document["payload"]["header"]["mission_id"] = 8.into();
+        fs::write(&path, document.to_string()).unwrap();
+        let error = SaveHeader::read_from_payload(&path).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<PersistenceInputError>(),
+            Some(PersistenceInputError::ChecksumMismatch { .. })
+        ));
+    }
+
+    #[test]
     fn unwrapped_save_document_still_decodes() {
         let (engine, _) = fresh_engine();
         let host = Host::scratch(800.0, 600.0);
