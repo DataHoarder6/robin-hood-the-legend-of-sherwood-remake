@@ -89,7 +89,8 @@ pub(super) fn quarantine_cache_file(path: &Path, bytes: &[u8]) -> Result<PathBuf
             Err(error) if already_exists(&error) => {
                 // The in-hand bytes are the bound: a candidate longer than
                 // them cannot be the same evidence, so compare only after a
-                // bounded read of `bytes.len() + 1` refuses it.
+                // bounded read with limit `bytes.len()` refuses it (`read_bounded`
+                // reads one byte past its limit to detect growth).
                 let same = crate::persistence_input::read_bounded(
                     &candidate,
                     bytes.len(),
@@ -149,15 +150,20 @@ pub(super) fn quarantine_cache_file_on_disk(path: &Path) -> Result<PathBuf, Stri
         let candidate = path.with_file_name(candidate_name);
         match copy_file_create_new(path, &candidate) {
             Ok(()) => {
-                verify_streaming_copy(path, &candidate, &digest, source_len).map_err(
-                    |problem| {
-                        format!(
-                            "quarantining {} as {}: {problem}",
-                            path.display(),
-                            candidate.display()
-                        )
-                    },
-                )?;
+                if let Err(problem) = verify_streaming_copy(path, &candidate, &digest, source_len) {
+                    // The source changed between the hash and copy passes, so
+                    // this copy is not the evidence its name claims: remove
+                    // it rather than poison that content-addressed name for
+                    // every later attempt at the same evidence. A removal
+                    // failure must not mask the verify error; the next attempt
+                    // still advances past a stale candidate.
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(format!(
+                        "quarantining {} as {}: {problem}",
+                        path.display(),
+                        candidate.display()
+                    ));
+                }
                 return Ok(candidate);
             }
             Err(error) if already_exists(&error) => {
@@ -182,9 +188,9 @@ pub(super) fn quarantine_cache_file_on_disk(path: &Path) -> Result<PathBuf, Stri
 /// Quarantine whichever evidence an unusable cache left: retained bytes go
 /// through the in-memory path, an oversize file through the streaming copy.
 pub(super) fn quarantine_invalid_cache(path: &Path, bytes: &CacheBytes) -> Result<PathBuf, String> {
-    match bytes {
-        CacheBytes::Retained(bytes) => quarantine_cache_file(path, bytes),
-        CacheBytes::OnDisk => quarantine_cache_file_on_disk(path),
+    match bytes.retained() {
+        Some(bytes) => quarantine_cache_file(path, bytes),
+        None => quarantine_cache_file_on_disk(path),
     }
 }
 
