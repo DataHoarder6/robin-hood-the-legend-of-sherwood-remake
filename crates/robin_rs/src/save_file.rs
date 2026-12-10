@@ -1061,6 +1061,17 @@ pub struct GameSaveFile {
     pub game_persistent: GamePersistentState,
 }
 
+// `Engine` deliberately has no `Debug` (its inner graph is snapshot/state-hash
+// only), so this prints the save header and marks the rest omitted instead of
+// deriving — mirroring `PreparedGameSave` above.
+impl std::fmt::Debug for GameSaveFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GameSaveFile")
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The serialized owners of [`robin_engine::coop::CoopRules`] in a save
 /// payload, with whether the owner is mandatory. Enumerated from the engine
 /// graph, not by key-name recursion: an owner added to the graph must be added
