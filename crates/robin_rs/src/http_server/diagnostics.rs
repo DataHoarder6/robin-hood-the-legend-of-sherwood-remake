@@ -253,7 +253,13 @@ fn sherwood_deployment(
                 )
             });
             Some(serde_json::json!({
-                "pc_id": id,
+                // The entity-table index as a bare number, not the `EntityId`
+                // enum: `{"SelectPc": {"pc_id": {"Pc": N}}}` is the command
+                // wire shape, and the index is what the driver echoes back in
+                // it. Publishing the enum here would make every candidate
+                // fail a numeric check downstream (gate6 H39/H40: every HQ
+                // requirement reported unavailable, zero selects posted).
+                "pc_id": id.index(),
                 "campaign_character": campaign_character,
                 "profile_index": profile_idx.map(|idx| idx.0),
                 "selected": selected.contains(&id),

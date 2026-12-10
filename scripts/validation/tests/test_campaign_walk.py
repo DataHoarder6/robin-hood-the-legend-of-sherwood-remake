@@ -2121,11 +2121,13 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
 
         run.compose_hq_mission_team(host, 22)
 
+        # The published `pc_id` is the bare entity index; the command
+        # wire shape wraps it as the `EntityId` enum `{"Pc": N}`.
         self.assertEqual(posts, [
             ("hq_unselect", "/command", "UnselectAllPcs"),
-            ("hq_select", "/command", {"SelectPc": {"pc_id": 51, "append": True}}),
-            ("hq_select", "/command", {"SelectPc": {"pc_id": 64, "append": True}}),
-            ("hq_select", "/command", {"SelectPc": {"pc_id": 70, "append": True}}),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": {"Pc": 51}, "append": True}}),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": {"Pc": 64}, "append": True}}),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": {"Pc": 70}, "append": True}}),
         ])
         selected = [call.kwargs for call in run.events.event.call_args_list
                     if call.args[0] == "hq_mission_team_selected"]
@@ -2161,8 +2163,8 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
 
         self.assertEqual(posts, [
             ("hq_unselect", "/command", "UnselectAllPcs"),
-            ("hq_select", "/command", {"SelectPc": {"pc_id": 51, "append": True}}),
-            ("hq_select", "/command", {"SelectPc": {"pc_id": 64, "append": True}}),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": {"Pc": 51}, "append": True}}),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": {"Pc": 64}, "append": True}}),
         ])
         self.assertNotIn("hq_team_requirement_unavailable",
                          [call.args[0] for call in run.events.event.call_args_list])
@@ -2191,6 +2193,40 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
 
         names = [call.args[0] for call in run.events.event.call_args_list]
         self.assertIn("hq_team_requirement_unavailable", names)
+
+    def test_hq_team_composition_drops_a_candidate_without_a_numeric_pc_id(self):
+        """A non-numeric `pc_id` is dropped loudly, never silently staffed.
+
+        The published shape carries the bare entity index. Gate6 shipped
+        the `EntityId` enum (`{"Pc": N}`), every candidate failed the
+        numeric check, each requirement read as unavailable, and no
+        select was ever posted — the HQ walk hung on StartMission.
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {
+                "mission_idx": 22,
+                "committed": False,
+                "beam_mes": 2,
+                "required_characters": [0],
+                "required_actions": [],
+                "team_requirements_met": False,
+                "candidates": [
+                    {"pc_id": {"Pc": 51}, "profile_index": 0, "selected": False,
+                     "satisfies": ["character:0"]},
+                ],
+            },
+        }})
+        run.post = mock.Mock(return_value={"ok": True})
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_candidate_without_pc_id", names)
+        self.assertIn("hq_team_requirement_unavailable", names)
+        run.post.assert_not_called()
 
     def test_hq_team_composition_is_a_no_op_without_a_matching_surface(self):
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)

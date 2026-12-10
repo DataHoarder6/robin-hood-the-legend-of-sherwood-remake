@@ -2599,10 +2599,18 @@ class ScenarioRun:
         deployment = surface.get("deployment") if isinstance(surface, dict) else None
         if not isinstance(deployment, dict) or deployment.get("mission_idx") != index:
             return
-        candidates = [
-            candidate for candidate in deployment.get("candidates") or []
-            if isinstance(candidate, dict) and isinstance(candidate.get("pc_id"), int)
-        ]
+        # The candidates are published with a bare numeric `pc_id` (the
+        # entity-table index a `SelectPc` command echoes back as
+        # `{"Pc": N}`); a candidate without one cannot be selected, so
+        # drop it and say so rather than silently staffing nothing.
+        candidates = []
+        for candidate in deployment.get("candidates") or []:
+            if isinstance(candidate, dict) and isinstance(candidate.get("pc_id"), int) \
+                    and not isinstance(candidate.get("pc_id"), bool):
+                candidates.append(candidate)
+            else:
+                self.events.event("hq_candidate_without_pc_id", peer=host.name,
+                                  mission_idx=index, candidate=candidate)
         required = [f"character={profile}"
                     for profile in deployment.get("required_characters") or []]
         required += [f"action={action}"
@@ -2639,7 +2647,7 @@ class ScenarioRun:
                   "HQ team unselect")
         for pc_id in chosen:
             self.post(host, "hq_select", "/command",
-                      {"SelectPc": {"pc_id": pc_id, "append": True}},
+                      {"SelectPc": {"pc_id": {"Pc": pc_id}, "append": True}},
                       f"HQ team select {pc_id}")
         self.events.event("hq_mission_team_selected", peer=host.name,
                           mission_idx=index, pc_ids=chosen, required=required)
