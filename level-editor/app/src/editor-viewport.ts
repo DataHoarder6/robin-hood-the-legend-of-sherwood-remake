@@ -1571,6 +1571,7 @@ export class EditorViewport {
     this.nativeSurface.update(this.nativePreviewPixels());
   }
   clearNativeArtPresentation() {
+    if (this.disposed) return;
     this.physicalNativeEffectsEnabled = false;
     this.physicalNativeReceiverEnabled = false;
     this.physicalNativeEffects = undefined;

@@ -1424,6 +1424,7 @@ test("native artwork mode requires a loaded mounted preview and retires on missi
   // This minimal control stub is not a mounted OrbitControls instance.
   internal.orbit = undefined as unknown as { enabled: boolean };
   viewport.dispose();
+  assert.doesNotThrow(() => viewport.clearNativeArtPresentation());
   assert.throws(() => viewport.setStatePresentationMode("native-art"), /not ready/);
 });
 
