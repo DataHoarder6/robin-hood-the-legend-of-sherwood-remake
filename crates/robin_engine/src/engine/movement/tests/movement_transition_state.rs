@@ -1214,6 +1214,9 @@ mod suite {
                 ));
             element.sprite.position_iface.set_anti_collision_on(false);
             element.set_position_map(MapPoint::new(50.0, 50.0));
+            element.set_sector(Some(
+                crate::position_interface::SectorHandle::new(0).unwrap(),
+            ));
             let owner = engine.add_test_entity(Entity::Pc(ActorPc {
                 element,
                 actor: ActorData::default(),
