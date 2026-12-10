@@ -4,6 +4,7 @@
 
 use super::runtime::TimelineFrame;
 use crate::host::Host;
+#[cfg(test)]
 use crate::multiplayer::NetEventSender;
 use crate::rewind::RewindBuffer;
 use robin_engine::engine::{Engine, LevelAssets};

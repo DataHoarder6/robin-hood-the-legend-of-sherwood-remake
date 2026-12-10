@@ -159,7 +159,12 @@ impl Event {
         #[cfg(not(test))]
         let isolated = false;
         if !isolated {
+            #[cfg(not(target_arch = "wasm32"))]
             let record = super::surface()
+                .events
+                .push(kind, seat, frame, detail.clone());
+            #[cfg(target_arch = "wasm32")]
+            super::surface()
                 .events
                 .push(kind, seat, frame, detail.clone());
             // The ring is already consistent; the file has its own lock so a

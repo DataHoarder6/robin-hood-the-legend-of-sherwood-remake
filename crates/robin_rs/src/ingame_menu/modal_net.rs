@@ -2,6 +2,7 @@ use robin_engine::multiplayer as engine_multiplayer;
 use robin_engine::player_command::{DialogResult, ModalKind, PlayerId};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
 use crate::multiplayer::NetEventSender;
 use crate::observability::EventKind;
 
