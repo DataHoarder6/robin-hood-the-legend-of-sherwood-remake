@@ -140,3 +140,38 @@ build/release/CI audit; tick hotspot code audit.
   content-transfer bounds (130MiB cap, pre-allocation length checks, final
   hash before mount). Campaign decision needed: is open direct-connect
   (anyone with endpoint id) intended, or invite-only? That decides P1-1 severity.
+- **Reconnect/seat lifecycle + modal lifecycle + peer-input invariant audits**
+  (stale tree; coordinator spot-verified on `fork/main`):
+  - Reconnect D1 (duplicate cached BeginSim, fresh epochs → fatal on mid-mission
+    reconnect), D2 (no barrier deadlines), D3 (ephemeral native client key burns
+    seat on process restart) all **appear fixed/redesigned on `fork/main`**:
+    single `NetMsg::BeginSim` send site fed from the cached `begun` tuple,
+    `READY_BUDGET_MS = 120_000` with `ReadyDecision::Expired` eviction +
+    `forced_frame`, and `client_transport_key()` derived from the durable
+    install seed ("a process restart reclaims the same authenticated owner").
+    Integration must still add the missing mid-mission reconnect regression
+    test (existing tests are frame-0 only) to prove D1 stays fixed.
+  - Modal P0 (all-ack barrier wedges forever on a dead peer) — stale-tree
+    verified. `fork/main` comments indicate a quorum redesign ("roster …
+    never who a page waits for"), disposition **re-trace required**: confirm
+    a permanently-disconnected seat cannot block a story decision there.
+    Modal P1s to recheck: host-fail strands modal clients in reconnect loop,
+    filtered/unrenderable items orphaning active occurrences, HTTP/headless
+    hosts bypassing all-ack entirely, Restart/Load bypass.
+  - Invariant-audit new P0s (stale-tree verified; `fork/main` clamp status
+    unconfirmed, each has a cheap targeted test — carry as high-priority
+    re-verification items): peer `ReadyToSim{u32::MAX}` poisoning the barrier
+    release frame; one bogus-session `ModalProposal` fatally killing the host
+    mission instead of dropping that peer; unbounded host clock fields
+    (`start_epoch_ms`, StateHash `clock_frame`/`ms_until_next_frame`) freezing
+    or spinning clients; far-future `origin_frame` inputs and hash frames
+    accumulating unbounded (`fork/main` `peer_hashes.retain` pruning exists —
+    verify bounds); commit-path `panic!` on closed detached writer (fork/main
+    shows `writer_closed` typed errors in places — recheck remaining panics);
+    nested bitcode length prefixes bounded only by outer frame size
+    (needs fuzz/alloc-limit confirmation).
+  - Reconnect P1s to recheck on `fork/main`: re-Prepare fatal after
+    ack-then-disconnect (D4), browser reconnect unbounded/host-restart loop
+    (D5), lost Commit wedge, non-atomic snapshot adoption vs in-flight
+    BroadcastInput (D8), modal quorum over dead seats (D10, see modal above),
+    half-open transport deadlines (D11).
