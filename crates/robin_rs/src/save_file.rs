@@ -3081,13 +3081,17 @@ mod tests {
             save.replay_identity().unwrap()
         );
         // The browser transport carries the same sealed envelope.
+        // `open_browser_blob` returns the transport value verbatim: the JSON
+        // string literal `encode_browser_blob` produced for the sealed text.
+        // Unwrapping that one layer must recover the native sealed bytes.
         let encoded = crate::savegame::autosave_store::encode_browser_save(&save).unwrap();
         let opened = crate::savegame::autosave_store::open_browser_blob(
             &encoded,
             crate::persistence_input::BlobLimits::SAVE,
         )
         .unwrap();
-        assert_eq!(opened.as_bytes(), sealed.as_slice());
+        let carried_sealed: String = serde_json::from_str(&opened).unwrap();
+        assert_eq!(carried_sealed.as_bytes(), sealed.as_slice());
         let decoded = crate::savegame::autosave_store::decode_browser_save(&encoded).unwrap();
         assert_eq!(
             decoded.replay_identity().unwrap(),
