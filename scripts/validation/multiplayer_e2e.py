@@ -92,6 +92,21 @@ BARRIER_DEADLINE_S = TRANSITION_WATCHDOG_S + WATCHDOG_MARGIN_S
 # issued against a still-live map-selection screen, far below the barrier's
 # commit budget: a refusal must name the choice, not spend a whole deadline.
 DEPLOYMENT_READBACK_S = 10
+# Replicated `SelectPc` commands are stamped for
+# `max(now, origin) + INPUT_DELAY_FRAMES` and applied in the pre-tick
+# drain at exactly that frame; `/host-debug` drains post-tick, so the
+# earliest truthful `selected` readback is snapshot frame >
+# post_frame + INPUT_DELAY_FRAMES (robin_engine::multiplayer). The HQ
+# proof poll waits for that window — and for admission to open, since
+# pre-BeginSim posts are deferred and flushed at gate-open — before it
+# may call a select unheld. Mirrored here because the harness cannot
+# import the engine constant; keep the values identical.
+INPUT_DELAY_FRAMES = 2
+# The frame-aware proof poll is bounded far below the barrier budget:
+# the application window is a handful of frames once the gate opens, so
+# a select still unheld after this many seconds past its window is a
+# genuine engine reject, named loudly before deploying.
+HQ_SELECTION_PROOF_WINDOW_S = 30
 # A run settles once no peer has advanced a frame or its admission phase for
 # this long: longer than INITIAL_CONNECT_TIMEOUT (15 s,
 # crates/robin_rs/src/multiplayer/client_session.rs), so a peer that is silently
@@ -2766,28 +2781,98 @@ class ScenarioRun:
         for pc_id in chosen:
             post_select(pc_id)
         # Proof-read the selection the walk will read. A posted `SelectPc`
-        # is not proof the PC is held in `seats[0].selection`: the engine
-        # rejects a select for a PC `is_pc_selectable` refuses (inactive,
-        # dead, unconscious, ...) and the driver cannot tell from the
-        # command reply. H39 mission 22 posted [51, 20, 58, 73, 55], but
-        # PC 20 — the only `LittleJohnCarry` carrier picked — never held,
-        # so char 22 never entered the team and `StartMission` never
-        # enabled while the other four filled the quota. For each
-        # requirement, some selectable satisfier must publish
-        # `selected: true` in a fresh readback; otherwise select the next
+        # is NOT proof the PC is held in `seats[0].selection`, and an
+        # immediate same-batch readback is NOT proof it was rejected: a
+        # replicated `SelectPc` is stamped for
+        # `max(now, origin) + INPUT_DELAY_FRAMES` (2,
+        # robin_engine::multiplayer) and applied in the pre-tick drain at
+        # exactly that frame; `/host-debug` drains post-tick, so the
+        # earliest true `selected` readback is snapshot frame >
+        # post_frame + INPUT_DELAY_FRAMES. Commands posted before
+        # BeginSim are deferred and flushed at gate-open with a fresh
+        # origin, so nothing can hold while admission is still waiting.
+        # H39 mission 22 (frame 0 throughout, 0 frames between posts and
+        # proof reads): Robin PC 51 passed instantly because it was
+        # pre-selected; the proof loop then read PC 20 before its target
+        # frame, declared it failed, read PC 70 the same way, and raised
+        # before Tie was ever proof-checked — a race, not a reject. So
+        # proof-reading is frame-aware: after posting a satisfier, poll
+        # until admission is `running` AND the `/state` frame is past the
+        # application window, and only then judge held. A PC still unheld
+        # after that window is a genuine reject (the engine refuses a PC
+        # `is_pc_selectable` rejects — inactive, dead, unconscious, ... —
+        # which the command reply does not distinguish): try the next
         # satisfier, and fail before deploying when none holds.
-        def held_pc_ids():
-            proof_surface = self.hq_surface(host, "HQ team selection proof")
-            proof_deployment = (proof_surface.get("deployment")
-                                if isinstance(proof_surface, dict) else None)
-            if not isinstance(proof_deployment, dict):
-                return set()
-            return {candidate["pc_id"]
-                    for candidate in proof_deployment.get("candidates") or []
-                    if isinstance(candidate, dict)
-                    and isinstance(candidate.get("pc_id"), int)
-                    and not isinstance(candidate.get("pc_id"), bool)
-                    and candidate.get("selected") is True}
+        def host_frame_and_admission():
+            sample = self.answer(host, "/state", None,
+                                 "HQ team selection proof frame")
+            if not isinstance(sample, dict):
+                return None, None
+            multiplayer = sample.get("multiplayer") or {}
+            admission = multiplayer.get("admission") if isinstance(
+                multiplayer, dict) else None
+            return sample.get("frame"), admission
+
+        def applied_window_open(post_frame):
+            frame, admission = host_frame_and_admission()
+            if admission == "running" and isinstance(frame, int) \
+                    and isinstance(post_frame, int):
+                return frame > post_frame + INPUT_DELAY_FRAMES
+            # No mission transport (single-player proof): there is no
+            # BeginSim gate and no input delay to wait out, so an advanced
+            # frame alone proves the application window has passed.
+            if admission is None and isinstance(frame, int) \
+                    and isinstance(post_frame, int):
+                return frame > post_frame
+            return False
+
+        def held_after_application(pc_id, post_frame):
+            """Poll until the select's application window has passed.
+
+            Bounded by [`HQ_SELECTION_PROOF_WINDOW_S`]: the application
+            window is a handful of frames once the gate opens, so a
+            timeout (frame never advanced, gate never opened, or the PC
+            still unheld past the window) is reported as unheld with the
+            last frame and admission named, never as an infinite poll.
+            """
+            deadline = time.monotonic() + HQ_SELECTION_PROOF_WINDOW_S
+            settled = False
+            while True:
+                proof_surface = self.hq_surface(
+                    host, "HQ team selection proof")
+                proof_deployment = (proof_surface.get("deployment")
+                                    if isinstance(proof_surface, dict)
+                                    else None)
+                held = set()
+                if isinstance(proof_deployment, dict):
+                    held = {candidate["pc_id"]
+                            for candidate in proof_deployment.get(
+                                "candidates") or []
+                            if isinstance(candidate, dict)
+                            and isinstance(candidate.get("pc_id"), int)
+                            and not isinstance(candidate.get("pc_id"), bool)
+                            and candidate.get("selected") is True}
+                if pc_id in held and applied_window_open(post_frame):
+                    return True
+                if applied_window_open(post_frame):
+                    # The window has passed and this readback is the
+                    # first that could truthfully show the PC held: a PC
+                    # absent from it is a genuine reject, not a race.
+                    # One settled re-read at the same window guards
+                    # against a flickering snapshot, then judge.
+                    if settled:
+                        return False
+                    settled = True
+                    continue
+                if time.monotonic() >= deadline:
+                    frame, admission = host_frame_and_admission()
+                    self.events.event(
+                        "hq_selection_proof_window_timed_out",
+                        peer=host.name, mission_idx=index,
+                        pc_ids=[pc_id], post_frame=post_frame,
+                        frame=frame, admission=admission)
+                    return False
+                time.sleep(0.1)
 
         for requirement in required:
             kind, _, value = requirement.partition("=")
@@ -2801,11 +2886,16 @@ class ScenarioRun:
                 # satisfier). There is no posted select to proof.
                 continue
             for pc_id in satisfiers:
+                post_frame, _ = host_frame_and_admission()
                 if pc_id not in chosen_set:
                     post_select(pc_id)
                     chosen.append(pc_id)
                     chosen_set.add(pc_id)
-                if pc_id in held_pc_ids():
+                # A candidate already held from an earlier requirement's
+                # post was applied in that post's window; re-proofing it
+                # here only needs a fresh readback.
+                if post_frame is None \
+                        or held_after_application(pc_id, post_frame):
                     break
                 self.events.event("hq_selection_proof_failed", peer=host.name,
                                   mission_idx=index, pc_ids=[pc_id],
@@ -2813,10 +2903,12 @@ class ScenarioRun:
             else:
                 raise ScenarioDeadline(
                     f"{host.name}: mission {index} requirement {requirement} "
-                    f"is not held in the host selection: PC(s) {satisfiers} "
-                    f"do not appear selected in the engine readback after "
-                    f"the driver selected them, so the deployment walk "
-                    f"would never admit a satisfier — failing before deploy")
+                    f"is not held in the host selection after the application "
+                    f"window (admission running, frame past post + "
+                    f"{INPUT_DELAY_FRAMES}): PC(s) {satisfiers} do not appear "
+                    f"selected in the engine readback after the driver "
+                    f"selected them, so the deployment walk would never "
+                    f"admit a satisfier — failing before deploy")
         self.events.event("hq_mission_team_selected", peer=host.name,
                           mission_idx=index, pc_ids=chosen, required=required)
 

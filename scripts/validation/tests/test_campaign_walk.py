@@ -2092,10 +2092,22 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         first read publishes the fixture as-is, later reads publish
         `selected` from what `post` selected.
         """
-        live = {"selected": set(), "reads": 0}
+        live = {"selected": set(), "reads": 0, "frame": 100}
 
         def answer(peer, path, body, description):
             live["reads"] += 1
+            if path == "/state":
+                # The frame the proof polls: it starts at 100 and
+                # advances with every `/host-debug` readback the driver
+                # takes, so the application window opens on the poll
+                # after a post while the first read still publishes the
+                # fixture as-is (the single-player shape: no transport,
+                # so an advanced frame alone opens the window).
+                frame = live["frame"]
+                live["frame"] += 1
+                return {"frame": frame, "map": "sherwood",
+                        "multiplayer": None,
+                        "campaign": campaign_facts(current_mission=0)}
             if live["reads"] == 1:
                 return {"sherwood_hud": {"deployment": deployment}}
             published = dict(deployment)
@@ -2686,10 +2698,21 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         ]
         live = {"selected": set()}
         reads = [0]
+        posts_at = [0]
 
         def answer(peer, path, body, description):
             reads[0] += 1
-            shown = selected_by_read(reads[0], set(live["selected"]))
+            if path == "/state":
+                # The frame the proof polls, derived from the read
+                # count since the last SelectPc post: the host frame
+                # does not advance between a post and the readback the
+                # old same-batch proof took immediately after it, and
+                # only the frame-aware proof's repeated polls move it
+                # past the application window.
+                return {"frame": len(posts_at) - 1 + (reads[0] - posts_at[-1]),
+                        "multiplayer": {"admission": "running"}}
+            shown = selected_by_read(reads[0] - posts_at[-1],
+                                     set(live["selected"]))
             published = []
             for candidate in candidates:
                 clone = dict(candidate)
@@ -2716,6 +2739,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                 live["selected"].clear()
             elif isinstance(body, dict) and "SelectPc" in body:
                 live["selected"].add(body["SelectPc"]["pc_id"]["Pc"])
+                posts_at.append(reads[0])
             return {"ok": True}
 
         run.post = mock.Mock(side_effect=post)
@@ -2735,11 +2759,13 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         not in-engine selected, it re-selects the next satisfier of that
         requirement (PC 63) before any deployment message is posted.
         """
-        def selected_by_read(count, live_selected):
-            # The compose-time read publishes nobody selected; every later
-            # read publishes the live selection minus PC 20, which the engine
-            # never held despite the posted select.
-            if count == 1:
+        def selected_by_read(since_post, live_selected):
+            # The compose-time and immediate post readbacks publish
+            # nobody selected; later reads publish the live selection
+            # minus PC 20, which the engine never held despite the
+            # posted select — a genuine reject, judged only after the
+            # frame-aware proof's application window.
+            if since_post <= 1:
                 return set()
             return live_selected - {20}
 
@@ -2758,6 +2784,40 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                           if isinstance(body, dict) and "SelectPc" in body]
         self.assertEqual(selected_posts, [51, 20, 58, 73, 55, 63])
 
+    def test_hq_selection_proof_waits_for_the_application_window(self):
+        """A select absent at frame 0 but held past post+2 is NOT a reject.
+
+        int-h39h40-r2 mission 22: frame stayed 0 between the posts and
+        the proof reads, so the old same-batch proof read PC 20 before
+        its target frame (`max(now, origin) + INPUT_DELAY_FRAMES`),
+        declared it failed, read PC 70 the same way, and raised before
+        Tie was ever checked — Robin PC 51 had passed only because it
+        was pre-selected. The frame-aware proof must poll past the
+        window and then find PC 20 held, posting no retry select for it.
+        """
+        def selected_by_read(since_post, live_selected):
+            # Nothing is published selected in the readback taken
+            # immediately after a post (the int-h39h40-r2 race: frame
+            # still at the post frame, the replicated command's target
+            # frame not yet reached); once the proof has polled past
+            # the application window the live selection (applied in
+            # the pre-tick drain) is truthful.
+            if since_post <= 1:
+                return set()
+            return set(live_selected)
+
+        run, host, posts, live = self.hq_proof_run(selected_by_read)
+
+        run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertNotIn("hq_selection_proof_failed", names)
+        selected_posts = [body["SelectPc"]["pc_id"]["Pc"] for _, _, body in posts
+                          if isinstance(body, dict) and "SelectPc" in body]
+        # PC 20 held once its window opened: no retry select (63) was
+        # posted for LittleJohnCarry.
+        self.assertEqual(selected_posts, [51, 20, 58, 73, 55])
+
     def test_hq_selection_proof_fails_loudly_when_no_satisfier_holds(self):
         """No held satisfier for a requirement fails before deploying.
 
@@ -2766,8 +2826,8 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         before `CampaignSelectNextMission`/msg1000 is ever posted — never
         commit a team the walk cannot complete and hang on `StartMission`.
         """
-        def selected_by_read(count, live_selected):
-            if count == 1:
+        def selected_by_read(since_post, live_selected):
+            if since_post <= 1:
                 return set()
             return live_selected - {20, 63}
 
