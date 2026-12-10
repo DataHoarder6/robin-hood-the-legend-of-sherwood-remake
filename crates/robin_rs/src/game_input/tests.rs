@@ -1216,6 +1216,7 @@ fn add_mounted_soldier(engine: &mut Engine, x: f32, y: f32) -> EntityId {
             ..Default::default()
         },
         soldier: SoldierData {
+            cached_camp: robin_engine::element_kinds::Camp::Lacklandists,
             rider: true,
             ..Default::default()
         },
