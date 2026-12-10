@@ -2355,6 +2355,7 @@ impl Campaign {
     ) -> usize {
         let sherwood_idx = self.get_sherwood_mission_idx();
 
+        let mut refused_pseudo_idx: Option<usize> = None;
         if let Some(next_idx) = self.next_mission_idx
             && self.mission_is_pseudo(next_idx, profiles)
         {
@@ -2363,12 +2364,17 @@ impl Campaign {
             // zero beam-me quota, so determine_next_mission must never
             // launch it. Clear only the commit and fall through to the
             // no-commit derivation below, which returns to Sherwood and
-            // leaves the Pseudo as the blazon candidate.
+            // leaves the Pseudo as the blazon candidate. The derivation
+            // must not resurrect the singleton auto-launch either: the
+            // player chose the blazon event, so autonomous selection of
+            // the lone remaining playable mission would override that
+            // choice and drop the Pseudo from the blazon slot.
             tracing::warn!(
                 "Campaign: next mission {next_idx} is a Pseudo campaign event; refusing to \
                  launch it and re-deriving accessible missions from Sherwood"
             );
             self.next_mission_idx = None;
+            refused_pseudo_idx = Some(next_idx);
         }
 
         if let Some(next_idx) = self.next_mission_idx {
@@ -2377,6 +2383,15 @@ impl Campaign {
             self.current_mission_idx = Some(next_idx);
             self.next_mission_idx = None;
         } else {
+            // A Pseudo blazon event pending before derivation: the
+            // derivation's filters may drop it from the pool and clear
+            // `blazon_mission_idx`, but the player's blazon choice must
+            // survive. Capture it now; restore after derivation when
+            // still offerable.
+            let pending_pseudo_blazon = self.blazon_mission_idx.filter(|&idx| {
+                self.mission_is_pseudo(idx, profiles) && self.mission_can_be_offered(idx)
+            });
+
             // Determine missions that can be played
             self.determine_accessible_missions(sim, profiles);
 
@@ -2394,7 +2409,15 @@ impl Campaign {
                 self.set_mission_done(true, Some(idx), profiles);
             }
 
-            if self.accessible_mission_indices.len() == 1
+            // The singleton shortcut is also suppressed while a Pseudo
+            // blazon event is pending: Sherwood is where conversion
+            // happens, and suggested_next_mission already ranks the
+            // pending Pseudo above every playable mission. Launch
+            // derivation must not contradict that ranking by silently
+            // auto-launching past it.
+            if refused_pseudo_idx.is_none()
+                && pending_pseudo_blazon.is_none()
+                && self.accessible_mission_indices.len() == 1
                 && !self.missions[self.accessible_mission_indices[0]]
                     .profile(profiles)
                     .pass_through_hq
@@ -2409,6 +2432,23 @@ impl Campaign {
                 self.add_all_to_mission_team();
                 self.last_mission_idx = self.current_mission_idx;
                 self.current_mission_idx = Some(sherwood_idx);
+            }
+
+            // A refused or pending Pseudo stays the blazon candidate:
+            // the derivation's filters may have dropped it from the
+            // pool (location tie-break, chance filters), but the
+            // player's blazon choice must survive. Restore it when
+            // still offerable; a won Pseudo is progress, not a
+            // candidate, and stays out.
+            let blazon_candidate = refused_pseudo_idx.or(pending_pseudo_blazon);
+            if let Some(pseudo_idx) = blazon_candidate
+                && self.mission_can_be_offered(pseudo_idx)
+                && self.blazon_mission_idx != Some(pseudo_idx)
+            {
+                self.blazon_mission_idx = Some(pseudo_idx);
+                if !self.accessible_mission_indices.contains(&pseudo_idx) {
+                    self.push_accessible_mission(pseudo_idx, profiles);
+                }
             }
         }
 
