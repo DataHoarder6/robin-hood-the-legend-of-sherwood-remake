@@ -207,7 +207,7 @@ impl OriginalElementOrder {
             let missing = entities
                 .occupied()
                 .map(|(id, _)| id)
-                .find(|id| self.order_by_entity.get(id).is_none());
+                .find(|id| !self.order_by_entity.contains_key(id));
             panic!(
                 "entity {} has no authoritative Original creation order",
                 missing.expect("occupied entity count exceeds Original element entries")
