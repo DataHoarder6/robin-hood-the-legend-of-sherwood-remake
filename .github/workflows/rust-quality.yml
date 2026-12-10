@@ -43,15 +43,17 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
         # The wasm-release artifact's plan: the build plan, profiles, toolchain
-        # and devShell it builds with, and the check that verifies it. A push
-        # (or dispatch) always builds it; a pull request only for these paths.
+        # and devShell it builds with, the check that verifies it, the lockfile
+        # and vendored rilua it compiles against, and the admission crate this
+        # suite checks. A push (or dispatch) always builds it; a pull request
+        # only for these paths.
         run: |
           if [ "$EVENT" != pull_request ]; then
             echo 'wasm-release=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git fetch --no-tags --depth=1 origin "$BASE"
-          if git diff --name-only FETCH_HEAD HEAD | grep -qE '^(wasm-www/scripts/|wasm-www/runtime-contract\.json$|Cargo\.toml$|\.cargo/config\.toml$|flake\.(nix|lock)$|rust-toolchain\.toml$|scripts/(check-wasm-release-artifact\.sh|wasm-threads\.cargo-config\.toml|install_pinned_wasm_bindgen\.sh)$)'; then
+          if git diff --name-only FETCH_HEAD HEAD | grep -qE '^(wasm-www/scripts/|wasm-www/runtime-contract\.json$|Cargo\.toml$|Cargo\.lock$|\.cargo/config\.toml$|flake\.(nix|lock)$|rust-toolchain\.toml$|crates/robin_replay_admission_wasm/|vendor/rilua/|scripts/(check-quality\.sh|check-wasm-release-artifact\.sh|quality-preflight\.sh|runtime-hosts\.sh|wasm-threads\.cargo-config\.toml|install_pinned_wasm_tools\.sh|install_pinned_wasm_bindgen\.sh)$)'; then
             echo 'wasm-release=true' >> "$GITHUB_OUTPUT"
           else
             echo 'wasm-release=false' >> "$GITHUB_OUTPUT"
@@ -84,8 +86,9 @@ jobs:
         run: rustup show active-toolchain
 
       - name: Install pinned cargo-deny
-        # Version from the nixpkgs pin in flake.lock, read with
-        # `nix eval --raw nixpkgs#cargo-deny.version`.
+        # Standalone pin: cargo-deny is not in flake.nix's devShell, and the
+        # nixpkgs pin in flake.lock ships 0.20.2, so this tracks upstream
+        # cargo-deny releases directly. Bump deliberately, not with the lock.
         run: cargo install cargo-deny --version 0.21.0 --locked
 
       - name: Check advisories, bans, licenses and sources
@@ -161,8 +164,8 @@ jobs:
 
       - name: Install pinned cargo-nextest
         # The suites that invoke nextest are the preflight tool table's answer,
-        # not a list here. Version from the nixpkgs pin in flake.lock, read with
-        # `nix eval --raw nixpkgs#cargo-nextest.version`.
+        # not a list here. Version matches `pkgs.cargo-nextest` in flake.nix,
+        # sourced from the nixpkgs pin in flake.lock; bump both together.
         run: |
           if bash scripts/quality-preflight.sh "${{ matrix.suite }}" --print-tools | grep -qx cargo-nextest; then
             cargo install cargo-nextest --version 0.9.149 --locked
