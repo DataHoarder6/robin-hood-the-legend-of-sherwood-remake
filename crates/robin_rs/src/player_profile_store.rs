@@ -119,7 +119,23 @@ mod tests {
             manager.active_index = Some(active_index);
             let mut native = vec![b' '; 8193];
             native.extend(serde_json::to_vec(&manager).unwrap());
-            let browser = encode_profile_archive(&manager).unwrap();
+            // Publication refuses the tampered manager, so the 99 case seals
+            // it by hand with a correct sha256: only semantic admission
+            // (`validate_archive`) can then reject it, on both arms alike.
+            let browser = if active_index == 0 {
+                encode_profile_archive(&manager).unwrap()
+            } else {
+                use sha2::{Digest, Sha256};
+                let manager_json = serde_json::to_string(&manager).unwrap();
+                let manager_raw = serde_json::value::RawValue::from_string(manager_json).unwrap();
+                let sha256 = hex::encode(Sha256::digest(manager_raw.get().as_bytes()));
+                serde_json::to_string(&ProfileArchiveEnvelope {
+                    schema_version: PROFILE_ARCHIVE_SCHEMA_VERSION,
+                    sha256,
+                    manager: &manager_raw,
+                })
+                .unwrap()
+            };
             let native =
                 decode_native_archive(std::io::BufReader::new(native.as_slice()), "selected");
             let browser = decode_profile_archive(&browser, "selected");
@@ -132,8 +148,15 @@ mod tests {
                     serde_json::to_value(browser).unwrap()
                 );
             } else {
-                assert_eq!(native.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
-                assert_eq!(browser.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+                for error in [native.unwrap_err(), browser.unwrap_err()] {
+                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("invalid active player-profile index"),
+                        "{error}"
+                    );
+                }
             }
         }
     }
