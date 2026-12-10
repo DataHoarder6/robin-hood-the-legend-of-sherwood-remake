@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::TickCtx;
+use crate::engine::test_support::square_sector;
 
 fn send_message_element(
     level: u16,
@@ -308,6 +309,22 @@ fn send_message_callback_precedes_later_move_translation() {
     engine.place_map(mover, crate::coordinates::MapPoint::new(0.0, 0.0));
     engine.ent_mut(mover).position_iface_mut().set_move_box(
         crate::coordinates::MoveBox::from_coords(-4.0, -4.0, 4.0, 4.0),
+    );
+    // The dispatched Move requires the owner's sector; assign the installed
+    // ordinary motion sector 0 containing (0, 0) and the (20, 0) destination.
+    engine.elem_mut(mover).set_sector(Some(
+        crate::position_interface::SectorHandle::new(0).unwrap(),
+    ));
+    engine.world.fast_grid_mut().size_map(8, 8);
+    engine.world.fast_grid_mut().allocate_layers(1);
+    engine.world.fast_grid_mut().add_sector(
+        square_sector(
+            0,
+            0,
+            crate::coordinates::MapPoint::new(0.0, 0.0),
+            crate::coordinates::MapPoint::new(200.0, 200.0),
+        ),
+        0,
     );
 
     let mut movement =
