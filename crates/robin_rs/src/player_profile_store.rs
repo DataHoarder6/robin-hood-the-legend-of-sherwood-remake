@@ -593,11 +593,11 @@ pub(crate) const PROFILE_ARCHIVE_PRE_ENVELOPE_SCHEMA_VERSION: u32 = 1;
 /// One envelope for the profile archive on every platform.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProfileArchiveEnvelope<'a, T = PlayerProfileManager> {
+struct ProfileArchiveEnvelope<'a> {
     schema_version: u32,
     sha256: String,
     #[serde(borrow)]
-    manager: std::borrow::Cow<'a, T>,
+    manager: &'a serde_json::value::RawValue,
 }
 
 /// Why one profile archive was refused before it was trusted.
@@ -632,7 +632,7 @@ pub(crate) fn encode_profile_archive(manager: &PlayerProfileManager) -> std::io:
     let serialized = serde_json::to_string(&ProfileArchiveEnvelope {
         schema_version: PROFILE_ARCHIVE_SCHEMA_VERSION,
         sha256,
-        manager: std::borrow::Cow::Borrowed(&*manager_raw),
+        manager: &*manager_raw,
     })
     .map_err(|error| std::io::Error::other(ProfileArchiveError::Malformed(error)))?;
     if serialized.len() > crate::persistence_input::PROFILE_ARCHIVE_BYTES {
@@ -691,7 +691,7 @@ pub(crate) fn decode_profile_archive(
     let (manager, schema_version) = if archive_has_manager_field(serialized)
         .map_err(ProfileArchiveError::Malformed)?
     {
-        let envelope: ProfileArchiveEnvelope<'_, serde_json::value::RawValue> =
+        let envelope: ProfileArchiveEnvelope<'_> =
             serde_json::from_str(serialized).map_err(ProfileArchiveError::Malformed)?;
         if envelope.schema_version != PROFILE_ARCHIVE_SCHEMA_VERSION {
             return Err(ProfileArchiveError::UnsupportedSchema {
