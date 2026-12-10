@@ -177,7 +177,8 @@ fn campaign_state(
     let suggested_choice = campaign.suggested_next_mission(&assets.profile_manager);
     let complete = campaign.is_complete(&assets.profile_manager);
     // The map is waiting for a choice when the game is sitting on the HQ with
-    // no committed next mission and a real field mission to launch.
+    // no committed next mission and either a real field mission to launch or
+    // the current Pseudo blazon candidate to resolve.
     let awaiting_choice = !complete
         && campaign.current_mission_idx == Some(campaign.get_sherwood_mission_idx())
         && campaign.next_mission_idx.is_none()
@@ -214,9 +215,10 @@ fn campaign_state(
 ///
 /// `None` unless the campaign is sitting at the HQ with a mission it can name.
 ///
-/// A Pseudo mission is also named here when one is committed: it is a
-/// blazon campaign event with a zero beam-me quota, resolved through the
-/// HUD's men-to-blazon conversion rather than a launch. The blazon facts
+/// A Pseudo mission is also named here when one is committed or is the
+/// current blazon candidate: it is a blazon campaign event with a zero
+/// beam-me quota, resolved through the HUD's men-to-blazon conversion
+/// rather than a launch. The blazon facts
 /// (`blazons_to_win`, `blazons_current`, the three conversion predicates
 /// and the convertible-peasant roster) are the same values the HUD
 /// evaluates, so a driver composes the conversion honestly instead of
@@ -319,6 +321,7 @@ fn sherwood_deployment(
         "control": format!("{:?}", engine.sim_config().coop.control),
         "mission_team_indices": campaign.mission_team_indices,
         "mission_type": format!("{:?}", profile.mission_type),
+        "is_pseudo": campaign.mission_is_pseudo(mission_idx, &assets.profile_manager),
         "beam_mes": profile.number_of_beam_mes,
         "blazons_to_win": profile.number_of_blazons_to_win,
         "blazons_current": campaign.get_value(robin_engine::campaign::CampaignValue::Blazon),

@@ -961,17 +961,21 @@ impl Campaign {
 
     /// The mission the game would offer next, derived without mutating state.
     ///
-    /// A committed Sherwood choice is authoritative. With no commit, a lone
-    /// accessible field mission is the answer; with several, the one the
-    /// campaign map ranks highest wins (offered before replayable before
-    /// locked, with catalogue order breaking ties). Sherwood itself is the HQ
-    /// and is never suggested as a mission to launch. A Pseudo mission is a
-    /// blazon campaign event with no playable level, so it is never
-    /// suggested — including when a restored save committed it — while a
-    /// real mission is reachable.
+    /// A committed Sherwood choice is authoritative, including a Pseudo
+    /// committed as the blazon target. With no commit, an accessible
+    /// Pseudo that is the current blazon candidate is authoritative too:
+    /// it is the campaign event the player is collecting blazons for,
+    /// even though it is never launched. Otherwise the highest-ranked
+    /// accessible playable mission wins (offered before replayable before
+    /// locked, catalogue order breaking ties). Sherwood itself is the HQ
+    /// and is never suggested.
     pub fn suggested_next_mission(&self, profiles: &ProfileManager) -> Option<usize> {
-        if let Some(idx) = self.next_mission_idx
-            && !self.mission_is_pseudo(idx, profiles)
+        if let Some(idx) = self.next_mission_idx {
+            return Some(idx);
+        }
+        if let Some(idx) = self.blazon_mission_idx
+            && self.mission_is_pseudo(idx, profiles)
+            && self.mission_can_be_offered(idx)
         {
             return Some(idx);
         }
@@ -986,11 +990,14 @@ impl Campaign {
     }
 
     /// Whether the mission at `mission_idx` is a Pseudo blazon event.
-    /// Pseudo missions have no playable level and a zero beam-me quota,
-    /// so they are never a playable next mission; they are resolved
-    /// through blazon collection, not a launch (see
+    ///
+    /// A Pseudo may be committed as the blazon target: the HUD's
+    /// ConvertPeasants choice sends `CampaignSelectNextMission`, then
+    /// men-to-blazon mode, and conversion reads that commit. It must
+    /// never be launched as a playable mission: it has no level and a
+    /// zero beam-me quota, so Sherwood cannot admit a team into it (see
     /// [`crate::profiles::MissionProfile::has_mission_level`]).
-    fn mission_is_pseudo(&self, mission_idx: usize, profiles: &ProfileManager) -> bool {
+    pub fn mission_is_pseudo(&self, mission_idx: usize, profiles: &ProfileManager) -> bool {
         self.missions.get(mission_idx).is_some_and(|mission| {
             mission.profile_idx.is_some_and(|pi| {
                 profiles
@@ -2351,12 +2358,15 @@ impl Campaign {
         if let Some(next_idx) = self.next_mission_idx
             && self.mission_is_pseudo(next_idx, profiles)
         {
-            // A Pseudo mission can never be launched: no playable level,
-            // zero beam-me quota. A restored save may have committed one;
-            // drop the commit and re-derive instead of launching it.
+            // A Pseudo may be committed as the blazon target while the
+            // player is at Sherwood, but it has no playable level and a
+            // zero beam-me quota, so determine_next_mission must never
+            // launch it. Clear only the commit and fall through to the
+            // no-commit derivation below, which returns to Sherwood and
+            // leaves the Pseudo as the blazon candidate.
             tracing::warn!(
-                "Campaign: next mission {next_idx} is a Pseudo campaign event; discarding the \
-                 commit and re-deriving accessible missions"
+                "Campaign: next mission {next_idx} is a Pseudo campaign event; refusing to \
+                 launch it and re-deriving accessible missions from Sherwood"
             );
             self.next_mission_idx = None;
         }
@@ -2473,12 +2483,15 @@ impl Campaign {
             "select_next_mission: mission index {target_idx} out of range"
         );
 
-        // A Pseudo mission is a blazon campaign event, never a playable
-        // launch: it has no level and a zero beam-me quota, so Sherwood
-        // can never admit a team into it. Refuse before any state change,
-        // including the history-replay transition a won Pseudo would
-        // otherwise take.
-        if self.mission_is_pseudo(target_idx, profiles) {
+        // A won Pseudo has no history replay to launch: it was resolved
+        // through blazon collection, not played. Refuse that transition
+        // before any state change. An unwon accessible Pseudo is the
+        // legitimate blazon target the HUD commits in ConvertPeasants
+        // mode; selecting it does not launch it (determine_next_mission
+        // owns that refusal).
+        if self.mission_is_pseudo(target_idx, profiles)
+            && self.missions[target_idx].status == MissionStatus::Won
+        {
             return Err(MissionSelectionError::PseudoMission {
                 requested: target_idx,
             });
@@ -2584,16 +2597,19 @@ impl Campaign {
     /// This authoritative debug/ranked path still refuses to abandon a pending
     /// practice return. It logs the named reason and leaves all state unchanged
     /// rather than creating the ordinary-attempt mismatch that #92/#93 hit.
-    /// A Pseudo mission is refused the same way: it has no playable level
-    /// and must never become the committed next mission.
+    /// A won Pseudo is refused the same way, because it cannot be replayed
+    /// as a playable mission; an unwon Pseudo may be forced only as the
+    /// blazon target, and `determine_next_mission` still refuses to launch it.
     pub fn force_next_mission(&mut self, profiles: &ProfileManager, mission_idx: usize) -> bool {
         if self.pending_practice_switch_refused(mission_idx) {
             return false;
         }
-        if self.mission_is_pseudo(mission_idx, profiles) {
+        if self.mission_is_pseudo(mission_idx, profiles)
+            && self.missions[mission_idx].status == MissionStatus::Won
+        {
             tracing::warn!(
                 mission_idx,
-                "refused forced selection of a Pseudo mission as next"
+                "refused forced selection of a won Pseudo mission as next"
             );
             return false;
         }
@@ -3321,18 +3337,25 @@ impl Campaign {
             }
 
             if allow_unaffordable {
-                // The waiver offers a playable mission or nothing: a
-                // Pseudo is a blazon event, never something the player
-                // can be sent to play, however cheap it looks.
-                if self.mission_is_pseudo(i, profiles) {
-                    continue;
-                }
+                // The waiver prefers a playable mission. A Pseudo is a
+                // blazon event, never something the player can be sent
+                // to play, so it is only the last resort when no playable
+                // mission is affordable; rank it after every real mission.
                 let candidate = self.missions[i].profile(profiles);
                 let better = match waived {
                     Some(best) => {
                         let best_profile = self.missions[best].profile(profiles);
-                        (!candidate.obligatory, candidate.priority, i)
-                            < (!best_profile.obligatory, best_profile.priority, best)
+                        (
+                            self.mission_is_pseudo(i, profiles),
+                            !candidate.obligatory,
+                            candidate.priority,
+                            i,
+                        ) < (
+                            self.mission_is_pseudo(best, profiles),
+                            !best_profile.obligatory,
+                            best_profile.priority,
+                            best,
+                        )
                     }
                     None => true,
                 };
@@ -4161,6 +4184,8 @@ mod tests {
             max_gang_size: 10_000,
             life_time: 10,
             access_probability: 100,
+            number_of_blazons_to_win: 3,
+            peasant_to_blazon_quotation: 3,
             number_of_beam_mes: 0,
             ..Default::default()
         });
@@ -4191,15 +4216,32 @@ mod tests {
     }
 
     #[test]
-    fn pseudo_mission_cannot_be_selected_or_forced_as_next() {
+    fn pseudo_mission_is_a_blazon_target_but_never_a_launch() {
         let mut profiles = pseudo_gate_profiles();
         profiles.missions[2].proto_level_filename = "Sherwood".into();
         let mut campaign = achievement_test_campaign(&profiles);
         campaign.accessible_mission_indices = vec![1, 2];
+        campaign.blazon_mission_idx = Some(2);
 
-        assert!(campaign.select_next_mission(Some(2), &profiles).is_err());
+        // The HUD's ConvertPeasants choice commits the Pseudo as the
+        // blazon target. That commit is legitimate state, even though
+        // the mission can never be launched through beam-mes.
+        campaign.select_next_mission(Some(2), &profiles).unwrap();
+        assert_eq!(campaign.next_mission_idx, Some(2));
+        assert!(campaign.mission_is_pseudo(2, &profiles));
+
+        // The launch boundary refuses it and returns to Sherwood with
+        // the Pseudo still the blazon candidate.
+        let sim = crate::sim_rng::SimulationContext::with_seed(1);
+        assert_eq!(campaign.determine_next_mission(&sim, &profiles), 0);
+        assert_eq!(campaign.current_mission_idx, Some(0));
         assert_eq!(campaign.next_mission_idx, None);
+        assert_eq!(campaign.blazon_mission_idx, Some(2));
+        assert_eq!(campaign.suggested_next_mission(&profiles), Some(2));
 
+        // Forcing follows the same target/launch split.
+        assert!(campaign.force_next_mission(&profiles, 2));
+        assert_eq!(campaign.next_mission_idx, Some(2));
         assert_eq!(
             campaign.force_next_mission_by_name(
                 &mut profiles,
@@ -4207,27 +4249,29 @@ mod tests {
                 "Sherwood",
                 true
             ),
-            None
+            Some(2)
         );
-        assert_eq!(campaign.next_mission_idx, None);
-
-        assert!(!campaign.force_next_mission(&profiles, 2));
-        assert_eq!(campaign.next_mission_idx, None);
-
-        campaign.select_next_mission(Some(1), &profiles).unwrap();
-        assert_eq!(campaign.next_mission_idx, Some(1));
-
-        // Neither selection nor suggestion may land on the Pseudo while
-        // the real mission is reachable.
         campaign.next_mission_idx = None;
+        assert_eq!(campaign.determine_next_mission(&sim, &profiles), 0);
+
+        // A won Pseudo cannot be replayed as a playable mission.
+        campaign.missions[2].status = MissionStatus::Won;
+        campaign.accessible_mission_indices = vec![1];
+        assert!(campaign.select_next_mission(Some(2), &profiles).is_err());
+        assert!(!campaign.force_next_mission(&profiles, 2));
+
+        // With no Pseudo blazon candidate, suggestion picks the real
+        // mission; a committed Pseudo remains authoritative as target.
+        campaign.missions[2].status = MissionStatus::Available;
+        campaign.blazon_mission_idx = None;
         campaign.accessible_mission_indices = vec![1, 2];
         assert_eq!(campaign.suggested_next_mission(&profiles), Some(1));
         campaign.next_mission_idx = Some(2);
-        assert_eq!(campaign.suggested_next_mission(&profiles), Some(1));
+        assert_eq!(campaign.suggested_next_mission(&profiles), Some(2));
     }
 
     #[test]
-    fn empty_purse_waiver_never_offers_the_pseudo_mission() {
+    fn empty_purse_waiver_prefers_playable_then_falls_back_to_pseudo() {
         let profiles = pseudo_gate_profiles();
         let mut campaign = achievement_test_campaign(&profiles);
         campaign.set_value(CampaignValue::Ransom, 100);
@@ -4236,7 +4280,7 @@ mod tests {
         campaign.determine_accessible_missions(&sim, &profiles);
 
         // Both missions are unaffordable, so only the waiver can offer
-        // one. It must offer the real story mission, never the Pseudo
+        // one. It must offer the real story mission, not the Pseudo
         // event the Sherwood zone can never admit a team into.
         assert!(
             campaign.accessible_mission_indices.contains(&1),
@@ -4244,6 +4288,21 @@ mod tests {
             campaign.accessible_mission_indices
         );
         assert!(!campaign.accessible_mission_indices.contains(&2));
+
+        // If only the Pseudo is reachable, the waiver still offers it
+        // as the blazon candidate instead of stranding the campaign.
+        let mut profiles = profiles.clone();
+        profiles.missions[1].missions_required_to_be_done = vec![profiles.missions[2].id];
+        let mut campaign = achievement_test_campaign(&profiles);
+        campaign.set_value(CampaignValue::Ransom, 100);
+        campaign.determine_accessible_missions(&sim, &profiles);
+        assert!(
+            campaign.accessible_mission_indices.contains(&2),
+            "the lone Pseudo must stay reachable: {:?}",
+            campaign.accessible_mission_indices
+        );
+        assert_eq!(campaign.blazon_mission_idx, Some(2));
+        assert_eq!(campaign.suggested_next_mission(&profiles), Some(2));
     }
 
     #[test]
