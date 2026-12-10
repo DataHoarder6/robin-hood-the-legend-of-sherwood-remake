@@ -503,15 +503,17 @@ impl PeerSessions {
             .seats
             .remove(&seat)
             .expect("matched active seat exists");
-        assert_eq!(
-            self.disconnected_seats.insert(
-                owner,
-                SeatReservation {
-                    seat,
-                    expires_at: web_time::Instant::now() + SEAT_RESERVATION_TTL,
-                },
-            ),
-            None
+        assert!(
+            self.disconnected_seats
+                .insert(
+                    owner,
+                    SeatReservation {
+                        seat,
+                        expires_at: web_time::Instant::now() + SEAT_RESERVATION_TTL,
+                    },
+                )
+                .is_none(),
+            "released owner must not already hold a disconnected reservation"
         );
         Some(session.sim_connected)
     }
