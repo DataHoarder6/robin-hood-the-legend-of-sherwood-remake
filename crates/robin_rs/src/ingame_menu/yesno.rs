@@ -858,6 +858,27 @@ mod tests {
     }
 
     #[test]
+    fn a_press_and_release_in_one_batch_confirms_on_release() {
+        // A synthetic key tap can deliver KeyDown+KeyUp in one poll batch.
+        // The release is deferred to the next frame, so the batch must still
+        // resolve Yes exactly once: frame 1 focuses, frame 2 confirms with
+        // no further event input.
+        let mut state = modal_state();
+        let down = key_event(Keycode::Return, KeyCode::Enter, true);
+        let up = key_event(Keycode::Return, KeyCode::Enter, false);
+        for event in [&down, &up] {
+            state.input_state.update_from_event(event, state.transform);
+        }
+        state.process_widget_input();
+        assert_eq!(state.choice, None, "frame 1 must focus, not yet activate");
+        assert_eq!(state.focus.focused_button(), Some(ID_YES));
+        assert_eq!(state.focus.pending_shortcut, Some(KeyCode::Enter));
+        state.process_widget_input();
+        assert_eq!(state.choice, Some(YesNoChoice::Yes));
+        assert!(state.pressed_frame_pending);
+    }
+
+    #[test]
     fn original_non_navigable_group_ignores_arrows() {
         let mut state = modal_state();
         send_key(&mut state, Keycode::Right, KeyCode::ArrowRight, true);

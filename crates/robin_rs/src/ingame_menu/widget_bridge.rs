@@ -695,11 +695,26 @@ pub struct ModalInputState {
     pointer_screen: Option<(i32, i32)>,
     keyboard: UiKeyboard,
     /// Raw physical-key pressed-state set; `KeyDown`/`KeyUp` events
-    /// toggle entries here and [`refresh_keyboard`](Self::refresh_keyboard)
-    /// feeds the set into [`UiKeyboard::refresh`] each frame so
-    /// the widget state machine sees the same pressed/released/
-    /// typewriter transitions the in-game path uses.
+    /// toggle entries here and `as_widget_input_at` feeds the set into
+    /// [`UiKeyboard::refresh`] each frame so the widget state machine
+    /// sees the same pressed/released/typewriter transitions the
+    /// in-game path uses.
     raw_keyboard: KeyboardState,
+    /// Physical-key transitions deferred to a later frame. A synthetic
+    /// tap can deliver `KeyDown`+`KeyUp` inside one poll batch; folding
+    /// both into `raw_keyboard` before `UiKeyboard::refresh` runs would
+    /// cancel the edges out, so only the first transition of a key in a
+    /// batch lands immediately and the rest replay one per frame —
+    /// the same policy `ThreadedInput` applies to gameplay input.
+    deferred_key_events: Vec<DeferredKeyTransition>,
+    /// Keys whose held state already changed since the last keyboard
+    /// refresh; a further transition waits in `deferred_key_events`.
+    /// Cleared by each refresh (see [`as_widget_input_at`](Self::as_widget_input_at)).
+    changed_keys: std::collections::BTreeSet<winit::keyboard::KeyCode>,
+    /// Completed keyboard refreshes. A deferred transition becomes
+    /// eligible once this reaches its stamped eligible-after count,
+    /// i.e. on a later refresh than the batch that deferred it.
+    keyboard_frame: u64,
     /// Monotonic millisecond clock sampled from `web_time::Instant`
     /// at construction; `elapsed_ms` feeds it to `UiKeyboard::refresh`
     /// for double-press and typewriter-repeat timing.
@@ -738,6 +753,9 @@ impl Default for ModalInputState {
             pointer_screen: None,
             keyboard: UiKeyboard::default(),
             raw_keyboard: KeyboardState::default(),
+            deferred_key_events: Vec::new(),
+            changed_keys: std::collections::BTreeSet::new(),
+            keyboard_frame: 0,
             start_time: web_time::Instant::now(),
             text_input: String::new(),
             capture: CaptureSlot::default(),
@@ -747,6 +765,17 @@ impl Default for ModalInputState {
             gamepad_axis_direction: None,
         }
     }
+}
+
+/// One physical-key transition parked by [`ModalInputState`] until a
+/// later keyboard refresh. `eligible_after_frame` is the refresh count
+/// the transition becomes eligible after (defer-time count + 1); it is
+/// eligible once the completed-refresh count reaches it.
+#[derive(Debug, Clone, Copy)]
+struct DeferredKeyTransition {
+    key: winit::keyboard::KeyCode,
+    down: bool,
+    eligible_after_frame: u64,
 }
 
 /// Cursor-rendering context threaded into modal popup loops so the
@@ -815,8 +844,11 @@ impl ModalInputState {
     pub fn new() -> Self {
         let mut state = Self::default();
         // Establish the empty-key baseline before the first event is polled.
-        // UiKeyboard's first refresh does not emit transitions.
+        // UiKeyboard's first refresh does not emit transitions. Count it as
+        // refresh 1 so a transition deferred in the first batch is stamped
+        // eligible after frame 2 and replays on the second refresh.
         state.keyboard.refresh(&state.raw_keyboard, 0);
+        state.keyboard_frame = 1;
         state
     }
 
@@ -837,6 +869,69 @@ impl ModalInputState {
         let events = frame.process_input(&self.as_widget_input());
         self.end_frame();
         events
+    }
+
+    /// Fold one physical-key transition into the raw pressed set.
+    ///
+    /// Only the first *changing* transition of a key since the last
+    /// keyboard refresh lands immediately. A later same-batch transition
+    /// of that key (a tap's release, or an auto-repeat's next edge) is
+    /// deferred and replays on the next refresh, so `UiKeyboard::refresh`
+    /// always observes the press edge and the release edge in separate
+    /// frames instead of their net-zero fold. Idempotent repeats
+    /// (KeyDown while already held) never defer and never delay other keys.
+    fn apply_key_transition(&mut self, key: winit::keyboard::KeyCode, down: bool) {
+        // Idempotent repeats (e.g. auto-repeat KeyDown while already held)
+        // are not transitions: they neither fold nor defer.
+        if self.raw_keyboard.keys.contains(&key) == down {
+            return;
+        }
+        if self.changed_keys.contains(&key) {
+            // Park it: do NOT fold now. Folding would cancel the press
+            // edge registered moments ago, and the replay would then find
+            // nothing to change. It replays on a later refresh instead.
+            self.deferred_key_events.push(DeferredKeyTransition {
+                key,
+                down,
+                eligible_after_frame: self.keyboard_frame.wrapping_add(1),
+            });
+            return;
+        }
+        if down {
+            self.raw_keyboard.keys.insert(key);
+        } else {
+            self.raw_keyboard.keys.remove(&key);
+        }
+        self.changed_keys.insert(key);
+    }
+
+    /// Replay at most one deferred transition per key. Runs before the
+    /// frame's `UiKeyboard::refresh`, so a tap deferred in batch N
+    /// surfaces as its press edge in frame N and its release edge in
+    /// frame N+1. Transitions deferred during batch N itself (stamped
+    /// with the current frame count) stay parked until the next refresh.
+    fn drain_deferred_key_events(&mut self) {
+        let mut replayed: std::collections::BTreeSet<winit::keyboard::KeyCode> =
+            std::collections::BTreeSet::new();
+        let mut parked = Vec::new();
+        for transition in std::mem::take(&mut self.deferred_key_events) {
+            if transition.eligible_after_frame > self.keyboard_frame
+                || replayed.contains(&transition.key)
+            {
+                parked.push(transition);
+                continue;
+            }
+            let applied = if transition.down {
+                self.raw_keyboard.keys.insert(transition.key)
+            } else {
+                self.raw_keyboard.keys.remove(&transition.key)
+            };
+            if applied {
+                replayed.insert(transition.key);
+                self.changed_keys.insert(transition.key);
+            }
+        }
+        self.deferred_key_events = parked;
     }
 
     /// Update from a window event. Returns the event unchanged so the
@@ -919,13 +1014,13 @@ impl ModalInputState {
                 physical_key: Some(physical_key),
                 ..
             } => {
-                self.raw_keyboard.keys.insert(*physical_key);
+                self.apply_key_transition(*physical_key, true);
             }
             GameEvent::KeyUp {
                 physical_key: Some(physical_key),
                 ..
             } => {
-                self.raw_keyboard.keys.remove(physical_key);
+                self.apply_key_transition(*physical_key, false);
             }
             _ => {}
         }
@@ -978,8 +1073,11 @@ impl ModalInputState {
         &mut self,
         position: engine_coordinates::ScreenPoint,
     ) -> WidgetInput<'_> {
+        self.drain_deferred_key_events();
         let now_ms = self.start_time.elapsed().as_millis() as u32;
         self.keyboard.refresh(&self.raw_keyboard, now_ms);
+        self.keyboard_frame = self.keyboard_frame.wrapping_add(1);
+        self.changed_keys.clear();
         WidgetInput {
             mouse_position: position,
             mouse_z: 0,
@@ -1018,6 +1116,10 @@ impl ModalInputState {
         self.buttons.remove(MouseButtons::LEFT_DOUBLE_CLICK);
         self.buttons.remove(MouseButtons::RIGHT_DOUBLE_CLICK);
         self.text_input.clear();
+        // Deliberately NOT clearing deferred key transitions: a tap whose
+        // release was deferred this frame must still replay on the next
+        // refresh or its press edge would have no release edge. Callers
+        // that end a modal discard the whole `ModalInputState` instead.
     }
 
     /// Seed `virt_x`/`virt_y` from the live window mouse state so the modal
@@ -1052,6 +1154,69 @@ fn modal_frame_consumes_one_shots_but_retains_held_buttons() {
     assert!(input.buttons.contains(MouseButtons::LEFT_DOWN));
     assert!(input.text_input.is_empty());
     assert!(frame.enabled && frame.input_enabled);
+}
+
+#[test]
+fn a_tap_in_one_batch_replays_press_then_release_on_separate_frames() {
+    use crate::ui::KeyState as UiKeyState;
+    use winit::keyboard::KeyCode;
+
+    let transform = MenuTransform::centered(640, 480);
+    let down = GameEvent::KeyDown {
+        keycode: crate::gfx_types::Keycode::Return,
+        physical_key: Some(KeyCode::Enter),
+    };
+    let up = GameEvent::KeyUp {
+        keycode: crate::gfx_types::Keycode::Return,
+        physical_key: Some(KeyCode::Enter),
+    };
+
+    // Press+release in one batch: frame 1 sees the press edge, frame 2 the
+    // deferred release edge. Neither edge is folded away.
+    let mut input = ModalInputState::new();
+    input.update_from_event(&down, transform);
+    input.update_from_event(&up, transform);
+
+    let (changed1, state1) = {
+        let w = input.as_widget_input();
+        (
+            w.keyboard.has_changed(),
+            w.keyboard.get_state_of_key(KeyCode::Enter),
+        )
+    };
+    assert!(changed1, "frame 1 must see the press edge");
+    assert_eq!(state1, UiKeyState::KeyDown);
+
+    let (changed2, state2) = {
+        let w = input.as_widget_input();
+        (
+            w.keyboard.has_changed(),
+            w.keyboard.get_state_of_key(KeyCode::Enter),
+        )
+    };
+    assert!(changed2, "frame 2 must see the deferred release edge");
+    assert!(matches!(
+        state2,
+        UiKeyState::KeyPressed | UiKeyState::KeyDouble
+    ));
+
+    // A held key is unaffected: KeyDown repeats while held neither defer
+    // nor manufacture a release edge; typewriter sees Touch next frame.
+    let mut held = ModalInputState::new();
+    held.update_from_event(&down, transform);
+    let _ = held.as_widget_input();
+    held.update_from_event(&down, transform); // auto-repeat, already held
+    let (changed_held, state_held, tw_held) = {
+        let w = held.as_widget_input();
+        (
+            w.keyboard.has_changed(),
+            w.keyboard.get_state_of_key(KeyCode::Enter),
+            w.keyboard.get_typewriter_state(KeyCode::Enter),
+        )
+    };
+    assert!(!changed_held, "held key must not re-fire a press edge");
+    assert_eq!(state_held, UiKeyState::KeyDown);
+    assert_eq!(tw_held, crate::ui::TypeWriter::Touch);
 }
 
 #[test]
