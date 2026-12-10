@@ -32,7 +32,7 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{
     Attribute, Data, DataEnum, DeriveInput, Field, Fields, Index, Meta, Token, parse_macro_input,
-    parse_quote, punctuated::Punctuated, spanned::Spanned,
+    punctuated::Punctuated, spanned::Spanned,
 };
 
 mod legacy_read;
@@ -162,7 +162,7 @@ fn record_serde_attr(choice: &mut FieldHashChoice, attr: &Attribute) -> syn::Res
 }
 
 fn record_state_hash_attr(choice: &mut FieldHashChoice, attr: &Attribute) -> syn::Result<()> {
-    let metas = match attr.meta {
+    let metas = match &attr.meta {
         Meta::Path(_) => {
             return Err(syn::Error::new_spanned(attr, UNSUPPORTED_STATE_HASH_META));
         }
@@ -351,6 +351,7 @@ fn skipped_hash_call() -> TokenStream2 {
 #[cfg(test)]
 mod grammar_tests {
     use super::*;
+    use syn::parse_quote;
 
     fn expand_error(input: TokenStream2) -> String {
         match expand_state_hash(&parse_quote! { #input }) {
