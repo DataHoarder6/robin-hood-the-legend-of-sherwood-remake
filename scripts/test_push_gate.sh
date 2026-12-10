@@ -215,5 +215,41 @@ output=$(GATE_SUITES="$work/suites" bash scripts/push-gate.sh "$wasmtest_head" "
 expect_status 0 'an unrelated path change runs no suite'
 expect_contains 'the unrelated change says nothing was selected' 'no gated path changed'
 
+# Vendor Markdown is upstream text: a vendor-only landing must not select
+# the docs suite, and filtering it out must not kill the gate.
+mkdir -p vendor/example
+printf '# Vendor doc\n' >vendor/example/README.md
+git add vendor/example/README.md
+git commit --quiet -m vendor-docs
+vendor_head=$(git rev-parse HEAD)
+rm -f -- "$work/suites"
+status=0
+output=$(GATE_SUITES="$work/suites" bash scripts/push-gate.sh "$unrelated_head" "$vendor_head" 2>&1) || status=$?
+expect_status 0 'a vendor-only Markdown change does not die'
+expect_contains 'a vendor-only Markdown change selects no docs suite' 'no gated path changed'
+if [ ! -e "$work/suites" ]; then
+    pass 'the vendor-only change runs no suite'
+else
+    fail "the vendor-only change runs no suite (selected '$(cat "$work/suites")')"
+fi
+
+# A landing touching only non-Markdown files under docs/ enters the docs
+# block but has no Markdown to check: it must select no suite, not die
+# on the empty grep under pipefail.
+printf '<p>fixture</p>\n' >docs/page.html
+git add docs/page.html
+git commit --quiet -m docs-html
+docs_html_head=$(git rev-parse HEAD)
+rm -f -- "$work/suites"
+status=0
+output=$(GATE_SUITES="$work/suites" bash scripts/push-gate.sh "$vendor_head" "$docs_html_head" 2>&1) || status=$?
+expect_status 0 'a docs non-Markdown change does not die'
+expect_contains 'a docs non-Markdown change selects no docs suite' 'no gated path changed'
+if [ ! -e "$work/suites" ]; then
+    pass 'the docs non-Markdown change runs no suite'
+else
+    fail "the docs non-Markdown change runs no suite (selected '$(cat "$work/suites")')"
+fi
+
 printf '\n%s checks passed, %s failed\n' "$pass_count" "$failures"
 (( failures == 0 ))

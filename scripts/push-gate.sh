@@ -125,7 +125,7 @@ if printf '%s\n' "$paths" | grep -qE '(^docs/|\.md$)'; then
     # cite paths relative to the vendor tree (vendor/rilua/ROBIN_PATCHES.md
     # cites docs/src/api.md), so gating them as repo-root paths fails on
     # upstream wording this repo does not maintain.
-    ROBIN_DOCS_CHECK_PATHS=$(printf '%s\n' "$paths" | grep -E '\.md$' |
+    ROBIN_DOCS_CHECK_PATHS=$(printf '%s\n' "$paths" | { grep -E '\.md$' || true; } |
         { grep -vE '^vendor/' || true; } |
         while read -r doc; do
             if git cat-file -e "$head:$doc" 2>/dev/null; then printf '%s\n' "$doc"; fi
