@@ -15,12 +15,14 @@ fn executable_abi_digest_is_stable() {
     // the harness-only `HarnessMarkMissionWon` native left the shipping registry:
     // its dispatch is now test-only, and the harness wins through the replicated
     // `HarnessScriptedWin` command. Packages built against the earlier registry
-    // are deliberately not admitted.
+    // are deliberately not admitted. It then moved again for the exhaustive
+    // `StateHash` impl rewrites in the engine contract sources (byte churn
+    // only, no registry or signature change).
     // Keep the conservative identity boundary: do not normalize source or admit
     // a previous ABI merely because some edits are behavior-preserving.
     assert_eq!(
         spellforge_vm_abi(),
-        "spellforge-v1-sha256:1d060b8c6f797695263c639ccc007fcb9e90dbab62754b71c99fe251660b80e0"
+        "spellforge-v1-sha256:a144d92fc0ee37a2d2db1e57aa54a96eaa8a03f4edc0857f77c29144bf517286"
     );
 }
 
