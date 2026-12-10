@@ -1383,7 +1383,7 @@ fn seal_document(payload: String) -> Result<Vec<u8>> {
     let envelope = SaveEnvelope {
         version: SAVE_ENVELOPE_VERSION,
         sha256,
-        payload: &*payload,
+        payload: &payload,
     };
     let bytes = serde_json::to_vec(&envelope).context("serializing save envelope")?;
     if bytes.len() > SAVE_DOCUMENT_BYTES {
