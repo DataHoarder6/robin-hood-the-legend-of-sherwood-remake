@@ -703,30 +703,29 @@ mod tests {
         std::fs::write(&paths.result, b"").unwrap();
         std::fs::write(paths.result.with_extension("rhseek"), b"").unwrap();
         std::fs::copy("/bin/sh", &paths.verifier_program).unwrap();
+        // The copied shell is dynamically linked. Its PT_INTERP loader and
+        // shared libraries may live outside the conventional `/usr` tree
+        // (on NixOS, under `/nix/store`; on FHS hosts, under
+        // `/lib64`/`/lib`), so bind each host root that exists at the same
+        // sandbox path. Binding `/usr` alone leaves a store loader
+        // unreachable inside the sandbox and the exec fails with ENOENT.
+        let libraries: Vec<PathBuf> = ["/usr", "/lib", "/lib64", "/nix/store"]
+            .iter()
+            .map(PathBuf::from)
+            .filter(|path| path.exists())
+            .collect();
         let mut arguments = bwrap_arguments(&paths);
         let remount = arguments
             .iter()
             .position(|argument| argument == "--remount-ro")
             .unwrap();
-        arguments.splice(
-            remount..remount,
-            [
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--symlink",
-                "usr/bin",
-                "/bin",
-                "--symlink",
-                "usr/lib",
-                "/lib",
-                "--symlink",
-                "usr/lib64",
-                "/lib64",
-            ]
-            .into_iter()
-            .map(OsString::from),
-        );
+        let mut library_arguments: Vec<OsString> = Vec::new();
+        for root in &libraries {
+            library_arguments.push("--ro-bind".into());
+            library_arguments.push(root.as_os_str().to_owned());
+            library_arguments.push(root.as_os_str().to_owned());
+        }
+        arguments.splice(remount..remount, library_arguments);
         let separator = arguments
             .iter()
             .position(|argument| argument == "--")
