@@ -1047,7 +1047,7 @@ fn one_robin_startup_scroll_reaches_both_players_in_authored_missions() {
 
 #[test]
 #[ignore = "requires full game data via ROBINHOOD_DATA_DIR"]
-fn stock_three_player_navigation_tick_cost() {
+fn stock_five_player_navigation_tick_cost() {
     use robin_engine::engine::{
         Engine, EngineArgs, LevelLoadArgs, SimConfig, SimulationFrameInput,
     };
@@ -1101,8 +1101,8 @@ fn stock_three_player_navigation_tick_cost() {
         let config = SimConfig {
             script_enabled: true,
             coop: robin_engine::coop::CoopRules {
-                players: 3,
-                team: [b'R', b'J', b'W', 0, 0],
+                players: 5,
+                team: [b'R', b'J', b'W', b'T', b'S'],
                 ..Default::default()
             },
             ..Default::default()
@@ -1158,56 +1158,158 @@ fn stock_three_player_navigation_tick_cost() {
             sim_config: config,
         })
         .unwrap();
-        eprintln!(
-            "{mission_name}: prepared nodes={}",
-            assets.navigation.pathfinder_graph.nodes.len()
+        // Five seat-assigned PCs are the animated workload. `pc_ids()` also
+        // contains the mission-authored PCs (nine total on H07: the five
+        // co-op assignments plus four authored PCs), which still tick inside
+        // `engine_tick`, so asserting `pc_ids().len() == 5` would fail before
+        // any frame is measured. Fail loud unless all five seats have a
+        // distinct assigned PC present in `pc_ids()`.
+        let seat_pcs: Vec<robin_engine::element::EntityId> = (0..5)
+            .map(|seat| {
+                let assigned = engine
+                    .seats()
+                    .get(seat)
+                    .and_then(|seat_state| seat_state.assigned_character)
+                    .unwrap_or_else(|| {
+                        panic!("{mission_name}: seat {seat} has no assigned character")
+                    });
+                assert!(
+                    engine.pc_ids().contains(&assigned),
+                    "{mission_name}: seat {seat} assigned PC {assigned:?} missing from pc_ids {:?}",
+                    engine.pc_ids()
+                );
+                assigned
+            })
+            .collect();
+        assert_eq!(
+            seat_pcs.len(),
+            5,
+            "{mission_name}: five-player benchmark requires five seat PCs, got {seat_pcs:?} (pc_ids {:?})",
+            engine.pc_ids()
         );
+        for (index, pc_id) in seat_pcs.iter().enumerate() {
+            assert!(
+                !seat_pcs[..index].contains(pc_id),
+                "{mission_name}: duplicate seat PC {pc_id:?} in {seat_pcs:?}"
+            );
+        }
         assert!(
             !assets.navigation.pathfinder_graph.nodes.is_empty(),
             "stock mission must retain its prepared navigation"
         );
         let mut timings = Vec::new();
         let mut cpu_timings = Vec::new();
-        for frame in 0..180 {
-            eprintln!("{mission_name}: starting frame {frame}");
+        for frame in 0..2500 {
+            // Animated workload: every 25 frames, each seat orders its own
+            // PC to a point offset in x from that PC's current sim position.
+            // The sign alternates per 25-frame block, so the destination is a
+            // deterministic function of the frame index and sim state.
+            // Positions are gathered before the timed advance call; only the
+            // engine tick itself is measured (no hash/clone/encode/presentation).
+            let player_inputs = if frame % 25 == 0 {
+                let sign = if (frame / 25) % 2 == 0 { 48.0 } else { -48.0 };
+                seat_pcs
+                    .iter()
+                    .enumerate()
+                    .map(|(seat, &pc_id)| {
+                        let position = engine
+                            .get_entity(pc_id)
+                            .unwrap_or_else(|| {
+                                panic!("{mission_name}: PC {pc_id:?} missing at frame {frame}")
+                            })
+                            .element_data()
+                            .position_map();
+                        robin_engine::player_command::PlayerInput::new(
+                            robin_engine::player_command::PlayerId(seat as u8),
+                            robin_engine::player_command::PlayerCommand::GroupMove {
+                                actors: vec![pc_id],
+                                destination: robin_engine::coordinates::MapPoint::new(
+                                    position.x + sign,
+                                    position.y,
+                                ),
+                                running: false,
+                                show_marker: false,
+                                goal_override: None,
+                                goal_sector_index_override: None,
+                                door_route_override: None,
+                                recorded_gate_routes: Vec::new(),
+                                recorded_failed_gate_routes: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let frame_input = if player_inputs.is_empty() {
+                SimulationFrameInput::default()
+            } else {
+                SimulationFrameInput::from_player_inputs(player_inputs)
+            }
+            .with_post_initialize(frame == 0);
             let cpu_started = thread_cpu_ms();
             let started = std::time::Instant::now();
             engine
-                .advance_frame_without_hash(
-                    &assets,
-                    SimulationFrameInput::default().with_post_initialize(frame == 0),
-                )
+                .advance_frame_without_hash(&assets, frame_input)
                 .unwrap();
             let elapsed = started.elapsed().as_secs_f64() * 1000.;
             let cpu_elapsed = cpu_started
                 .zip(thread_cpu_ms())
                 .map(|(start, end)| end - start);
-            eprintln!("{mission_name}: frame {frame}: {elapsed:.3} ms");
-            if let Some(cpu) = cpu_elapsed {
-                eprintln!("{mission_name}: frame {frame}: thread CPU {cpu:.3} ms");
-            }
-            if frame > 0 {
+            if frame >= 25 {
                 timings.push(elapsed);
                 if let Some(cpu) = cpu_elapsed {
                     cpu_timings.push(cpu);
                 }
             }
         }
-        timings.sort_by(f64::total_cmp);
-        eprintln!(
-            "{mission_name}: tick median={:.3} ms p95={:.3} ms max={:.3} ms",
-            timings[timings.len() / 2],
-            timings[timings.len() * 95 / 100],
-            timings.last().unwrap()
-        );
-        if !cpu_timings.is_empty() {
-            cpu_timings.sort_by(f64::total_cmp);
-            eprintln!(
-                "{mission_name}: thread CPU median={:.3} ms p95={:.3} ms max={:.3} ms",
-                cpu_timings[cpu_timings.len() / 2],
-                cpu_timings[cpu_timings.len() * 95 / 100],
-                cpu_timings.last().unwrap()
-            );
+        // Nearest-rank percentiles for both clocks.
+        fn percentile(sorted: &[f64], pct: f64) -> Option<f64> {
+            if sorted.is_empty() {
+                return None;
+            }
+            let rank = (pct / 100.0 * sorted.len() as f64).ceil() as usize;
+            let index = rank.saturating_sub(1).min(sorted.len().saturating_sub(1));
+            Some(sorted[index])
         }
+        timings.sort_by(f64::total_cmp);
+        cpu_timings.sort_by(f64::total_cmp);
+        let wall_p50_ms = percentile(&timings, 50.0).unwrap();
+        let wall_p95_ms = percentile(&timings, 95.0).unwrap();
+        let wall_p99_ms = percentile(&timings, 99.0).unwrap();
+        let wall_p99_9_ms = percentile(&timings, 99.9).unwrap();
+        let wall_max_ms = timings.last().copied().unwrap();
+        let cpu_p50_ms = percentile(&cpu_timings, 50.0);
+        let cpu_p95_ms = percentile(&cpu_timings, 95.0);
+        let cpu_p99_ms = percentile(&cpu_timings, 99.0);
+        let cpu_p99_9_ms = percentile(&cpu_timings, 99.9);
+        let cpu_max_ms = cpu_timings.last().copied();
+        let pass = wall_p99_ms <= 20.0 && wall_p99_9_ms <= 20.0;
+        println!(
+            "ROBIN_TICK_BENCH_JSON:{}",
+            serde_json::json!({
+                "mission": mission_name,
+                "players": 5,
+                "frames_total": 2500,
+                "frames_timed": timings.len(),
+                "warmup_excluded": 25,
+                "wall_p50_ms": wall_p50_ms,
+                "wall_p95_ms": wall_p95_ms,
+                "wall_p99_ms": wall_p99_ms,
+                "wall_p99_9_ms": wall_p99_9_ms,
+                "wall_max_ms": wall_max_ms,
+                "cpu_p50_ms": cpu_p50_ms,
+                "cpu_p95_ms": cpu_p95_ms,
+                "cpu_p99_ms": cpu_p99_ms,
+                "cpu_p99_9_ms": cpu_p99_9_ms,
+                "cpu_max_ms": cpu_max_ms,
+                "budget_ms": 20.0,
+                "pass": pass,
+            })
+        );
+        assert!(
+            wall_p99_ms <= 20.0 && wall_p99_9_ms <= 20.0,
+            "{mission_name}: wall p99={wall_p99_ms:.3} ms p99.9={wall_p99_9_ms:.3} ms exceeds 20.0 ms budget"
+        );
     }
 }
