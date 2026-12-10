@@ -5,8 +5,8 @@
 use super::peer_limits::{PeerBudget, PeerWriter};
 use super::server_protocol::ReadyFrameError;
 use super::{
-    HostSessionContinuation, InactivePeerSession, MultiplayerError, NetMsg, PeerDispatchFailure,
-    PeerOwner, PlayerId, SeatClaim, SeatClaimKind,
+    HostSessionContinuation, InactivePeerSession, MultiplayerError, PeerDispatchFailure, PeerOwner,
+    PlayerId, SeatClaim, SeatClaimKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
