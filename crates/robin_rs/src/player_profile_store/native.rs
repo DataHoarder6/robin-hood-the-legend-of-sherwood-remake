@@ -124,5 +124,5 @@ pub(super) fn decode_native_archive(
             "player-profile archive is not UTF-8",
         )
     })?;
-    decode_profile_archive(serialized, directory)
+    decode_profile_archive(serialized, directory).map(|(manager, _)| manager)
 }

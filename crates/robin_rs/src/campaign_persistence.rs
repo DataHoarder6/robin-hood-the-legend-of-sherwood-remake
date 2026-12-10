@@ -44,9 +44,7 @@ mod browser {
     use super::*;
     use crate::blob_store::{BlobStore as _, BrowserLocalStorage};
     use crate::persistence_input::{BlobLimits, PROFILE_ARCHIVE_BYTES as BYTE_LIMIT};
-    use crate::player_profile_store::{
-        BROWSER_SAVE_DIRECTORY, PROFILE_ARCHIVE_SCHEMA_VERSION, decode_profile_archive,
-    };
+    use crate::player_profile_store::{BROWSER_SAVE_DIRECTORY, decode_profile_archive};
     use crate::savegame::autosave_store::{AutosaveManifest, decode_browser_blob};
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
@@ -91,7 +89,8 @@ mod browser {
         }
         // One parser owns admission: schema, sha256 seal, shape and active
         // profile. A successful decode guarantees an active profile exists.
-        let Ok(manager) = decode_profile_archive(&text, BROWSER_SAVE_DIRECTORY) else {
+        let Ok((manager, schema_version)) = decode_profile_archive(&text, BROWSER_SAVE_DIRECTORY)
+        else {
             return rejected(bytes, "corrupt");
         };
         let Some(active) = manager.get_active() else {
@@ -108,7 +107,10 @@ mod browser {
             serde_json::to_string(&active.sound_config),
             serde_json::to_string(&active.multiplayer_config),
         ] {
-            canonical.push_str(&field.expect("typed profile fields serialize"));
+            let Ok(field) = field else {
+                return rejected(bytes, "corrupt");
+            };
+            canonical.push_str(&field);
         }
         let config = digest(&canonical);
         let attempts = active.campaign_history.attempts().len();
@@ -116,7 +118,7 @@ mod browser {
             "present": true,
             "archiveBytes": bytes,
             "byteLimit": BYTE_LIMIT,
-            "schemaVersion": PROFILE_ARCHIVE_SCHEMA_VERSION,
+            "schemaVersion": schema_version,
             "identityDigest": identity,
             "configDigest": config,
             "attemptCount": attempts,

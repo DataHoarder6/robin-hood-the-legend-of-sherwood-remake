@@ -125,7 +125,7 @@ mod tests {
             let browser = decode_profile_archive(&browser, "selected");
             if active_index == 0 {
                 let native = native.unwrap();
-                let browser = browser.unwrap();
+                let (browser, _) = browser.unwrap();
                 assert_eq!(native.save_directory, "selected");
                 assert_eq!(
                     serde_json::to_value(native).unwrap(),
@@ -462,9 +462,18 @@ mod tests {
         manager.create_profile("Robin".into(), DifficultyLevel::Medium);
         manager.set_active(0);
         let encoded = encode_profile_archive(&manager).unwrap();
-        let decoded = decode_profile_archive(&encoded, "selected").unwrap();
+        let (decoded, schema_version) = decode_profile_archive(&encoded, "selected").unwrap();
+        assert_eq!(schema_version, PROFILE_ARCHIVE_SCHEMA_VERSION);
         assert_eq!(decoded.save_directory, "selected");
         assert_eq!(decoded.profiles[0].name, "Robin");
+        let bare = serde_json::to_string(&manager).unwrap();
+        let (bare_decoded, bare_schema_version) =
+            decode_profile_archive(&bare, "selected").unwrap();
+        assert_eq!(
+            bare_schema_version,
+            PROFILE_ARCHIVE_PRE_ENVELOPE_SCHEMA_VERSION
+        );
+        assert_eq!(bare_decoded.profiles[0].name, "Robin");
         let mut document: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         document["schema_version"] = 999.into();
         assert!(decode_profile_archive(&document.to_string(), "selected").is_err());
@@ -580,6 +589,10 @@ pub const BROWSER_SAVE_DIRECTORY: &str = "browser-save";
 /// serialized bytes; a schema-1 envelope is no longer accepted.
 pub(crate) const PROFILE_ARCHIVE_SCHEMA_VERSION: u32 = 2;
 
+/// Bare pre-envelope documents carry no `schema_version` and are admitted
+/// as implicit schema 1.
+pub(crate) const PROFILE_ARCHIVE_PRE_ENVELOPE_SCHEMA_VERSION: u32 = 1;
+
 /// One envelope for the profile archive on every platform.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -666,10 +679,11 @@ fn archive_has_manager_field(serialized: &str) -> Result<bool, serde_json::Error
 
 /// Decode one archive document: the shared envelope, or the bare
 /// pre-envelope manager. Then validate it and bind the selected directory.
+/// Returns the schema version admitted under.
 pub(crate) fn decode_profile_archive(
     serialized: &str,
     directory: &str,
-) -> std::io::Result<PlayerProfileManager> {
+) -> std::io::Result<(PlayerProfileManager, u32)> {
     if serialized.len() > crate::persistence_input::PROFILE_ARCHIVE_BYTES {
         return Err(ProfileArchiveError::TooLarge {
             actual: serialized.len(),
@@ -677,7 +691,7 @@ pub(crate) fn decode_profile_archive(
         }
         .into());
     }
-    let manager = if archive_has_manager_field(serialized)
+    let (manager, schema_version) = if archive_has_manager_field(serialized)
         .map_err(ProfileArchiveError::Malformed)?
     {
         let envelope: ProfileArchiveEnvelope<'_, serde_json::value::RawValue> =
@@ -695,9 +709,13 @@ pub(crate) fn decode_profile_archive(
             &envelope.sha256,
             envelope.manager.get().as_bytes(),
         )?;
-        serde_json::from_str(envelope.manager.get()).map_err(ProfileArchiveError::Malformed)?
+        let manager =
+            serde_json::from_str(envelope.manager.get()).map_err(ProfileArchiveError::Malformed)?;
+        (manager, envelope.schema_version)
     } else {
-        serde_json::from_str(serialized).map_err(ProfileArchiveError::Malformed)?
+        let manager: PlayerProfileManager =
+            serde_json::from_str(serialized).map_err(ProfileArchiveError::Malformed)?;
+        (manager, PROFILE_ARCHIVE_PRE_ENVELOPE_SCHEMA_VERSION)
     };
-    finish_loading_archive(manager, directory)
+    Ok((finish_loading_archive(manager, directory)?, schema_version))
 }

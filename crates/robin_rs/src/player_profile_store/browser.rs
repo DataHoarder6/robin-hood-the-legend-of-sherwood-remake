@@ -29,7 +29,9 @@ impl PlayerProfileStore {
             Self::Browser { .. } => BrowserLocalStorage::open()
                 .and_then(|storage| storage.read_text(BROWSER_PROFILE_STORE_KEY))
                 .map_err(|error| error.into_io("read browser player profiles"))?
-                .map(|serialized| decode_profile_archive(&serialized, directory))
+                .map(|serialized| {
+                    decode_profile_archive(&serialized, directory).map(|(manager, _)| manager)
+                })
                 .transpose(),
             Self::Unavailable { .. } => unreachable!("directory checked authority"),
         }
