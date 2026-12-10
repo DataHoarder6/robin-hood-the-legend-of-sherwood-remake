@@ -463,16 +463,13 @@ mod tests {
         manager.set_active(0);
         let encoded = encode_profile_archive(&manager).unwrap();
         let (decoded, schema_version) = decode_profile_archive(&encoded, "selected").unwrap();
-        assert_eq!(schema_version, PROFILE_ARCHIVE_SCHEMA_VERSION);
+        assert_eq!(schema_version, 2); // sealed envelope schema
         assert_eq!(decoded.save_directory, "selected");
         assert_eq!(decoded.profiles[0].name, "Robin");
         let bare = serde_json::to_string(&manager).unwrap();
         let (bare_decoded, bare_schema_version) =
             decode_profile_archive(&bare, "selected").unwrap();
-        assert_eq!(
-            bare_schema_version,
-            PROFILE_ARCHIVE_PRE_ENVELOPE_SCHEMA_VERSION
-        );
+        assert_eq!(bare_schema_version, 1); // bare pre-envelope schema
         assert_eq!(bare_decoded.profiles[0].name, "Robin");
         let mut document: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         document["schema_version"] = 999.into();
