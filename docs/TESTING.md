@@ -20,18 +20,34 @@ that ships. A lint that is wrong for this code is allowed by name where it
 fires, with a one-line reason; `docs/slop/clippy-gate.md` records each one and
 why it is not a defect.
 
-The opt-in stock navigation benchmark runs 180 frames in each of three missions
-with three PCs and active mission scripts:
+The opt-in stock navigation benchmark is the five-player tick gate: it runs
+2500 frames in each of three missions (`H07_Not_MK`, `H01_Lin_VL`, `S01_Not_VL`)
+with five PCs (team `RJWTS`), active mission scripts, and animated inputs —
+every 25 frames each seat issues a `GroupMove` order for its own PC to a
+destination offset ±48 in x from that PC's current `position_map()` position,
+alternating sign per 25-frame block. It asserts all five seats have distinct
+assigned PCs present in `engine.pc_ids()` (mission-authored PCs also remain
+in `pc_ids()` and still tick, so the total can exceed five) and excludes the
+first 25 frames as warmup (frames 25..2500 are timed, 2475 frames per mission):
 
 ```sh
-ROBINHOOD_DATA_DIR="$PWD/datadirs/fullgame_gog" CARGO_BUILD_JOBS=1 RUST_MIN_STACK=33554432 cargo test -p robin_rs --profile parity --lib stock_three_player_navigation_tick_cost -- --ignored --nocapture --test-threads=1
+ROBINHOOD_DATA_DIR=/absolute/path/to/full-game CARGO_BUILD_JOBS=6 RUST_MIN_STACK=33554432 cargo test -p robin_rs --release --lib game_session::multiplayer::story_regression::stock_five_player_navigation_tick_cost -- --ignored --exact --nocapture --test-threads=1
 ```
 
-It reports elapsed tick time and, on Linux, advancing-thread CPU time separately.
-Startup and frame zero are excluded from the distributions. CPU time excludes
-other threads; wall time includes scheduling delays. Completion checks for hangs,
-but neither metric is an automatic certification of the desired tick budget.
-Record both distributions and the execution conditions when comparing runs.
+It times only `advance_frame_without_hash` (the engine tick, including command
+admission and the animated `GroupMove` pathfinding those orders trigger);
+state hash, clone, encode and presentation are excluded from the measurement.
+There is no per-frame logging inside the timed loop. For each mission it
+prints one machine-readable line `ROBIN_TICK_BENCH_JSON:{...}` with `mission`,
+`players: 5`, `frames_timed`, `warmup_excluded: 25`, nearest-rank
+p50/p95/p99/p99.9/max wall-clock and (on Linux) advancing-thread CPU
+`*_ms` fields, `budget_ms: 20.0` and a `pass` flag, then asserts wall-clock
+p99 <= 20 ms and p99.9 <= 20 ms for that mission (the JSON evidence prints
+before the assert). CPU time excludes other threads; wall time includes
+scheduling delays. Record both distributions and the execution conditions
+(profile, host, data dir) when comparing runs; `--release` is the gate
+profile, `--profile parity` gives the same workload for logic validation
+during iteration.
 
 For revision comparisons, set `ROBIN_BENCH_INSTALL_ROOT` to a controlled install
 directory containing `assets/core-datadir` and an empty `mods` directory. Set
