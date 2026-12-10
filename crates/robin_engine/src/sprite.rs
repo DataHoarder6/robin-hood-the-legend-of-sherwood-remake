@@ -675,7 +675,6 @@ impl robin_util::state_hash::StateHash for Sprite {
             // Per-tick derived transient.
             last_motion_state: _,
         } = self;
-        use robin_util::state_hash::StateHash as _StateHash;
         position_iface.state_hash(state);
         current_row.state_hash(state);
         current_frame.state_hash(state);
