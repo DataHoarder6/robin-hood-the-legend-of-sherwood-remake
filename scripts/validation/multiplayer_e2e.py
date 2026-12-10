@@ -1921,14 +1921,12 @@ class ScenarioRun:
         """
         now = time.monotonic()
         if frame != held[0]:
-            self.dismissed_modal_announcements = getattr(
-                self, "modal_announcements", 0)
+            self.dismissed_modal_announcements = self.modal_announcements
             return (frame, now), 0
         if admission not in RUNNING_PHASES or now - held[1] < SURFACE_RETRY_S:
             return held, dismissals
         self.refresh_modal_announcements()
-        if (getattr(self, "modal_announcements", 0)
-                != getattr(self, "dismissed_modal_announcements", 0)):
+        if self.modal_announcements != self.dismissed_modal_announcements:
             # A new page was announced while the frame stayed held: the
             # budget belongs to the page, not to the frame it holds.
             self.dismissed_modal_announcements = self.modal_announcements

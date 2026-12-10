@@ -3385,9 +3385,15 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
         `keep_moving` uses, so both pages are dismissed within budget.
         """
         run = self.make_run(campaign=True)
+        # The ring announces page 2 exactly once, when the dismissal of
+        # page 1 completes (the refresh on the poll after the spend).
+        refreshes = []
+        def announce_second_page_once():
+            refreshes.append(1)
+            if len(refreshes) > suite.HQ_DISMISSAL_BUDGET:
+                run.modal_announcements += 1
         run.refresh_modal_announcements = mock.Mock(
-            side_effect=lambda: setattr(run, "modal_announcements",
-                                        run.modal_announcements + 1) or None)
+            side_effect=announce_second_page_once)
         outcome = {"windows": [1], "refused": [], "destroyed": []}
         with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
                 mock.patch.object(suite.input_worker, "dismiss_briefings",
