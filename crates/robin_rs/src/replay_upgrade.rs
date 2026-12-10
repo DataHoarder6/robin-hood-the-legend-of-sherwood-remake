@@ -4,15 +4,22 @@
 //! authoritative for the resulting run and its metrics.
 
 use anyhow::{Context, Result, ensure};
+#[cfg(not(target_arch = "wasm32"))]
 use robin_engine::replay::{REPLAY_SCHEMA_VERSION, ReplayData, ReplayFile};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, Write};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::BufRead;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_arch = "wasm32"))]
 mod campaign_v48;
+#[cfg(not(target_arch = "wasm32"))]
 mod campaign_v54;
+#[cfg(not(target_arch = "wasm32"))]
 mod campaign_v57;
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +120,7 @@ impl HashCapture {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Serialize, Deserialize)]
 struct CapturedReplay {
     hashes: Vec<(u64, u64)>,
@@ -120,6 +128,7 @@ struct CapturedReplay {
     host_controls: Vec<Vec<robin_engine::replay::ReplayHostControl>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_capture(path: &Path, frames: u32) -> Result<CapturedReplay> {
     let reader = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut hashes = Vec::new();
@@ -161,6 +170,7 @@ fn read_capture(path: &Path, frames: u32) -> Result<CapturedReplay> {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn bounded_read(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -176,6 +186,7 @@ fn bounded_read(path: &Path) -> Result<Vec<u8>> {
 
 /// These versions retain the replay input layout. Migrate embedded campaign
 /// state separately before decoding with the current engine types.
+#[cfg(not(target_arch = "wasm32"))]
 fn upgrade_header(header: &mut serde_json::Value) -> Result<u32> {
     let version = header
         .get("version")
@@ -210,6 +221,7 @@ fn upgrade_header(header: &mut serde_json::Value) -> Result<u32> {
     Ok(version)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn normalize_jsonl(bytes: &[u8], chunk: bool) -> Result<(Vec<u8>, u32)> {
     let newline = bytes
         .iter()
@@ -229,6 +241,7 @@ fn normalize_jsonl(bytes: &[u8], chunk: bool) -> Result<(Vec<u8>, u32)> {
     Ok((output, version))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn prepare_source(source: &Path, staging: &Path) -> Result<(ReplayFile, u32)> {
     let source_bytes = if source.is_file() {
         Some(bounded_read(source)?)
@@ -322,6 +335,7 @@ fn prepare_source(source: &Path, staging: &Path) -> Result<(ReplayFile, u32)> {
     Ok((file, version))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_replay(path: &Path, file: &ReplayFile) -> Result<()> {
     let mut output = std::io::BufWriter::new(std::fs::File::create(path)?);
     serde_json::to_writer(&mut output, &file.header)?;
@@ -492,6 +506,7 @@ pub fn upgrade_replay(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn apply_captured_hashes(file: &mut ReplayFile, hashes: &[(u64, u64)]) {
     file.hashes.clear();
     for (ordinal, &(before, after)) in hashes.iter().enumerate() {
@@ -513,6 +528,7 @@ fn apply_captured_hashes(file: &mut ReplayFile, hashes: &[(u64, u64)]) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn verify_hashes(captured: &[(u64, u64)], verified: &[(u64, u64)]) -> Result<()> {
     ensure!(
         captured.len() == verified.len(),
@@ -531,6 +547,7 @@ fn verify_hashes(captured: &[(u64, u64)], verified: &[(u64, u64)]) -> Result<()>
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hash_capture_requires_dense_frames_and_successful_completion() {
         let root = tempfile::tempdir().unwrap();
@@ -561,6 +578,7 @@ mod tests {
         assert!(HashCapture::create(&path).is_err());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn current_schema_preserves_input_and_rankability_evidence() {
         let input = format!(
@@ -591,6 +609,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn obsolete_input_schemas_require_explicit_migration_before_relabeling() {
         for version in (0..REPLAY_SCHEMA_VERSION)
@@ -606,6 +625,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn upgraded_checkpoints_satisfy_ranked_coverage_without_per_frame_metadata() {
         let data = crate::leaderboard::test_fixtures::single_frame_replay(bitcode::encode(
@@ -631,6 +651,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn verification_checks_both_sides_of_loads_and_the_terminal_frame() {
         let hashes = [(1, 1), (2, 9), (10, 10)];
