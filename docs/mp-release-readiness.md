@@ -70,3 +70,22 @@ build/release/CI audit; tick hotspot code audit.
 3. Baseline + threshold freeze (tick bench extensions: 5p, p99, animated input, no in-loop logging).
 4. Build fault/soak harness (in-process Link generalization first), then fix workers
    in separate worktrees on disjoint subsystems, coordinator-integrated.
+
+## Audit completions after initial ledger (coordinator-verified against fork/main)
+
+- **Build/release/CI audit** (on stale tree) reported P0s: production wasm built
+  without `multiplayer` feature (ticketSchema 0 stub), stale
+  `wasm-www/runtime-contract.json` (23 vs code 24), and no PR gates for the
+  production wasm/windows/android/release combos. **Coordinator verification
+  against `fork/main` `f4cf13414`: the first two are FIXED there** —
+  `RUNTIME_FEATURES = ["audio", "multiplayer"]` in `build-runtime.mjs` (with a
+  comment naming exactly this failure), `runtime-contract.json` now matches code
+  (datadir 24, net 78, replay 82, ticket 4), and `fork/main` CI gained
+  `wasm-release`, `multiplayer-e2e`, `parity-cross`, `lint`, `docs` suites plus
+  real `--release` builds in `native-release.yml`. Remaining audit items
+  (publish gating, server toolchain pin drift, verifier-in-release.sh,
+  builder provenance, doc freeze drift) must be re-checked on `fork/main`
+  during integration before being treated as live issues.
+- Lesson recorded: **no finding from a stale-tree audit is actionable until
+  re-verified on `fork/main`.** Expect a large fraction of the remaining
+  audits' P0s to disposition as already-fixed.
