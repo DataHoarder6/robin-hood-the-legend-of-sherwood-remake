@@ -299,3 +299,22 @@ build/release/CI audit; tick hotspot code audit.
   (1) re-verify each ledger P0/P1 against `fork/main` code with targeted
   tests/reads, (2) baseline tick measurement with extended bench,
   (3) fault/soak harness, (4) fix workers in separate worktrees.
+- **Re-verification (on `fork/main` tree) — perf cluster: ALL LIVE.**
+  (1) Snapshot encode every host tick under the `initial_snapshot` Mutex,
+  no lazy encoding (`multiplayer.rs:45,989-994`; called per advancing tick
+  `frame_simulate.rs:1657-1661`, headless `headless.rs:482-486`;
+  `publish_initial_snapshot` double-encodes). (2) Dense rollback = full
+  `Engine` clone every frame, 50 retained `Live` checkpoints, no CoW/sparse
+  for dense tier. (3) Owner walk O(N²) `retain` after every slot
+  (`tick.rs:1986`), `sort_by_key` without cached keys, spawn full-rescan.
+  (4) 3D LOS unculled (`sight_obstacle.rs:1341-1377`;
+  `FastFindGrid::is_reachable_3d` passthrough at `fast_find_grid.rs:3409`).
+  (5) Presentation full clone per tick when interpolation enabled.
+  (6) Bench unchanged: 3p idle, 180 frames, median/p95/max, in-loop
+  `eprintln!`, no assert (`story_regression.rs:1050` on this tree).
+  Bench extension plan (dispatched to worker branch `mp-bench5p`):
+  5 PCs with `pc_ids().len()==5` assert, 2500 frames/mission, warmup 25,
+  animated `GroupMove` orders every 25f per seat, in-loop logging removed,
+  p50/p95/p99/p99.9 JSON line (`ROBIN_TICK_BENCH_JSON:`) + assert
+  wall p99/p99.9 ≤20ms, TESTING.md command switched to `--release` with
+  `ROBINHOOD_DATA_DIR=/home/admin/Games/robin-hood/game`.
