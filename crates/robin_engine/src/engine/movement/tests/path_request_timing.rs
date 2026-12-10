@@ -680,6 +680,7 @@ mod direct_movement_tests {
     use crate::coordinates::MoveBox;
     use crate::element::Posture;
     use crate::engine::test_support::actors::TestActor;
+    use crate::engine::test_support::square_sector;
     use crate::fast_find_grid::{FastFindGrid, GridLine};
 
     #[test]
@@ -713,6 +714,13 @@ mod direct_movement_tests {
         let mut engine = EngineInner::new();
         engine.world.fast_grid_mut().size_map(4, 4);
         engine.world.fast_grid_mut().allocate_layers(2);
+        // The PC stands in ordinary motion sector 0, which covers the whole
+        // 4x4 map; dispatch requires the owner's sector to resolve against
+        // this installed geometry before it authorizes straight movement.
+        engine.world.fast_grid_mut().add_sector(
+            square_sector(0, 0, MapPoint::new(0., 0.), MapPoint::new(256., 256.)),
+            0,
+        );
         let mut pc = TestActor::pc(Posture::Upright)
             .map_position(MapPoint::new(100., 100.))
             .build();
@@ -747,6 +755,8 @@ mod direct_movement_tests {
         pc.element_data_mut()
             .set_position_map(MapPoint::new(100., 100.));
         pc.element_data_mut().set_layer(0);
+        pc.element_data_mut()
+            .set_sector(crate::position_interface::SectorHandle::new(0));
         pc.element_data_mut().active = true;
         pc.position_iface_mut()
             .set_move_box(MoveBox::from_coords(-5., -5., 5., 5.));
