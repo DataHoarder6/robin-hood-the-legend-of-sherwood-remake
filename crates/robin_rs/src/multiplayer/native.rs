@@ -34,7 +34,7 @@ use server_protocol::{
 
 #[cfg(test)]
 use super::encode_msg;
-use super::framing::write_frame;
+use super::framing::{read_frame, write_frame};
 use super::identity::{
     GAME_ALPN, bind_endpoint, bind_endpoint_with_relay, game_secret_key, parse_connect_addr,
 };

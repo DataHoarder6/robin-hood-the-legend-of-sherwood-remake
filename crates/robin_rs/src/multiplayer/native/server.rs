@@ -1,4 +1,5 @@
 //! Native server transport lifecycle; shared framing stays in the parent.
+use super::super::framing::read_frame_with_len;
 use super::*;
 
 /// The campaign-scoped iroh endpoint and its long-lived accept runtime. Bound
@@ -1870,9 +1871,7 @@ pub(super) async fn run_server_peer_reader(
 ) -> Result<PeerReaderExit, MultiplayerError> {
     loop {
         let (message, wire_bytes) =
-            match super::framing::read_frame_with_len(recv, InboundFramePolicy::ClientToServer)
-                .await
-            {
+            match read_frame_with_len(recv, InboundFramePolicy::ClientToServer).await {
                 Ok(Some(frame)) => frame,
                 ended => {
                     // A half-close/read error must not cancel a terminal write
