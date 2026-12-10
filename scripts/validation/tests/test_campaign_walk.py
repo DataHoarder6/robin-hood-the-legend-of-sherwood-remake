@@ -3372,6 +3372,65 @@ class KeepMovingCampaignHandoffTest(unittest.TestCase):
         run.keep_moving()
         self.assertEqual(run.dismissals, 0)
         self.assertEqual(run.hq_dismissals, 0)
+    def test_two_chained_popups_in_one_held_frame_are_both_dismissed(self):
+        """A chained second page re-arms the held-surface budget.
+
+        Sherwood entry chains PopupText 0, 1, 2... like mission 21 did,
+        all holding the one frame. The budget resets only on a frame
+        change, so page 1 spends it and page 2 -- announced while the
+        frame stays held -- gets no Return and the wait false-fails on
+        its timeout. `dismiss_held_surface` (the proof poll, the
+        StartMission readiness/entry waits) must re-arm per newly
+        announced story page, the same announcement-counting source
+        `keep_moving` uses, so both pages are dismissed within budget.
+        """
+        run = self.make_run(campaign=True)
+        run.refresh_modal_announcements = mock.Mock(
+            side_effect=lambda: setattr(run, "modal_announcements",
+                                        run.modal_announcements + 1) or None)
+        outcome = {"windows": [1], "refused": [], "destroyed": []}
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings",
+                                  return_value=outcome) as dismiss:
+            held = (run.latest[0]["frame"], 0.0)
+            dismissals = 0
+            # Page 1 spends the whole HQ budget.
+            for _ in range(suite.HQ_DISMISSAL_BUDGET):
+                held, dismissals = run.dismiss_held_surface(
+                    run.latest[0]["frame"], "running", held, dismissals,
+                    suite.HQ_DISMISSAL_BUDGET, "held_dismissed")
+            spent = dismiss.call_count
+            self.assertEqual(spent, 2 * suite.HQ_DISMISSAL_BUDGET)
+            # Page 2 is announced (the refresh the dismissal runs) while
+            # the frame stays held: it gets a budget of its own.
+            held, dismissals = run.dismiss_held_surface(
+                run.latest[0]["frame"], "running", held, dismissals,
+                suite.HQ_DISMISSAL_BUDGET, "held_dismissed")
+            self.assertEqual(dismissals, 1)
+            self.assertGreater(dismiss.call_count, spent)
+
+    def test_one_held_page_that_never_closes_still_hits_its_cap(self):
+        """Re-arming per announcement must not unbound one stuck page.
+
+        One page is announced once, so after the budget the held
+        dismissal stops sending Return and the wait fails loudly on its
+        own deadline instead of peppering the map forever.
+        """
+        run = self.make_run(campaign=True)
+        run.refresh_modal_announcements = mock.Mock()
+        outcome = {"windows": [1], "refused": [], "destroyed": []}
+        with mock.patch.object(suite, "SURFACE_RETRY_S", 0), \
+                mock.patch.object(suite.input_worker, "dismiss_briefings",
+                                  return_value=outcome) as dismiss:
+            held = (run.latest[0]["frame"], 0.0)
+            dismissals = 0
+            for _ in range(suite.HQ_DISMISSAL_BUDGET + 3):
+                held, dismissals = run.dismiss_held_surface(
+                    run.latest[0]["frame"], "running", held, dismissals,
+                    suite.HQ_DISMISSAL_BUDGET, "held_dismissed")
+        self.assertEqual(dismissals, suite.HQ_DISMISSAL_BUDGET)
+        self.assertEqual(dismiss.call_count, 2 * suite.HQ_DISMISSAL_BUDGET)
+
     def test_keep_moving_records_a_refusal_as_a_failed_dismissal(self):
         run = self.make_run(campaign=True)
         outcome = {"windows": [], "refused": [42], "destroyed": []}

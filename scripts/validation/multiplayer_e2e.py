@@ -1909,17 +1909,31 @@ class ScenarioRun:
         acknowledges it, so a readback that only observes state would sit on
         it forever. `held` is the `(frame, since)` stall being tracked; a
         changed frame re-arms the clock and the budget, because the budget
-        bounds presses on one held page, not the whole run. Nothing is pressed
-        while admission is not running, after `budget` sweeps, or before
-        `SURFACE_RETRY_S`: a frame that advances is never peppered with
-        Return. Returns the updated `(held, dismissals)`.
+        bounds presses on one held page, not the whole run. Sherwood entry
+        can chain PopupText 0, 1, 2... on the one held frame, so a newly
+        announced story page (the same `modal_announced` counting
+        `keep_moving` reads) re-arms the budget too: a page that never
+        closes is announced once and still spends its cap. Nothing is
+        pressed while admission is not running, after `budget` sweeps
+        on the page, or before `SURFACE_RETRY_S`: a frame that advances
+        is never peppered with Return. Returns the updated
+        `(held, dismissals)`.
         """
         now = time.monotonic()
         if frame != held[0]:
+            self.dismissed_modal_announcements = getattr(
+                self, "modal_announcements", 0)
             return (frame, now), 0
-        if (admission not in RUNNING_PHASES
-                or dismissals >= budget
-                or now - held[1] < SURFACE_RETRY_S):
+        if admission not in RUNNING_PHASES or now - held[1] < SURFACE_RETRY_S:
+            return held, dismissals
+        self.refresh_modal_announcements()
+        if (getattr(self, "modal_announcements", 0)
+                != getattr(self, "dismissed_modal_announcements", 0)):
+            # A new page was announced while the frame stayed held: the
+            # budget belongs to the page, not to the frame it holds.
+            self.dismissed_modal_announcements = self.modal_announcements
+            dismissals = 0
+        if dismissals >= budget:
             return held, dismissals
         windows = []
         for peer in self.peers:
