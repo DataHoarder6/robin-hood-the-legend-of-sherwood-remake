@@ -170,7 +170,7 @@ mod native_av1 {
     };
     use rav1d::include::dav1d::picture::Dav1dPicture;
 
-    use super::DecodedRgba;
+    use super::{DecodeFormat, DecodedRgba, decode_budget};
 
     /// One decoded 8-bit AV1 frame: plane 0 always, planes 1/2 for 4:4:4.
     struct Frame {
