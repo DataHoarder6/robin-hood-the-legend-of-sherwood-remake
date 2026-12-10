@@ -193,3 +193,74 @@ build/release/CI audit; tick hotspot code audit.
   reconnect forever. P2s: commit-delivery panics (see invariant audit),
   relay pinning captured once with no fallback, `validate_link` outside the
   replay-restore fallback, deferred-exit asserts after consuming pending exit.
+- **Wasm/browser transport audit**: P0-1 (production wasm without `multiplayer`)
+  already dispositioned fixed on `fork/main` above. Coordinator-verified live
+  on `fork/main`: TS shell still rejects 5-player tickets (`> 4` at
+  `join_ticket.ts:181` vs Rust max 5); browser `handshake_frame: None` still
+  unbounded (though `reconnect_attempt` now has a timeout on `fork/main` —
+  partially fixed). Needs-confirmation P1: the documented "browser peer replay
+  refusal" has **no traceable enforcement** — `init_recording` creates a
+  recorder for browser MP clients too (no MP gate found on stale tree or
+  `fork/main` spot-check; only the rollback checker is MP-gated); if true, a
+  browser peer publishes a competing replay and writes IndexedDB every frame.
+  P1 privacy: full rhmp3 ticket logged on the browser path and mirrored into
+  auto-uploaded diagnostics (panic within 30-min window exfiltrates a live
+  invite; combines with the native-seat-claim bypass). P1: 128MiB snapshot
+  decode runs synchronously on the browser main thread (triple allocation,
+  unbounded bitcode decode vs native's I/O thread) — stall/OOM magnitude
+  needs runtime confirmation. Broken `live-relay-e2e.mjs` waits dispositioned
+  superseded: script deleted on `fork/main`, replaced by the `multiplayer-e2e`
+  suite (verify relay-loss coverage there). No server unit test constructs
+  `BrowserPeerAuth`/`authenticate_peer` — seat-proof path untested at unit level.
+  Clean-checked: directional pre-allocation limits, seat-proof/signer typing
+  and isolation, ticket canonicality both sides, COOP/COEP production headers,
+  replay-admission worker bounds, fail-closed disabled builds.
+- **Replay journals/verifier audit**: no P0. P1-1: spool 16MiB single-line cap
+  silently kills recording and can fail mission init — headers containing
+  Spellforge packages (JSON ~4× expansion, ≳4MiB package), network-snapshot
+  JSONL lines, and save-continuation mirror prefixes each exceed the cap by
+  construction; mirror preflight runs before the primary write, so a spool
+  cap kills the primary too. Fix: chunk-commit lines, decouple mirror failure
+  from primary. P2s: host below-horizon late inputs dropped with no
+  boundary/taint (reachability doubtful today); `validate_link` failure
+  hard-invalidates recording instead of embedded fallback; `peer_hashes`/
+  `pending_inputs` unbounded (same as invariant audit); ranked
+  setting-mutation commands untainted client-side (verifier rejects — safe
+  direction, eligibility misstated); BeginSim-only rewrites may record
+  mislabeled boundaries; JSONL local lane has unbounded frame lines and
+  duplicate metadata last-wins; browser seek-sidecar `stage()` re-decodes
+  without worker proof (shell ordering mitigates); "host-only recording" is
+  documentation, not a gate (no seat/role check in `init_recording`, no clap
+  conflict for `--record` vs `--connect`); playback periodic-hash mismatches
+  advisory-only. Clean-checked: boundary recording on standard paths,
+  misclassification resistance (kind flips stay tainted), co-op ranked
+  policy both directions, verifier admission, compact admission canonicality,
+  Spellforge journal digest recomputation. P3: rolled-back hash intervals are
+  a one-interval desync blind spot.
+- **Tick-hotspot audit**: P0-1 host bitcode-encodes a full engine snapshot
+  **every tick under the `initial_snapshot` Mutex** (joiners need only a recent
+  snapshot; encode also stalls the handshake thread; `publish_initial_snapshot`
+  encodes twice). **Confirmed still per-frame on `fork/main`**
+  (`frame_simulate.rs:1660`). P0-2 full authoritative `Engine` clone every
+  frame for dense rollback checkpoints (50 retained uncompressed; ~50× state
+  resident; plus `Arc::make_mut` fast-grid fork per script session).
+  P0-3 owner walk O(N²): `original_slots.retain(...)` after every slot over
+  append-only entity slots that grow with every projectile/coin ever spawned.
+  **Retain loop confirmed still present on `fork/main`** (`tick.rs:1986`).
+  P0-4 3D LOS scans every sight obstacle (grid path is a passthrough; the
+  grid-culled path serves only legacy 2D queries). P0-2/P0-4 mechanisms need
+  fork/main re-trace during integration; architecture spot-checks unchanged.
+  P1s: presentation clone per tick on graphical peers (second full clone),
+  display-order recompute per tick just for arrow refresh, redundant
+  static-area hashing per instance + discarded hashes in rollback replay,
+  anti-collision scanning all slots per moving actor, detection redundancies
+  (listener-invariant sound scans ×5, per-entry viewer queries), achievements
+  doing 4 scans + BTree churn every tick, titbit sync linear searches,
+  fog-of-war (opt-in, wasm serial), pathfinding 1 completion/frame cap with
+  synchronous A* spikes and full-graph reset per search, unbounded rollback
+  reconstruction within one frame (lag amplification). Bench cross-ref: the
+  stock bench excludes snapshot encode, checkpoint cloning, presentation,
+  hashing, and rollback — it is a floor, not the MP frame cost. Fix order:
+  lazy/on-demand snapshot encode (P0-1) → owner-walk registry (P0-3) →
+  LOS grid culling (P0-4) → checkpoint CoW/sparse (P0-2, highest risk to
+  rollback exactness, validate by hash comparisons).
