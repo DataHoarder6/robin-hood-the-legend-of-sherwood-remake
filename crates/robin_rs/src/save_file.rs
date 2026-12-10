@@ -832,13 +832,21 @@ impl SaveHeader {
         Ok(())
     }
 
-    /// Read only the leading header object of a save payload.
+    /// Read only the header object of a save payload.
     ///
     /// The save index is a cache: a rebuild needs the header's identity
     /// fields, not the simulation body. The read is bounded by
-    /// [`SAVE_DOCUMENT_BYTES`] before any parsing allocates from it, and the
-    /// streaming [`HeaderOnly`] visitor returns as soon as the header is
-    /// consumed, so a truncated tail after the header does not matter.
+    /// [`SAVE_DOCUMENT_BYTES`] before any parsing allocates from it, and
+    /// [`probe_header`] drains the body with `IgnoredAny` — structurally
+    /// parsed, never materialized — so only the header span is decoded.
+    ///
+    /// serde_json offers no early-exit map read: both `deserialize_map`
+    /// and `deserialize_any` call `end_map()` after `visit_map` returns,
+    /// discarding a successfully decoded entry as `TrailingComma` when
+    /// the cursor still sits on `,`. The header therefore cannot be
+    /// streamed out from under a following body through the `Deserializer`
+    /// machinery, and a structurally invalid tail is an error here (a
+    /// full load of such a file fails the same way).
     ///
     /// Both accepted document shapes are read: a bare payload, and the sealed
     /// storage envelope around one (its version and checksum are verified
@@ -846,21 +854,11 @@ impl SaveHeader {
     pub fn read_from_payload(path: &Path) -> Result<Self> {
         let json = crate::persistence_input::read_utf8(path, SAVE_DOCUMENT_BYTES, "save file")
             .with_context(|| format!("reading save payload {}", path.display()))?;
-        let mut deserializer = serde_json::Deserializer::from_str(&json);
-        match HeaderOnly::deserialize(&mut deserializer) {
-            Ok(HeaderOnly(header)) => {
-                header.validate_structure()?;
-                Ok(header)
-            }
-            Err(bare_error) => {
-                // A sealed document has no top-level `header` key, so the
-                // bare visitor cannot see one. Only the envelope shape gets
-                // a second attempt; every other failure keeps the bare
-                // visitor's named error.
-                if !matches!(probe_save_document(&json)?, SaveDocumentShape::Envelope) {
-                    return Err(bare_error)
-                        .with_context(|| format!("parsing save payload {}", path.display()));
-                }
+        let payload = match probe_save_document(&json)
+            .with_context(|| format!("parsing save payload {}", path.display()))?
+        {
+            SaveDocumentShape::Bare => &json,
+            SaveDocumentShape::Envelope => {
                 let envelope: SaveEnvelope<'_> =
                     serde_json::from_str(&json).context("parsing save envelope")?;
                 if envelope.version != SAVE_ENVELOPE_VERSION {
@@ -877,59 +875,15 @@ impl SaveHeader {
                     &envelope.sha256,
                     envelope.payload.get().as_bytes(),
                 )?;
-                let mut payload = serde_json::Deserializer::from_str(envelope.payload.get());
-                let HeaderOnly(header) = HeaderOnly::deserialize(&mut payload)
-                    .with_context(|| format!("parsing save payload {}", path.display()))?;
-                header.validate_structure()?;
-                Ok(header)
+                envelope.payload.get()
             }
-        }
-    }
-}
-
-/// Streams a save payload only until its complete header has been decoded.
-///
-/// Unlike the `deserialize_map` probes, this visitor is driven through
-/// `deserialize_any` on a caller-owned deserializer that deliberately never
-/// calls `end()`: the caller wants the header alone and accepts a truncated
-/// tail after it. `serde_json`'s `deserialize_map`/`deserialize_struct`
-/// unconditionally call `end_map()` after `visit_map` returns and turn a
-/// cursor still sitting on `,` into a `TrailingComma` error, which would
-/// discard a successfully decoded header. `deserialize_any` has no such
-/// obligation, so the early return — with the rest of the map unread — is
-/// sound here.
-/// Precondition: the caller must not call `end()` afterwards.
-struct HeaderOnly(SaveHeader);
-
-impl<'de> Deserialize<'de> for HeaderOnly {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct HeaderVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for HeaderVisitor {
-            type Value = HeaderOnly;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("a save payload object with a header")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "header" {
-                        return map.next_value::<SaveHeader>().map(HeaderOnly);
-                    }
-                    map.next_value::<serde::de::IgnoredAny>()?;
-                }
-                Err(serde::de::Error::missing_field("header"))
-            }
-        }
-
-        deserializer.deserialize_any(HeaderVisitor)
+        };
+        let header_span = probe_header(payload)
+            .with_context(|| format!("parsing save payload {}", path.display()))?;
+        let header: Self = serde_json::from_str(header_span.get())
+            .with_context(|| format!("parsing save payload {}", path.display()))?;
+        header.validate_structure()?;
+        Ok(header)
     }
 }
 
@@ -1934,17 +1888,20 @@ mod tests {
         assert_eq!(read.mission_id, 42);
         assert_eq!(read.provenance, test_provenance());
 
-        // A tail the full decoder would reject is never parsed.
+        // The body is drained, not materialized: a document whose tail is
+        // structurally invalid after the header is an error here, exactly
+        // as a full load would fail on it. (serde_json's map entry points
+        // always `end_map`, so no early-exit header read exists.)
         let mut truncated = std::fs::read(&path).unwrap();
         truncated.extend_from_slice(b", not valid payload");
         std::fs::write(&path, &truncated).unwrap();
-        assert!(SaveHeader::read_from_payload(&path).is_ok());
+        assert!(SaveHeader::read_from_payload(&path).is_err());
 
         // A document without a header is a named error, not an empty header.
         std::fs::write(&path, br#"{"engine": {}}"#).unwrap();
         let error = SaveHeader::read_from_payload(&path).unwrap_err();
         assert!(
-            format!("{error:#}").contains("missing field `header`"),
+            format!("{error:#}").contains("save file has no header"),
             "{error:#}"
         );
 
