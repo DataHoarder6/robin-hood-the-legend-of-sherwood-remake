@@ -420,7 +420,7 @@ fn legacy_save_keys_for_removed_ai_global_fields_still_load() {
     // fields are gone from the schema, so the keys must be ignored on
     // load rather than rejected.
     let mut document: serde_json::Value =
-        serde_json::from_str(&serde_json::to_string(EngineInner::new()).unwrap()).unwrap();
+        serde_json::from_str(&serde_json::to_string(&EngineInner::new()).unwrap()).unwrap();
     let global = document
         .get_mut("ai")
         .and_then(|ai| ai.get_mut("global"))
