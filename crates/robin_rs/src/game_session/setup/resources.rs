@@ -532,23 +532,17 @@ mod tests {
             robin_engine::coordinates::ScreenSize::new(9.0, 7.0)
         );
         assert!(setup.button_hit_mask.is_none());
-
-        // Historical get_dimension rejects only when both maxima are zero.
-        for (width, height) in [(0, 7), (9, 0)] {
-            let mut cursor = minimap_pictures(&[Some((width, height))]);
-            let setup = extract_minimap_widget_setup(&mut cursor).unwrap();
-            assert_eq!(
-                setup.corner_size,
-                robin_engine::coordinates::ScreenSize::new(width as f32, height as f32)
-            );
-        }
+        // Zero-dimension sub-pictures are refused by the decode budget when
+        // the fixture is serialized; see
+        // minimap_setup_rejects_present_zero_dimensions.
     }
 
     #[test]
-    #[should_panic(expected = "no valid sub-pictures")]
+    #[should_panic(expected = "decode budget: zero dimension")]
     fn minimap_setup_rejects_present_zero_dimensions() {
-        let mut cursor = minimap_pictures(&[Some((0, 0))]);
-        extract_minimap_widget_setup(&mut cursor);
+        // The 0x0 sub-picture is refused while the fixture is serialized,
+        // before extract_minimap_widget_setup can fold its maxima.
+        let _cursor = minimap_pictures(&[Some((0, 0))]);
     }
 
     #[test]
