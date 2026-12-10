@@ -1,0 +1,72 @@
+# Multiplayer release-readiness campaign ledger
+
+Start: 2026-12-10. Branch/worktree: `mp-release-readiness` (`.worktrees/mp-release-readiness`).
+Scope: 2–5 player co-op campaign multiplayer, native host + native/browser clients.
+Out of scope: ranked multiplayer, dedicated server, split-screen.
+
+## Release gates ("finished and ready" = all pass on one frozen commit)
+
+1. Zero unrecovered desyncs across the soak corpus; any hash mismatch auto-recovers
+   via host snapshot, and host replays re-verify to the same hashes at EOF.
+2. ≥60 full-mission soak completions + ≥200 fault injections; 100% host-replay EOF verification.
+3. 100% no-fault joins reach BeginSim ≤30s; forced disconnects reclaim seat/selection/quick-groups ≤60s.
+4. Tick p99 ≤20ms at max players (5p) under controlled bench conditions.
+5. Zero panics/unbounded waits reachable from peer-controlled input (fuzz/adversarial corpus).
+6. Every ledger item dispositioned with evidence; zero undispositioned items.
+7. Full `docs/TESTING.md` quality matrix green on the frozen RC commit; tree clean.
+
+## Baseline correction (verified by coordinator)
+
+Local `main` (`1c4b8c8dd`, 2026-11-15) is **951 commits behind `fork/main`**
+(`f4cf13414`, 2026-12-09, 0.10.0) and 0 ahead. The campaign integration branch was
+initially created from local `main`; it will be reset to `fork/main` once the
+read-only discovery audits against the current tree finish, and every finding
+will be re-verified against `fork/main` code before any fix is attempted.
+Main checkout has unrelated uncommitted work — untouched by this campaign.
+
+## Machine / disk (2026-12-10)
+
+- 12 cores, 15.8GB RAM (~7.9GB available), NVMe 354GB.
+- Disk was 92% full (31G free). Reclaimed: stale worktree `target/` dirs
+  (v10-nonlethal 38G + release-0.9.0 16G) and regenerable caches
+  (`~/.cache` nix/esphome/web-agent/mozilla/go-build, uv prune, pnpm store prune),
+  plus user-requested `Recordings/meetings` (4.7G). Now ~94G free (73%).
+- Policy: builds serialized (≤6 cores), never during measurements; new worktree
+  `target/` per AGENTS.md (never `CARGO_TARGET_DIR`); watch disk between profiles.
+
+## Discovery subagents (14 launched, read-only)
+
+Completed:
+- **Diagnostics + fork-branch triage** — most Oct-06..19 audit items already fixed
+  in `fork/main` (ancestry-verified subjects); remaining open items are mostly
+  missing-content/external. Of the fork fix branches, issue-60/61/62, fps-63,
+  map-bg-bounds, release-gate-030, replay-schema-source, ui-visual, build-workflow
+  and unbounded-waits audit are **superseded by landings in `fork/main` — do not
+  merge**. Genuinely unlanded: `repro/fail-restart` tip script (cherry-pick only),
+  `research/multiplayer-harness` and `research/transition-barriers` docs (stale-check first).
+- **MP TODO/test inventory** — 20 TODOs in MP scope: 0 blocking, 18 non-blocking,
+  2 unclear (duplicate cached BeginSim on reconnect; recording while rewound).
+  Test coverage is broad in-process; gaps: no Rust protocol-mismatch handshake test,
+  no Spellforge adoption fault/budget test, no long fault/reorder soak, browser
+  transport has no Rust tests (relay E2E manual only), doc drift (protocol 53/schema 66
+  in prose vs 67/71 in code on this tree — recheck on `fork/main`).
+- **Perf bench + soak design** — existing bench is 3p idle-input only, median/p95/max
+  (no p99, hash excluded, per-frame `eprintln!` in timed loop, parity≠release profile).
+  Published numbers: p95 0.37–2.03ms (3p idle). Cheapest fault injection is at the
+  in-process `Link` channel layer (QUIC hides UDP reorder/dup); production-process
+  soak via `multiplayer_live.py` generalized to 5p. No datadirs in checkout;
+  candidate data root `Games/robin-hood`.
+
+Pending (results to be appended and re-verified against `fork/main`):
+peer-input invariant audit; reconnect/seat lifecycle; matchmaking/invite security;
+snapshot/campaign transitions; determinism core; replay journals/verifier;
+Spellforge snapshot adoption; modal lifecycle; wasm/browser transport;
+build/release/CI audit; tick hotspot code audit.
+
+## Next steps
+
+1. Collect remaining audits; reset integration branch to `fork/main`.
+2. Re-verify every P0 claim against `fork/main`; enter confirmed items above as ledger issues.
+3. Baseline + threshold freeze (tick bench extensions: 5p, p99, animated input, no in-loop logging).
+4. Build fault/soak harness (in-process Link generalization first), then fix workers
+   in separate worktrees on disjoint subsystems, coordinator-integrated.
