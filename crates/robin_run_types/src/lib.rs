@@ -137,7 +137,10 @@ pub const FRAME_TIME_MS: u32 = 40;
 /// Version 83 hashes `HumanData::sorting_distance` and the AI primary-target
 /// multiplicity scratch (RH-020): recordings from schema 82 are rejected by
 /// the version check instead of being compared against a shifted hash.
-pub const REPLAY_SCHEMA_VERSION: u32 = 83;
+/// Version 84 is the reconciled schema after rebasing the non-lethal options
+/// onto the RH-020 hash change: both histories are admitted, but no earlier
+/// schema-83 recording shares this command/simulation layout.
+pub const REPLAY_SCHEMA_VERSION: u32 = 84;
 
 /// Wire-format protocol version shared by the engine and the leaderboard wire
 /// protocol. Bump on any breaking change to `NetMsg` or
@@ -207,8 +210,9 @@ pub const REPLAY_SCHEMA_VERSION: u32 = 83;
 /// authoritative snapshots and the deterministic command stream.
 /// Protocol 80 hashes decision-input scratch (`HumanData::sorting_distance`
 /// and the AI primary-target multiplicity counters) that RH-020 previously
-/// left behind `#[state_hash(skip)]`.
-pub const NET_PROTOCOL_VERSION: u32 = 79;
+/// left behind `#[state_hash(skip)]`. This is the reconciled protocol after
+/// rebasing the non-lethal options onto the RH-020 hash change.
+pub const NET_PROTOCOL_VERSION: u32 = 80;
 
 pub use artifact::ArtifactRefV1;
 pub use canonical::{

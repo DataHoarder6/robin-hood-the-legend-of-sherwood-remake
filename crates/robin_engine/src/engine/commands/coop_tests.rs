@@ -328,6 +328,7 @@ fn matrix(ids: Ids) -> Vec<(PlayerCommand, Expected)> {
             Expected::Any,
         ),
         (ReleaseTacticalControl, Expected::Any),
+        (Unhorse { target: foreign }, Expected::Any),
         (ResetComa { pc_id: owned }, Expected::Payload),
         (SendReinforcement { pc_id: owned }, Expected::Payload),
         (MakePcFast { pc_id: owned }, Expected::Payload),

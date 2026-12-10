@@ -28,7 +28,10 @@ const NATIVE_SNAPSHOT_MAGIC: &[u8; 4] = b"RHNS";
 /// primary-target-multiplicity decision inputs now participate in the state
 /// hash, so schema-20 snapshots are rejected rather than compared against a
 /// shifted hash.
-const NATIVE_SNAPSHOT_VERSION: u32 = 21;
+/// Version 22 is the reconciled snapshot schema after rebasing the
+/// non-lethal options onto the RH-020 hash change: both layout changes are
+/// admitted, but no earlier schema-21 snapshot shares this layout.
+const NATIVE_SNAPSHOT_VERSION: u32 = 22;
 const NATIVE_SNAPSHOT_HEADER_BYTES: usize = 8;
 
 /// Native codec form of the current nested [`EngineInner`] snapshot.

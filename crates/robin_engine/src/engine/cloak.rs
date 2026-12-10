@@ -270,6 +270,10 @@ pub(crate) fn preserve_original_gameplay_behavior(
     // Extra guards change the authored roster, so Original-RNG traces always
     // run the shipped encounter regardless of the profile's opt-in.
     config.extra_guards = false;
+    // Non-lethal combat is a post-port option; Original traces keep every
+    // shipped death.
+    config.knock_out_instead_of_kill = false;
+    config.unhorse_instead_of_kill = false;
     config.difficulty = config.difficulty.original_parity_preset();
     config
 }
@@ -343,6 +347,8 @@ mod tests {
         assert!(!normalized_default.fog_of_war);
         assert!(!normalized_default.prevent_victory_in_combat);
         assert!(!normalized_default.extra_guards);
+        assert!(!normalized_default.knock_out_instead_of_kill);
+        assert!(!normalized_default.unhorse_instead_of_kill);
 
         let enhanced = super::super::SimConfig {
             extra_guards: true,
