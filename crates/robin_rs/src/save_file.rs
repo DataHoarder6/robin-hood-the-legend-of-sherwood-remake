@@ -828,29 +828,62 @@ impl SaveHeader {
 
     pub fn validate(&self) -> Result<()> {
         self.validate_structure()?;
-        if !is_supported_save_version(self.version) {
-            bail!(
-                "unsupported save file version: expected {SAVE_FORMAT_VERSION}, got {}",
-                self.version
-            );
-        }
+        SaveFormatVersion::from_u32(self.version)?;
         Ok(())
     }
 
     /// Read only the leading header object of a save payload.
     ///
     /// The save index is a cache: a rebuild needs the header's identity
-    /// fields, not the simulation body. The document is streamed and the
-    /// header returned as soon as it is consumed, so a truncated tail after
-    /// the header does not matter.
+    /// fields, not the simulation body. The read is bounded by
+    /// [`SAVE_DOCUMENT_BYTES`] before any parsing allocates from it, and the
+    /// streaming [`HeaderOnly`] visitor returns as soon as the header is
+    /// consumed, so a truncated tail after the header does not matter.
+    ///
+    /// Both accepted document shapes are read: a bare payload, and the sealed
+    /// storage envelope around one (its version and checksum are verified
+    /// before the header is adopted, exactly as a full load verifies them).
     pub fn read_from_payload(path: &Path) -> Result<Self> {
-        let file = fs::File::open(path)
+        let json = crate::persistence_input::read_utf8(path, SAVE_DOCUMENT_BYTES, "save file")
             .with_context(|| format!("reading save payload {}", path.display()))?;
-        let mut deserializer = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
-        let HeaderOnly(header) = HeaderOnly::deserialize(&mut deserializer)
-            .with_context(|| format!("parsing save payload {}", path.display()))?;
-        header.validate_structure()?;
-        Ok(header)
+        let mut deserializer = serde_json::Deserializer::from_str(&json);
+        match HeaderOnly::deserialize(&mut deserializer) {
+            Ok(HeaderOnly(header)) => {
+                header.validate_structure()?;
+                Ok(header)
+            }
+            Err(bare_error) => {
+                // A sealed document has no top-level `header` key, so the
+                // bare visitor cannot see one. Only the envelope shape gets
+                // a second attempt; every other failure keeps the bare
+                // visitor's named error.
+                if !matches!(probe_save_document(&json)?, SaveDocumentShape::Envelope) {
+                    return Err(bare_error)
+                        .with_context(|| format!("parsing save payload {}", path.display()));
+                }
+                let envelope: SaveEnvelope<'_> =
+                    serde_json::from_str(&json).context("parsing save envelope")?;
+                if envelope.version != SAVE_ENVELOPE_VERSION {
+                    return Err(PersistenceInputError::UnsupportedEnvelopeVersion {
+                        artifact: "save file",
+                        version: envelope.version,
+                        expected: SAVE_ENVELOPE_VERSION,
+                    }
+                    .into());
+                }
+                validate_sha256_text("save file", &envelope.sha256)?;
+                verify_sha256(
+                    "save file",
+                    &envelope.sha256,
+                    envelope.payload.get().as_bytes(),
+                )?;
+                let mut payload = serde_json::Deserializer::from_str(envelope.payload.get());
+                let HeaderOnly(header) = HeaderOnly::deserialize(&mut payload)
+                    .with_context(|| format!("parsing save payload {}", path.display()))?;
+                header.validate_structure()?;
+                Ok(header)
+            }
+        }
     }
 }
 
