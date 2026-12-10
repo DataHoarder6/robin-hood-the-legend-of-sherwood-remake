@@ -3296,6 +3296,11 @@ export class EditorViewport {
                 0,
               ]);
             } else active.mode.move(active.index, active.point);
+          } else if (this.splineMode.drawing) {
+            // Fresh clicks always add points while drawing; selecting an
+            // existing handle must not consume the click (handle spheres are
+            // large, and panning can place one under the next click).
+            active.mode.append(active.point);
           } else active.mode.selectPoint(active.index);
         }
       });
