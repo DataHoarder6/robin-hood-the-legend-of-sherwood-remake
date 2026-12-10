@@ -2106,7 +2106,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                 frame = live["frame"]
                 live["frame"] += 1
                 return {"frame": frame, "map": "sherwood",
-                        "multiplayer": None,
+                        "multiplayer": {"admission": "not_required"},
                         "campaign": campaign_facts(current_mission=0)}
             if live["reads"] == 1:
                 return {"sherwood_hud": {"deployment": deployment}}
@@ -2126,6 +2126,14 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
             return {"ok": True}
 
         return answer, post
+
+    def install_noop_dismissal(self, run):
+        """The proof poll drives `dismiss_held_surface`; fixtures with no
+        held popup stub it to a no-op so only its call contract is proved,
+        never a real Return sweep."""
+        run.dismiss_held_surface = mock.Mock(
+            side_effect=lambda frame, admission, held, dismissals,
+            budget, event: (held, dismissals))
 
     def test_hq_team_composition_selects_the_required_men_first(self):
         """The men the mission needs are selected before the quota fills.
@@ -2165,6 +2173,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
 
         run.post = mock.Mock(side_effect=post)
         run.events = types.SimpleNamespace(event=mock.Mock())
+        self.install_noop_dismissal(run)
 
         run.compose_hq_mission_team(host, 22)
 
@@ -2208,6 +2217,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
 
         run.post = mock.Mock(side_effect=post)
         run.events = types.SimpleNamespace(event=mock.Mock())
+        self.install_noop_dismissal(run)
 
         run.compose_hq_mission_team(host, 22)
 
@@ -2238,6 +2248,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         run.answer = mock.Mock(side_effect=answer)
         run.post = mock.Mock(side_effect=track_post)
         run.events = types.SimpleNamespace(event=mock.Mock())
+        self.install_noop_dismissal(run)
 
         run.compose_hq_mission_team(host, 22)
 
@@ -2282,6 +2293,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
 
         run.post = mock.Mock(side_effect=post)
         run.events = types.SimpleNamespace(event=mock.Mock())
+        self.install_noop_dismissal(run)
 
         run.compose_hq_mission_team(host, 22)
 
@@ -2422,6 +2434,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
 
         run.post = mock.Mock(side_effect=post)
         run.events = types.SimpleNamespace(event=mock.Mock())
+        self.install_noop_dismissal(run)
 
         run.compose_hq_mission_team(host, 22)
 
@@ -2577,6 +2590,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
 
         run.post = mock.Mock(side_effect=post)
         run.events = types.SimpleNamespace(event=mock.Mock())
+        self.install_noop_dismissal(run)
 
         run.compose_hq_mission_team(host, 22)
 
@@ -2699,6 +2713,11 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         live = {"selected": set()}
         reads = [0]
         posts_at = [0]
+        run.dismiss_held_surface = mock.Mock(
+            side_effect=lambda frame, admission, held, dismissals,
+            budget, event: (held, dismissals))
+        run.peers = [host]
+        run.run = Path("/tmp/evidence")
 
         def answer(peer, path, body, description):
             reads[0] += 1
@@ -2841,6 +2860,149 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         self.assertTrue(any(
             isinstance(body, dict) and "DispatchStartupMessage" in body
             for _, _, body in posts) is False)
+
+    def test_hq_selection_proof_times_out_when_the_window_never_opens(self):
+        """A frame that never advances past the window times out loudly.
+
+        With admission stuck at `waiting_for_start` the selects are
+        deferred forever, so no satisfier can be proved held: the poll
+        must emit the named timeout event (pc, post frame, last frame,
+        admission) and fail before deploying within the patched bound —
+        never hang, never accept without proof.
+        """
+        def selected_by_read(since_post, live_selected):
+            return set(live_selected)
+
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        candidates = [
+            {"pc_id": 51, "profile_index": 0, "selected": False,
+             "owning_seat": 0, "satisfies": ["character:0"]},
+        ]
+        live = {"selected": set()}
+
+        def answer(peer, path, body, description):
+            if path == "/state":
+                # Frozen at frame 0, gate never opens.
+                return {"frame": 0,
+                        "multiplayer": {"admission": "waiting_for_start"}}
+            return {"sherwood_hud": {"deployment": {
+                "mission_idx": 22, "committed": False, "control": "Shared",
+                "beam_mes": 1, "required_characters": [0],
+                "required_actions": [], "team_requirements_met": False,
+                "candidates": [
+                    {**candidate,
+                     "selected": candidate["pc_id"] in live["selected"]}
+                    for candidate in candidates],
+            }}}
+
+        def post(peer, name, path, body, description):
+            if body == "UnselectAllPcs":
+                live["selected"].clear()
+            elif isinstance(body, dict) and "SelectPc" in body:
+                live["selected"].add(body["SelectPc"]["pc_id"]["Pc"])
+            return {"ok": True}
+
+        run.answer = mock.Mock(side_effect=answer)
+        run.post = mock.Mock(side_effect=post)
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        self.install_noop_dismissal(run)
+        run.peers = [host]
+        run.run = Path("/tmp/evidence")
+
+        with mock.patch.object(suite, "HQ_SELECTION_PROOF_WINDOW_S", 0.3), \
+                mock.patch.object(suite.time, "sleep", lambda _s: None):
+            with self.assertRaisesRegex(suite.ScenarioDeadline, "not held"):
+                run.compose_hq_mission_team(host, 22)
+
+        timeouts = [call.kwargs for call in run.events.event.call_args_list
+                    if call.args[0] == "hq_selection_proof_window_timed_out"]
+        self.assertEqual(len(timeouts), 1)
+        self.assertEqual(timeouts[0]["pc_ids"], [51])
+        self.assertEqual(timeouts[0]["post_frame"], 0)
+        self.assertEqual(timeouts[0]["frame"], 0)
+        self.assertEqual(timeouts[0]["admission"], "waiting_for_start")
+        self.assertTrue(run.dismiss_held_surface.called,
+                        "the proof poll drives held-surface dismissals")
+
+    def test_hq_selection_proof_rebases_at_the_first_running_poll(self):
+        """A deferred select's window is measured from gate-open, not post.
+
+        The batch posts land while admission is `waiting_for_start`; at
+        gate-open the frame jumps (resync snapshot) and the deferred
+        commands are re-stamped from the flush frame. Measuring from
+        the pre-gate post frame would open the window instantly at the
+        jump and false-reject; the proof must rebase `post_frame` at
+        the first running poll and only judge past flush + delay.
+        """
+        def selected_by_read(since_post, live_selected):
+            # Held only once the frame-aware proof has polled past its
+            # rebased window (several reads since the last post).
+            if since_post <= 3:
+                return set()
+            return set(live_selected)
+
+        run, host, posts, live = self.hq_proof_run(selected_by_read)
+        # Gate-open model: waiting (frame 0) until the first proof poll
+        # after the batch posts, then running at a resync-jumped frame.
+        original_answer = run.answer.side_effect
+        state_reads = [0]
+
+        def answer(peer, path, body, description):
+            if path == "/state":
+                state_reads[0] += 1
+                # The post-time capture (first /state read) still sees
+                # the waiting gate at frame 0; every later poll sees
+                # running at the jumped snapshot frame 500, advancing
+                # one frame per read thereafter.
+                if state_reads[0] == 1:
+                    return {"frame": 0,
+                            "multiplayer": {"admission": "waiting_for_start"}}
+                return {"frame": 500 + state_reads[0],
+                        "multiplayer": {"admission": "running"}}
+            return original_answer(peer, path, body, description)
+
+        run.answer = mock.Mock(side_effect=answer)
+
+        run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertNotIn("hq_selection_proof_failed", names)
+        selected_posts = [body["SelectPc"]["pc_id"]["Pc"] for _, _, body in posts
+                          if isinstance(body, dict) and "SelectPc" in body]
+        self.assertEqual(selected_posts, [51, 20, 58, 73, 55])
+
+    def test_hq_selection_proof_accepts_not_required_admission(self):
+        """`not_required` (no gate) opens the window with the +2 margin.
+
+        A single-player host publishes no running phase; its admission
+        is `not_required`. That is running-equivalent for application:
+        the window opens past post + INPUT_DELAY_FRAMES (never on a
+        bare frame advance), and a PC held by then proves.
+        """
+        def selected_by_read(since_post, live_selected):
+            if since_post <= 1:
+                return set()
+            return set(live_selected)
+
+        run, host, posts, live = self.hq_proof_run(selected_by_read)
+        original_answer = run.answer.side_effect
+        state_reads = [0]
+
+        def answer(peer, path, body, description):
+            if path == "/state":
+                state_reads[0] += 1
+                return {"frame": 40 + state_reads[0],
+                        "multiplayer": {"admission": "not_required"}}
+            return original_answer(peer, path, body, description)
+
+        run.answer = mock.Mock(side_effect=answer)
+
+        run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertNotIn("hq_selection_proof_failed", names)
+        self.assertNotIn("hq_selection_proof_window_timed_out", names)
 
     def test_hq_team_composition_is_a_no_op_without_a_matching_surface(self):
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)

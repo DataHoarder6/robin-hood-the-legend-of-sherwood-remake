@@ -2803,6 +2803,14 @@ class ScenarioRun:
         # `is_pc_selectable` rejects — inactive, dead, unconscious, ... —
         # which the command reply does not distinguish): try the next
         # satisfier, and fail before deploying when none holds.
+        # Admissions under which a posted select can be applied on a sim
+        # tick: `running` once BeginSim has opened the gate, and
+        # `not_required` when there is no mission transport to gate it
+        # (single-player). A `waiting_for_start` / host-waiting phase
+        # defers the post to gate-open; any other published admission is
+        # unknown to this proof and never opens the window.
+        OPEN_ADMISSIONS = ("running", "not_required")
+
         def host_frame_and_admission():
             sample = self.answer(host, "/state", None,
                                  "HQ team selection proof frame")
@@ -2813,31 +2821,55 @@ class ScenarioRun:
                 multiplayer, dict) else None
             return sample.get("frame"), admission
 
-        def applied_window_open(post_frame):
-            frame, admission = host_frame_and_admission()
-            if admission == "running" and isinstance(frame, int) \
-                    and isinstance(post_frame, int):
-                return frame > post_frame + INPUT_DELAY_FRAMES
-            # No mission transport (single-player proof): there is no
-            # BeginSim gate and no input delay to wait out, so an advanced
-            # frame alone proves the application window has passed.
-            if admission is None and isinstance(frame, int) \
-                    and isinstance(post_frame, int):
-                return frame > post_frame
-            return False
+        def applied_window_open(post_frame, frame, admission):
+            """Whether `frame` is past the select's application target.
+
+            The +INPUT_DELAY_FRAMES margin applies in every admission
+            shape: the target is stamped at post-processing, and
+            `/host-debug` drains post-tick, so the earliest truthful
+            readback is a snapshot strictly past post + delay.
+            """
+            return (admission in OPEN_ADMISSIONS
+                    and isinstance(frame, int)
+                    and isinstance(post_frame, int)
+                    and frame > post_frame + INPUT_DELAY_FRAMES)
 
         def held_after_application(pc_id, post_frame):
             """Poll until the select's application window has passed.
 
-            Bounded by [`HQ_SELECTION_PROOF_WINDOW_S`]: the application
-            window is a handful of frames once the gate opens, so a
-            timeout (frame never advanced, gate never opened, or the PC
-            still unheld past the window) is reported as unheld with the
-            last frame and admission named, never as an infinite poll.
+            `post_frame` is rebased at the first poll that observes an
+            open admission: a select posted before the gate opened is
+            deferred and re-stamped with a fresh origin at gate-open
+            (`holds_start_commands` flush), so the target is
+            flush_frame + INPUT_DELAY_FRAMES, not the pre-gate frame —
+            and a snapshot-frame jump at gate-open must not open the
+            window instantly. Bounded by
+            [`HQ_SELECTION_PROOF_WINDOW_S`]; a timeout (frame never
+            advanced, gate never opened, or the PC still unheld past
+            the window) is reported as unheld with the last frame and
+            admission named, never as an infinite poll. A frame held by
+            a synchronized popup is driven through
+            `dismiss_held_surface` like every other HQ readback, so the
+            poll can clear the surface instead of burning the bound.
             """
             deadline = time.monotonic() + HQ_SELECTION_PROOF_WINDOW_S
             settled = False
+            rebased = post_frame is None
+            held_surface = (None, time.monotonic())
+            dismissals = 0
             while True:
+                frame, admission = host_frame_and_admission()
+                if admission in OPEN_ADMISSIONS and not rebased:
+                    # First open poll: the deferred flush (if any)
+                    # re-stamps the target from this frame, so the
+                    # window is measured from here, never from a
+                    # pre-gate frame a resync jump has left behind.
+                    post_frame = frame
+                    rebased = True
+                    settled = False
+                held_surface, dismissals = self.dismiss_held_surface(
+                    frame, admission, held_surface, dismissals,
+                    HQ_DISMISSAL_BUDGET, "hq_selection_proof_dismissed")
                 proof_surface = self.hq_surface(
                     host, "HQ team selection proof")
                 proof_deployment = (proof_surface.get("deployment")
@@ -2852,9 +2884,9 @@ class ScenarioRun:
                             and isinstance(candidate.get("pc_id"), int)
                             and not isinstance(candidate.get("pc_id"), bool)
                             and candidate.get("selected") is True}
-                if pc_id in held and applied_window_open(post_frame):
-                    return True
-                if applied_window_open(post_frame):
+                if applied_window_open(post_frame, frame, admission):
+                    if pc_id in held:
+                        return True
                     # The window has passed and this readback is the
                     # first that could truthfully show the PC held: a PC
                     # absent from it is a genuine reject, not a race.
@@ -2865,7 +2897,6 @@ class ScenarioRun:
                     settled = True
                     continue
                 if time.monotonic() >= deadline:
-                    frame, admission = host_frame_and_admission()
                     self.events.event(
                         "hq_selection_proof_window_timed_out",
                         peer=host.name, mission_idx=index,
@@ -2886,16 +2917,34 @@ class ScenarioRun:
                 # satisfier). There is no posted select to proof.
                 continue
             for pc_id in satisfiers:
-                post_frame, _ = host_frame_and_admission()
-                if pc_id not in chosen_set:
+                posted_now = pc_id not in chosen_set
+                if posted_now:
                     post_select(pc_id)
                     chosen.append(pc_id)
                     chosen_set.add(pc_id)
+                # Capture the frame AFTER posting: the engine stamps
+                # the target at post-processing (`now` may have
+                # advanced since any pre-post sample), so a pre-post
+                # frame could open the window before the target and
+                # false-reject. Post-post capture errs only late.
+                post_frame, post_admission = host_frame_and_admission()
+                if post_frame is None:
+                    # No truthful window can be measured without a
+                    # frame: never accept a PC as held without proof.
+                    self.events.event(
+                        "hq_selection_proof_frame_unavailable",
+                        peer=host.name, mission_idx=index,
+                        pc_ids=[pc_id], admission=post_admission)
+                    raise ScenarioDeadline(
+                        f"{host.name}: mission {index} requirement "
+                        f"{requirement} cannot be proof-read: `/state` "
+                        f"published no frame after posting PC {pc_id} "
+                        f"(admission {post_admission!r}), so the host "
+                        f"selection cannot be proved — failing before deploy")
                 # A candidate already held from an earlier requirement's
                 # post was applied in that post's window; re-proofing it
-                # here only needs a fresh readback.
-                if post_frame is None \
-                        or held_after_application(pc_id, post_frame):
+                # here polls its own fresh window from this frame.
+                if held_after_application(pc_id, post_frame):
                     break
                 self.events.event("hq_selection_proof_failed", peer=host.name,
                                   mission_idx=index, pc_ids=[pc_id],
