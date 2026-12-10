@@ -110,3 +110,33 @@ build/release/CI audit; tick hotspot code audit.
   Clean-checked: budget/hash recomputation before hashing/attach, journal
   digest derived-not-trusted, deterministic table/float formatting, no
   wall-clock in VM, yield boundaries fail gracefully on all peers.
+- **Matchmaking/invite security audit**: no RCE/memory-safety findings; the
+  serious issues are session-integrity/availability. **Coordinator-verified
+  still live on `fork/main`**: (P1-1) native `Hello` with `browser_auth: None`
+  is granted a seat-owning identity with no ticket/lobby check
+  (`native/server.rs:1648-1650` on `fork/main`) — anyone who learns the public
+  host endpoint id (gossip `Announce`, readable rhmp3 payload) can claim seats;
+  `browser_join_enabled` gates ticket issuance but is not stored/enforced in
+  admission. (P1-2) gossip `Announce`/`Start` unauthenticated; menu-side checks
+  pin connect/mission/content but NOT `coop`/`expected_players`/`start_at`
+  sanity (a forged `Start` can force/hang launch with wrong player count).
+  (P1-3) gossip `Join`/`Leave` spoofable (sender discarded); host bakes the
+  spoofable count into authoritative `expected_players`. (P1-4) BEP-44 DHT
+  rendezvous slot poisonable (no seq window check on read; possible durable
+  eclipse — needs mainline-semantics confirmation). (P1-5) unbounded pre-seat
+  connections/admissions: content admission runs before seat claim with
+  30-min decision/transfer timeouts, no semaphore/per-endpoint cap → host
+  task/RAM/bandwidth exhaustion by Sybil endpoints. (P1-6) parked seats have
+  no disconnected TTL (`fork/main` has `evict_unready_seats` only for the
+  readiness barrier — recheck scope) → permanent seat squatting.
+  P2s include: unbounded listing table/clone churn, uncapped DHT bootstrap,
+  client content-possession unverified (`resume_offset` lie), resume-prefix
+  poisoning, `continued_session` waiving mission check for fresh identities,
+  TS shell rejecting 5-player tickets (`>4` vs Rust 5), ticket leakage via
+  `?connect=` query path and INFO logs, `$USER` nickname fallback.
+  Clean-checked: rhmp3 canonical/signature validation (Rust+TS), relay
+  substitution resistance, seat-proof domain binding + expiry/redemption
+  server authority, signer isolation, browser matchmaking fail-closed,
+  content-transfer bounds (130MiB cap, pre-allocation length checks, final
+  hash before mount). Campaign decision needed: is open direct-connect
+  (anyone with endpoint id) intended, or invite-only? That decides P1-1 severity.
