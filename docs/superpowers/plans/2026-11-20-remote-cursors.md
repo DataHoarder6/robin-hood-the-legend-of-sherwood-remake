@@ -181,7 +181,7 @@ git commit -- crates/robin_engine_types/src/multiplayer_config.rs crates/robin_r
 
 **Files:**
 - Create: `crates/robin_rs/src/game_session/remote_cursor.rs`
-- Modify: `crates/robin_rs/src/game_session.rs` (module declaration)
+- Modify: `crates/robin_rs/src/game_session/mod.rs` (module declaration)
 - Modify: `crates/robin_rs/src/host/frontend.rs:230-275`
 - Test: `crates/robin_rs/src/game_session/remote_cursor.rs` (test module)
 

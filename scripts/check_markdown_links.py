@@ -36,9 +36,12 @@ FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 INLINE_CODE = re.compile(r"`[^`]*`")
 CODE_SPAN = re.compile(r"`([^`]+)`")
-# A path citation may end in a line reference (`foo.rs:12`, `foo.rs:12,40-44`)
-# or an anchor; neither is part of the path.
-CITATION = re.compile(r"(?::\d[\d,\-]*)?(?:#.*)?$")
+# A path citation may end in a line reference (`foo.rs:12`, `foo.rs:12,40-44`),
+# a symbol reference (`foo.rs:run`, `foo.rs::run`), or an anchor; none of
+# these is part of the path.
+CITATION = re.compile(
+    r"(?::\d[\d,\-]*|(?:::?)[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)?(?:#.*)?$"
+)
 # `<name>`, `{a,b}`, `*` and `...` mark a pattern, not a path.
 PLACEHOLDER = re.compile(r"[*?<>{}]|\.\.\.|\$\{")
 

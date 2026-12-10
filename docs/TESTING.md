@@ -1330,4 +1330,4 @@ input and `POST /command` — and the run exits `GameCode::LevelInterrupted`
 early is an error, not a finished spec. Format and validation live in
 `crates/robin_rs/src/scenario_spec.rs`; the end-to-end check, including the
 licensed-data and display setup it needs, is
-`crates/robin_rs/tests/scenario_spec_run.rs`.
+`crates/robin_app/tests/scenario_spec_run.rs`.

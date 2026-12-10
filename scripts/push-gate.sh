@@ -119,14 +119,25 @@ fi
 # The suite checks only the Markdown this landing changes; retained historical
 # docs are not a gate on an unrelated change.
 if printf '%s\n' "$paths" | grep -qE '(^docs/|\.md$)'; then
-    suites+=(docs)
-    # A deleted Markdown file has no links left to check.
+    # A deleted Markdown file has no links left to check. Vendor Markdown is
+    # upstream text, not maintained docs: check_markdown_links.py scopes its
+    # backticked-path checking to the docs a landing touches, and vendor files
+    # cite paths relative to the vendor tree (vendor/rilua/ROBIN_PATCHES.md
+    # cites docs/src/api.md), so gating them as repo-root paths fails on
+    # upstream wording this repo does not maintain.
     ROBIN_DOCS_CHECK_PATHS=$(printf '%s\n' "$paths" | grep -E '\.md$' |
+        { grep -vE '^vendor/' || true; } |
         while read -r doc; do
             if git cat-file -e "$head:$doc" 2>/dev/null; then printf '%s\n' "$doc"; fi
         done |
         paste -sd' ' -)
-    export ROBIN_DOCS_CHECK_PATHS
+    # Only a non-empty check list selects the suite: with no maintained docs
+    # to check, the suite would run the checker argument-less and audit the
+    # whole tree's retained historical/vendor rot instead.
+    if [ -n "$ROBIN_DOCS_CHECK_PATHS" ]; then
+        suites+=(docs)
+        export ROBIN_DOCS_CHECK_PATHS
+    fi
 fi
 # wasm-www JS/TS and its configs run the `web` suite. The release scripts'
 # JS/TS is already gated by `tooling` (pnpm --dir scripts/release verify).

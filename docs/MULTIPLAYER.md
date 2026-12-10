@@ -427,7 +427,7 @@ For meaningful gameplay coverage, replay the same recorded command stream on
 both peers; stepping empty frames proves clock/snapshot agreement but not the
 full command surface.
 
-There is no browser-join driver in this tree. `wasm-www/scripts/live-relay-e2e.mjs`
+There is no browser-join driver in this tree. The former live-relay e2e driver
 asserted two log lines no code emits (`browser welcomed through iroh WebSocket
 relay`, `browser multiplayer session ended; reconnecting through iroh relay`), so
 it timed out after 180 s at its first wait; no gate, script or runbook invoked

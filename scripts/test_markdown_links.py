@@ -32,6 +32,26 @@ class BacktickedPathTest(unittest.TestCase):
         self.assertEqual(errors("See `docs/README.md:12,40-44`."), [])
         self.assertEqual(errors("See `docs/README.md#documentation-index`."), [])
 
+    def test_symbol_citation_strips_to_existing_path(self) -> None:
+        # A :symbol / ::symbol citation to an existing file passes; the same
+        # citation form to a missing file still fails (stripping must not
+        # hide a genuinely absent path).
+        self.assertEqual(
+            errors("See `crates/robin_rs/src/game_session/mod.rs:run_session_body`."), []
+        )
+        self.assertEqual(
+            errors(
+                "See `crates/robin_engine/src/engine/commands/tests.rs::coop_pause_boundary_frame_hash_equality_is_exact_and_frame_sensitive`."
+            ),
+            [],
+        )
+        missing_symbol = errors("See `docs/no-such-file.md:run_session_body`.")
+        self.assertEqual(len(missing_symbol), 1)
+        self.assertIn("missing backticked path 'docs/no-such-file.md:run_session_body'", missing_symbol[0])
+        missing_symbol2 = errors("See `docs/no-such-file.md::run_session_body`.")
+        self.assertEqual(len(missing_symbol2), 1)
+        self.assertIn("missing backticked path 'docs/no-such-file.md::run_session_body'", missing_symbol2[0])
+
     def test_fenced_code_is_ignored(self) -> None:
         text = "```\n`docs/no-such-file.md`\n```\n"
         self.assertEqual(errors(text), [])
