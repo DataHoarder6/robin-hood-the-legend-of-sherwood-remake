@@ -269,6 +269,12 @@ pub(crate) fn atomic_write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     atomic_write_with_policy(path, bytes, false)
 }
 
+/// Stream `input` to a new file without buffering it and without replacing
+/// any target created since allocation.
+pub(crate) fn atomic_write_reader_new(path: &Path, input: impl std::io::Read) -> Result<()> {
+    atomic_write_with_policy(path, input, false)
+}
+
 /// Copy through the same durable staging boundary without buffering the source.
 pub(crate) fn atomic_copy(source: &Path, destination: &Path) -> Result<()> {
     let input = fs::File::open(source)

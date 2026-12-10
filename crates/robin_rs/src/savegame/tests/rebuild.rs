@@ -105,6 +105,25 @@ fn newer_index_is_quarantined_and_rebuilt() {
 }
 
 #[test]
+fn oversize_index_is_stream_quarantined_and_rebuilt() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().to_str().unwrap();
+    write_payload_header(root.path(), "Savegame_000", &header(1, 100, "Only"));
+    let oversize = vec![b'x'; crate::persistence_input::SAVE_INDEX_BYTES + 1];
+    std::fs::write(root.path().join("saves.json"), &oversize).unwrap();
+
+    let manager = SaveGameManager::load_index(directory).unwrap();
+    assert_eq!(manager.count(), 1);
+    let quarantine = quarantined(root.path(), "saves.json");
+    assert_eq!(quarantine.len(), 1);
+    assert_eq!(std::fs::read(&quarantine[0]).unwrap(), oversize);
+    let live: SaveIndex =
+        serde_json::from_slice(&std::fs::read(root.path().join("saves.json")).unwrap()).unwrap();
+    assert_eq!(live.version, SAVE_INDEX_VERSION);
+    assert_eq!(live.saves.len(), 1);
+}
+
+#[test]
 fn unversioned_index_is_quarantined_and_rebuilt() {
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().to_str().unwrap();
@@ -308,6 +327,29 @@ fn newer_autosave_manifest_is_quarantined_and_rebuilt() {
     let quarantine = quarantined(root.path(), AUTOSAVE_MANIFEST_FILE);
     assert_eq!(quarantine.len(), 1);
     assert_eq!(std::fs::read(&quarantine[0]).unwrap(), newer);
+}
+
+#[test]
+fn oversize_autosave_manifest_is_stream_quarantined_and_rebuilt() {
+    let root = tempfile::tempdir().unwrap();
+    write_payload_header(root.path(), "Autosave_100_0000", &header(1, 100, "Older"));
+    write_payload_header(root.path(), "Autosave_200_0000", &header(1, 200, "Newer"));
+    let oversize = vec![b'x'; crate::persistence_input::AUTOSAVE_MANIFEST_BYTES + 1];
+    std::fs::write(root.path().join(AUTOSAVE_MANIFEST_FILE), &oversize).unwrap();
+
+    let mut manager = SaveGameManager::new(root.path().to_str().unwrap().into());
+    manager.load_autosaves().unwrap();
+    assert_eq!(manager.saves().filter(|save| save.is_autosave()).count(), 2);
+    let quarantine = quarantined(root.path(), AUTOSAVE_MANIFEST_FILE);
+    assert_eq!(quarantine.len(), 1);
+    assert_eq!(std::fs::read(&quarantine[0]).unwrap(), oversize);
+    let manifest: AutosaveManifest =
+        serde_json::from_slice(&std::fs::read(root.path().join(AUTOSAVE_MANIFEST_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(manifest.version, AUTOSAVE_MANIFEST_VERSION);
+    assert_eq!(manifest.saves.len(), 2);
+    assert_eq!(manifest.saves[0].filename, "Autosave_100_0000");
+    assert_eq!(manifest.saves[1].filename, "Autosave_200_0000");
 }
 
 #[test]

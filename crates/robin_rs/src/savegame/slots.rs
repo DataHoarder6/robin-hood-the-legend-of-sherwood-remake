@@ -156,7 +156,16 @@ impl SaveGameManager {
         if let Err(error) = save_file::atomic_write(&self.delete_recovery_path(), &bytes) {
             // A directory-sync error may occur after rename. Reflect a
             // visible committed intent immediately, but still return failure.
-            if std::fs::read(self.delete_recovery_path()).ok().as_deref() == Some(bytes.as_slice())
+            // The receipt itself is the bound: a longer file on disk cannot
+            // be this intent, so compare only after a bounded read refuses it.
+            if crate::persistence_input::read_bounded(
+                &self.delete_recovery_path(),
+                bytes.len(),
+                "save deletion recovery receipt",
+            )
+            .ok()
+            .as_deref()
+                == Some(bytes.as_slice())
             {
                 self.catalog.remove_named(receipt.filename.as_str())?;
             }

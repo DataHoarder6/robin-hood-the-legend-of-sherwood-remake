@@ -514,7 +514,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn native_autosave_manifest_read_is_bounded() {
+    fn oversize_native_autosave_manifest_reads_on_disk() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_str().unwrap();
         let path = native::manifest_path(root);
@@ -522,10 +522,15 @@ mod tests {
         file.set_len(crate::persistence_input::AUTOSAVE_MANIFEST_BYTES as u64 + 1)
             .unwrap();
         drop(file);
-        let error = native::load_manifest(root).unwrap_err();
+        // An oversize manifest is refused as a cache without buffering it;
+        // its evidence stays on disk for the streaming quarantine.
+        let read = native::load_manifest(root).unwrap();
         assert!(matches!(
-            error.downcast_ref::<PersistenceInputError>(),
-            Some(PersistenceInputError::TooLarge { .. })
+            read,
+            crate::savegame::cache::CacheRead::Invalid {
+                bytes: crate::savegame::cache::CacheBytes::OnDisk,
+                ..
+            }
         ));
     }
 }

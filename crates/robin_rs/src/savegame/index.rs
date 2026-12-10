@@ -4,7 +4,7 @@
 //! Both index files are caches over self-describing payloads. An unusable one
 //! is quarantined and rebuilt from payload headers; it never locks a player out
 //! of intact saves. Durable intent receipts keep their own stricter contract.
-use super::cache::{CacheRead, quarantine_cache_file};
+use super::cache::{CacheBytes, CacheRead, quarantine_invalid_cache};
 use super::*;
 
 /// One directory scan for rebuildable manual slots.
@@ -126,8 +126,11 @@ impl SaveGameManager {
                 return Ok(CacheRead::Missing);
             }
             Err(PersistenceInputError::TooLarge { .. }) => {
+                // Never buffer an oversize index. Its evidence stays at
+                // `path` and is quarantined by a bounded streaming copy
+                // before anything replaces the file.
                 return Ok(CacheRead::Invalid {
-                    bytes: Vec::new(),
+                    bytes: CacheBytes::OnDisk,
                     problem: format!(
                         "save index exceeds the {SAVE_INDEX_BYTES}-byte metadata limit"
                     ),
@@ -140,14 +143,14 @@ impl SaveGameManager {
                 Ok(CacheRead::Loaded(IndexRead { index, bytes }))
             }
             Ok(index) => Ok(CacheRead::Invalid {
-                bytes,
+                bytes: CacheBytes::Retained(bytes),
                 problem: format!(
                     "unsupported save index version {} (expected {SAVE_INDEX_VERSION})",
                     index.version
                 ),
             }),
             Err(error) => Ok(CacheRead::Invalid {
-                bytes,
+                bytes: CacheBytes::Retained(bytes),
                 problem: format!("parse: {error}"),
             }),
         }
@@ -230,13 +233,13 @@ impl SaveGameManager {
     fn rebuild_index(
         save_directory: &str,
         path: &Path,
-        bytes: &[u8],
+        bytes: &CacheBytes,
         problem: &str,
         allow_partial: bool,
     ) -> Result<Self, String> {
         let scan = Self::scan_manual_slots(save_directory)?;
         let manager = scan.into_manager(save_directory, allow_partial)?;
-        let quarantine = quarantine_cache_file(path, bytes)?;
+        let quarantine = quarantine_invalid_cache(path, bytes)?;
         tracing::warn!(
             %problem,
             path = %quarantine.display(),
@@ -261,7 +264,13 @@ impl SaveGameManager {
                     Ok(manager) => manager,
                     Err(problem) => {
                         rebuilt = true;
-                        Self::rebuild_index(save_directory, &path, &bytes, &problem, false)?
+                        Self::rebuild_index(
+                            save_directory,
+                            &path,
+                            &CacheBytes::Retained(bytes),
+                            &problem,
+                            false,
+                        )?
                     }
                 }
             }
@@ -485,7 +494,7 @@ impl SaveGameManager {
     fn adopt_rebuilt_manifest(
         &mut self,
         scan: autosave_store::AutosaveScan,
-        bytes: Option<&[u8]>,
+        bytes: Option<&CacheBytes>,
         problem: &str,
     ) -> Result<autosave_store::AutosaveManifest> {
         use autosave_store::*;
