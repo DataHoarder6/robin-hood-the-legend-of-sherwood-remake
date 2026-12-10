@@ -172,8 +172,24 @@ impl SaveGameManager {
     /// from the self-describing header alone.
     fn scan_manual_slots(save_directory: &str) -> Result<SaveScan, String> {
         let directory = Path::new(save_directory);
-        let entries = std::fs::read_dir(directory)
-            .map_err(|error| format!("read save directory {}: {error}", directory.display()))?;
+        // A fresh profile has no save directory yet: scanning it finds no
+        // slots, exactly like a missing index starts empty.
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SaveScan {
+                    slots: Vec::new(),
+                    skipped: Vec::new(),
+                    next_id: 0,
+                });
+            }
+            Err(error) => {
+                return Err(format!(
+                    "read save directory {}: {error}",
+                    directory.display()
+                ));
+            }
+        };
         let mut slots = Vec::new();
         let mut skipped = Vec::new();
         let mut max_sequence: Option<u32> = None;

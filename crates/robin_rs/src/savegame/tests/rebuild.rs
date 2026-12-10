@@ -467,3 +467,28 @@ fn autosave_rebuild_preserves_undecodable_payloads() {
     assert!(root.path().join("Autosave_100_0000.json").exists());
     assert!(root.path().join("Autosave_2_0000.json").exists());
 }
+
+#[test]
+fn missing_save_directory_opens_as_an_empty_store() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("Profile_001");
+    let directory_str = directory.to_str().unwrap();
+    assert!(!directory.exists());
+
+    // Missing index and manifest over a missing directory: an empty
+    // writable store, no error, and the first save creates the directory
+    // on publication.
+    let mut manager = SaveGameManager::load_index(directory_str).unwrap();
+    assert_eq!(manager.count(), 0);
+    let mut autosaves = SaveGameManager::new(directory_str.to_owned());
+    autosaves.load_autosaves().unwrap();
+    assert_eq!(autosaves.count(), 0);
+    let read_only =
+        SaveGameManager::open_read_only(directory_str, "test read-only reason").unwrap();
+    assert_eq!(read_only.count(), 0);
+    let slot = manager.create("First save".into(), 7);
+    assert!(manager.save_path(slot).starts_with(&directory));
+    assert!(!directory.exists());
+    manager.save_index().unwrap();
+    assert!(directory.join("saves.json").exists());
+}

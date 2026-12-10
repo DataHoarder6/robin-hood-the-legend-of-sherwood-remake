@@ -49,8 +49,19 @@ fn decode_manifest(bytes: &[u8]) -> Result<AutosaveManifest> {
 /// payload header. Undecodable payloads are reported, never deleted.
 pub(crate) fn rebuild_manifest(save_directory: &str) -> Result<AutosaveScan> {
     let directory = Path::new(save_directory);
-    let entries = std::fs::read_dir(directory)
-        .with_context(|| format!("enumerating autosave directory {}", directory.display()))?;
+    // A fresh profile has no save directory yet: a missing manifest over a
+    // missing directory is an empty store, not a rebuild failure.
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AutosaveScan::new(Vec::new(), Vec::new()));
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("enumerating autosave directory {}", directory.display())
+            });
+        }
+    };
     let mut saves = Vec::new();
     let mut skipped = Vec::new();
     for entry in entries {
