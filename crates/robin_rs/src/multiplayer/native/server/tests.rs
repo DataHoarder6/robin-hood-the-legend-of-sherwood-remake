@@ -1159,10 +1159,26 @@ async fn commit_frames_are_drained_before_the_endpoint_closes() {
         sequence: 1,
     };
     let (tx1, mut rx1) = writer_pair();
+    let writer1 = super::super::peer_limits::PeerWriter::new(
+        1,
+        1,
+        tx1,
+        Arc::new(tokio::sync::Semaphore::new(
+            super::super::peer_limits::PEER_WRITER_QUEUE_BYTES,
+        )),
+    );
     let (tx2, mut rx2) = writer_pair();
+    let writer2 = super::super::peer_limits::PeerWriter::new(
+        2,
+        1,
+        tx2,
+        Arc::new(tokio::sync::Semaphore::new(
+            super::super::peer_limits::PEER_WRITER_QUEUE_BYTES,
+        )),
+    );
     // The host committed: queues are detached with a queued commit frame, but
     // the runtime has not closed the endpoint yet.
-    super::commit_snapshot_transition(&context, Some((id, vec![(1, tx1), (2, tx2)])));
+    super::commit_snapshot_transition(&context, Some((id, vec![(1, writer1), (2, writer2)])));
     assert!(matches!(
         rx1.try_recv().map(|frame| frame.msg),
         Ok(super::NetMsg::CommitSnapshotTransition { .. })
@@ -1203,8 +1219,16 @@ async fn commit_frames_are_drained_before_the_endpoint_closes() {
 async fn commit_drain_deadline_releases_a_peer_that_never_writes() {
     let (context, _events) = dispatch_test_context();
     let (tx, _rx) = writer_pair();
+    let writer = super::super::peer_limits::PeerWriter::new(
+        1,
+        1,
+        tx,
+        Arc::new(tokio::sync::Semaphore::new(
+            super::super::peer_limits::PEER_WRITER_QUEUE_BYTES,
+        )),
+    );
     *context.commit_drain.lock() = Some(super::CommitDrain {
-        senders: vec![(1, tx)],
+        senders: vec![(1, writer)],
         written: HashMap::from([(1, Arc::new(tokio::sync::Notify::new()))]),
     });
     let context = Arc::new(context);
@@ -1221,8 +1245,16 @@ async fn commit_drain_deadline_releases_a_peer_that_never_writes() {
 async fn disconnected_peer_does_not_stall_the_commit_drain() {
     let (context, _events) = dispatch_test_context();
     let (tx, rx) = writer_pair();
+    let writer = super::super::peer_limits::PeerWriter::new(
+        1,
+        1,
+        tx,
+        Arc::new(tokio::sync::Semaphore::new(
+            super::super::peer_limits::PEER_WRITER_QUEUE_BYTES,
+        )),
+    );
     *context.commit_drain.lock() = Some(super::CommitDrain {
-        senders: vec![(1, tx)],
+        senders: vec![(1, writer)],
         written: HashMap::from([(1, Arc::new(tokio::sync::Notify::new()))]),
     });
     // The peer writer ended on a lost connection before writing a commit
