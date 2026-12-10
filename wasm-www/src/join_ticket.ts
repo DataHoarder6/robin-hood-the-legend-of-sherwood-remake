@@ -8,6 +8,11 @@ const SIGNING_DOMAIN = new TextEncoder().encode("robinhood/browser-join-ticket/v
 const MAX_JOIN_CODE_BYTES = 16 * 1024;
 const INVITATION_LIFETIME_SECONDS = 30 * 60;
 const MAX_CLOCK_SKEW_SECONDS = 2 * 60;
+// Mirrors Rust `MAX_MULTIPLAYER_PLAYERS` (crates/robin_rs/src/multiplayer.rs):
+// browser tickets and the native host bound `expected_players` by the same
+// constant. runtime-contract.json exposes no max-players field yet, so this
+// literal is the tie point until one is added there.
+const MAX_EXPECTED_PLAYERS = 5;
 
 const TICKET_KEYS = [
   "schema",
@@ -178,7 +183,9 @@ function parseCanonicalPayload(bytes: Uint8Array): BrowserJoinTicketPayload {
   if (object.mission_profile_id !== null) {
     requireInteger("mission profile id", object.mission_profile_id);
   }
-  if (expectedPlayers < 1 || expectedPlayers > 4) fail("expected player count must be 1 through 4");
+  if (expectedPlayers < 1 || expectedPlayers > MAX_EXPECTED_PLAYERS) {
+    fail(`expected player count must be 1 through ${MAX_EXPECTED_PLAYERS}`);
+  }
 
   let relay: URL;
   try {

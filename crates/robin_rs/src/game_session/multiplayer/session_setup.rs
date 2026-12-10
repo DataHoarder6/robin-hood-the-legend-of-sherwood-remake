@@ -350,13 +350,18 @@ fn host_session(
                         source,
                     }
                 })?;
+                // Redacted: tracing feeds the bug-report recent-log
+                // capture, so the ticket/share code must never reach it.
+                // The full code goes only to the local console overlay via
+                // `queue_console_output` below, which is UI state and is
+                // not routed through tracing/log capture.
                 tracing::info!(
-                    browser_join_code = %ticket.encode(),
-                    %share_url,
+                    host = %ticket.payload().host_endpoint_id,
+                    expires_in_s = crate::multiplayer::join_ticket::INVITATION_LIFETIME_SECS,
                     relay = %ticket.payload().relay_url,
                     ?content_edition,
                     %content_identity_sha256,
-                    "browser multiplayer invitation (relay can observe participant IPs, connection times, and byte counts; game traffic remains end-to-end encrypted)"
+                    "browser join issued (full ticket and share link stay local; relay can observe participant IPs, connection times, and byte counts; game traffic remains end-to-end encrypted)"
                 );
                 host.frontend
                     .diagnostics_mut()
@@ -462,6 +467,43 @@ mod tests {
             super::browser_invitation_content_identity(&files),
             Some(expected)
         );
+    }
+
+    #[test]
+    fn issued_browser_ticket_is_never_formatted_into_tracing() {
+        // Grep-style regression test (same pattern as
+        // `consent_has_no_enter_accelerator_by_construction`): tracing
+        // output is captured into bug-report recent logs, so the issued
+        // ticket/share code must appear only in the local console-overlay
+        // prints, never in a `tracing::` invocation.
+        let source = include_str!("session_setup.rs");
+        let issued = source
+            .split("let share_url = ticket.share_url")
+            .nth(1)
+            .expect("issued-ticket block");
+        let issued = issued
+            .split("crate::observability::event(")
+            .next()
+            .expect("issued-ticket block end");
+
+        let tracing_block = issued
+            .split("tracing::info!(")
+            .nth(1)
+            .expect("redacted issued tracing")
+            .split(");")
+            .next()
+            .expect("tracing block end");
+        assert!(tracing_block.contains("browser join issued"));
+        assert!(tracing_block.contains("expires_in_s"));
+        assert!(!tracing_block.contains("ticket.encode()"));
+        assert!(!tracing_block.contains("share_url"));
+        assert!(!tracing_block.contains("rhmp3"));
+
+        // The user-facing console prints are the intended place for the
+        // full code/link: UI overlay state, not tracing/log capture.
+        assert!(issued.contains("queue_console_output"));
+        assert!(issued.contains("ticket.encode()"));
+        assert!(issued.contains("{share_url}"));
     }
 
     #[test]

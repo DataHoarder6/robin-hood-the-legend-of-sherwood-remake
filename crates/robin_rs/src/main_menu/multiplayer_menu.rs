@@ -1787,10 +1787,62 @@ impl MultiplayerMenuState {
     }
 }
 
-fn validate_started_game(selected: &JoinedGame, started: &JoinedGame) -> Result<(), String> {
-    if started.start_at_epoch_ms.is_none() {
-        return Err("start signal has no synchronized start time".to_owned());
+/// How far a signed start time may sit from the local clock and still be
+/// the host's genuine "start now" signal. The host schedules the start
+/// 1.5 s ahead (`START_DELAY_MS` in matchmaking) and re-announces it every
+/// two seconds, so honest delivery is seconds away; five minutes each way
+/// absorbs ordinary clock skew plus delivery delay without admitting a
+/// stale (past-hour) or implausible far-future/u64::MAX timestamp.
+const START_AT_MAX_PAST_SKEW_MS: u64 = 5 * 60 * 1000;
+const START_AT_MAX_FUTURE_SKEW_MS: u64 = 5 * 60 * 1000;
+
+/// Structural player-count sanity for a started game: the count the launch
+/// will wait for must be a possible seat count, the co-op rules describing
+/// it must themselves validate, and the two must describe the same lobby.
+/// A host legitimately changes the seat count between listing and start
+/// (players join and leave), so this pins shape, not the selected value.
+fn validate_player_count_shape(
+    expected_players: u32,
+    coop: robin_engine::coop::CoopRules,
+) -> Result<(), String> {
+    if !(1..=crate::multiplayer::MAX_MULTIPLAYER_PLAYERS).contains(&expected_players) {
+        return Err(format!(
+            "expected player count {expected_players} is outside 1..={}",
+            crate::multiplayer::MAX_MULTIPLAYER_PLAYERS
+        ));
     }
+    coop.validate()?;
+    if u32::from(coop.players) != expected_players {
+        return Err("expected player count differs from co-op player count".to_owned());
+    }
+    Ok(())
+}
+
+/// Fallible local Unix clock in milliseconds, mirroring
+/// `crate::multiplayer::clock::try_current_epoch_ms`. That helper is
+/// `pub(super)` inside the multiplayer module and unreachable from the
+/// menu, so read the same `web_time` clock here instead of the panicking
+/// `current_epoch_ms` wrapper.
+fn try_local_epoch_ms() -> Result<u64, String> {
+    let duration = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map_err(|error| format!("system clock precedes the Unix epoch: {error}"))?;
+    u64::try_from(duration.as_millis())
+        .map_err(|_| "system clock timestamp exceeds the u64 Unix range".to_owned())
+}
+
+fn validate_started_game(selected: &JoinedGame, started: &JoinedGame) -> Result<(), String> {
+    validate_started_game_at(selected, started, try_local_epoch_ms()?)
+}
+
+fn validate_started_game_at(
+    selected: &JoinedGame,
+    started: &JoinedGame,
+    now_epoch_ms: u64,
+) -> Result<(), String> {
+    let start_at_epoch_ms = started
+        .start_at_epoch_ms
+        .ok_or_else(|| "start signal has no synchronized start time".to_owned())?;
     if started.game_id != selected.game_id
         || started.connect_addr != selected.connect_addr
         || started.mission_id != selected.mission_id
@@ -1801,6 +1853,16 @@ fn validate_started_game(selected: &JoinedGame, started: &JoinedGame) -> Result<
             "host identity, mission, or exact content differs from the selected listing".to_owned(),
         );
     }
+    validate_player_count_shape(started.expected_players, started.coop)?;
+    // Saturating bounds: a hostile u64::MAX start falls outside the window
+    // instead of overflowing the check.
+    let earliest_start_epoch_ms = now_epoch_ms.saturating_sub(START_AT_MAX_PAST_SKEW_MS);
+    let latest_start_epoch_ms = now_epoch_ms.saturating_add(START_AT_MAX_FUTURE_SKEW_MS);
+    if !(earliest_start_epoch_ms..=latest_start_epoch_ms).contains(&start_at_epoch_ms) {
+        return Err(format!(
+            "start time {start_at_epoch_ms} is outside the plausible window around {now_epoch_ms}"
+        ));
+    }
     Ok(())
 }
 
@@ -1809,6 +1871,10 @@ async fn prepare_joined_launch(
     application_context: &ApplicationContext,
     io: &mut ModalScreenIo<'_, '_>,
 ) -> Result<MultiplayerLaunch, String> {
+    // The launch config carries these rules into the session; refuse a
+    // structurally impossible lobby here too, since a joined-with-start
+    // signal reaches this builder without `validate_started_game`.
+    validate_player_count_shape(joined.expected_players, joined.coop)?;
     let distributed_mod = match joined.host_content.as_ref() {
         None => None,
         Some(advertised) => Some(
@@ -3274,7 +3340,9 @@ mod tests {
         assert!(matches!(mode, MenuMode::Games));
     }
 
-    use super::{signed_direct_listing, validate_started_game};
+    use super::{
+        signed_direct_listing, try_local_epoch_ms, validate_started_game, validate_started_game_at,
+    };
     use crate::multiplayer::matchmaking::JoinedGame;
 
     fn offer() -> robin_engine::multiplayer::DistributedModOffer {
@@ -3298,7 +3366,12 @@ mod tests {
 
     fn selected() -> JoinedGame {
         JoinedGame {
-            coop: Default::default(),
+            // Coherent by construction: the co-op seat count matches
+            // `expected_players` below, as `joined_from_listing` produces.
+            coop: robin_engine::coop::CoopRules {
+                players: 2,
+                ..Default::default()
+            },
             game_id: "host-key".into(),
             mission_id: u32::MAX,
             mission_name: "Mission".into(),
@@ -3311,23 +3384,96 @@ mod tests {
 
     #[test]
     fn start_is_pinned_to_selected_host_mission_and_exact_content() {
+        const NOW_MS: u64 = 1_700_000_000_000;
         let selected = selected();
+        // Semantics changed: pinning is structural, not value equality.
+        // A host may legitimately change the seat count between the
+        // selected listing and the start signal (players join/leave), so
+        // expected 2 -> 3 still passes — but only while the started game
+        // stays internally consistent (coop players == expected) and its
+        // start time sits near the local clock.
         let mut started = selected.clone();
         started.expected_players = 3;
-        started.start_at_epoch_ms = Some(1234);
-        assert!(validate_started_game(&selected, &started).is_ok());
+        started.coop.players = 3;
+        started.start_at_epoch_ms = Some(NOW_MS + 1_500);
+        assert!(validate_started_game_at(&selected, &started, NOW_MS).is_ok());
+        // The production wrapper reads the real clock through the same
+        // fallible path and reaches the same verdict for a start ~now.
+        let mut wrapper_started = started.clone();
+        wrapper_started.start_at_epoch_ms = Some(
+            try_local_epoch_ms()
+                .expect("system clock")
+                .saturating_add(1_500),
+        );
+        assert!(validate_started_game(&selected, &wrapper_started).is_ok());
 
         let mut changed_host = started.clone();
         changed_host.connect_addr = "attacker-key".into();
-        assert!(validate_started_game(&selected, &changed_host).is_err());
+        assert!(validate_started_game_at(&selected, &changed_host, NOW_MS).is_err());
 
         let mut changed_mission = started.clone();
         changed_mission.mission_name = "Other".into();
-        assert!(validate_started_game(&selected, &changed_mission).is_err());
+        assert!(validate_started_game_at(&selected, &changed_mission, NOW_MS).is_err());
 
         let mut downgraded = started;
         downgraded.host_content = None;
-        assert!(validate_started_game(&selected, &downgraded).is_err());
+        assert!(validate_started_game_at(&selected, &downgraded, NOW_MS).is_err());
+    }
+
+    #[test]
+    fn started_game_rejects_impossible_player_counts_and_start_times() {
+        const NOW_MS: u64 = 1_700_000_000_000;
+        let selected = selected();
+        let coherent = |expected_players: u32| {
+            let mut started = selected.clone();
+            started.expected_players = expected_players;
+            started.coop.players = expected_players as u8;
+            started.start_at_epoch_ms = Some(NOW_MS + 1_500);
+            started
+        };
+
+        // Out-of-range seat counts, even when coop agrees with them.
+        for expected_players in [0, 6, u32::MAX] {
+            let mut started = coherent(5);
+            started.expected_players = expected_players;
+            if expected_players <= u8::MAX as u32 {
+                started.coop.players = expected_players as u8;
+            }
+            assert!(
+                validate_started_game_at(&selected, &started, NOW_MS).is_err(),
+                "expected_players={expected_players} must be rejected"
+            );
+        }
+
+        // Count and co-op rules describing different lobbies.
+        let mut mismatched = coherent(2);
+        mismatched.expected_players = 3;
+        assert!(validate_started_game_at(&selected, &mismatched, NOW_MS).is_err());
+
+        // Co-op rules that fail `CoopRules::validate` on their own terms.
+        let mut invalid_coop = coherent(2);
+        invalid_coop.coop.assignments = [0, 0, 0, 0, 0];
+        assert!(validate_started_game_at(&selected, &invalid_coop, NOW_MS).is_err());
+
+        // Slight past/future is clock skew and delivery delay: accepted.
+        for start_at_epoch_ms in [NOW_MS - 60_000, NOW_MS + 60_000] {
+            let mut started = coherent(2);
+            started.start_at_epoch_ms = Some(start_at_epoch_ms);
+            assert!(
+                validate_started_game_at(&selected, &started, NOW_MS).is_ok(),
+                "start_at={start_at_epoch_ms} within skew window must pass"
+            );
+        }
+
+        // Stale or implausible start times: rejected.
+        for start_at_epoch_ms in [NOW_MS - 3_600_000, NOW_MS + 3_600_000, u64::MAX, 0] {
+            let mut started = coherent(2);
+            started.start_at_epoch_ms = Some(start_at_epoch_ms);
+            assert!(
+                validate_started_game_at(&selected, &started, NOW_MS).is_err(),
+                "start_at={start_at_epoch_ms} outside skew window must be rejected"
+            );
+        }
     }
 
     #[test]

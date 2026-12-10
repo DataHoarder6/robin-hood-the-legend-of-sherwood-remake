@@ -75,6 +75,19 @@ test("accepts any canonical signed HTTPS relay and exact ticket", async () => {
   assert.equal(verified.code, code);
 });
 
+test("accepts a signed five-player invitation and rejects six players", async () => {
+  // Rust `MAX_MULTIPLAYER_PLAYERS` is 5; the TS bound must match it.
+  const fivePlayers = await signedTicket({ expected_players: 5 });
+  const verified = await verifyBrowserJoinTicket(fivePlayers.code, NOW);
+  assert.equal(verified.payload.expected_players, 5);
+
+  const sixPlayers = await signedTicket({ expected_players: 6 });
+  await assert.rejects(
+    verifyBrowserJoinTicket(sixPlayers.code, NOW),
+    /expected player count must be 1 through 5/,
+  );
+});
+
 test("rejects signed invitations from older network protocols", async () => {
   for (
     let net_protocol = 41;
