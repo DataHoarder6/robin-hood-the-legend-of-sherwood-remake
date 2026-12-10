@@ -694,7 +694,7 @@ impl AiGlobalState {
     /// motion-area sector carrying its legacy public number. The last rule
     /// first recognises a value this upgrade already wrote, so running it
     /// again on the same save cannot reinterpret an exact slot as a number.
-    /// Anything else is an error: guessing would attach a house to the wrong
+    /// Anything else panics instead of guessing: attaching a house to the wrong
     /// building.
     pub fn exactify_house_sector_indices(
         &mut self,

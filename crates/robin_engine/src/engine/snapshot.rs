@@ -20,6 +20,7 @@ const NATIVE_SNAPSHOT_MAGIC: &[u8; 4] = b"RHNS";
 /// Version 16 adds the per-PC "no friendly-fire knockback" flag.
 /// Version 17 adds the authoritative extra-guards option to `SimConfig`.
 /// Version 18 adds the host-authoritative cooperative-pause gate state.
+/// Version 19 adds the nine-node skill tree (PcDescription::skills) to campaign PC descriptions.
 /// Version 20 adds the non-lethal simulation options to `SimConfig`; older
 /// bitcode cannot be decoded safely after that layout change, and keys AI
 /// houses by exact sector arena identity instead of the public sector number.

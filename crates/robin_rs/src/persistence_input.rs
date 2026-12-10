@@ -94,7 +94,8 @@ pub(crate) fn read_bounded(
             actual: metadata.len(),
         });
     }
-    let capacity = usize::try_from(metadata.len()).unwrap_or(limit);
+    let capacity =
+        usize::try_from(metadata.len()).expect("length was checked against the usize limit above");
     let mut bytes = Vec::with_capacity(capacity);
     Read::by_ref(&mut file)
         .take(limit as u64 + 1)
@@ -135,7 +136,7 @@ pub(crate) fn decode_zstd_bounded(
     decoder.window_log_max(max_window_log)?;
     let mut output = Vec::new();
     let read_limit = u64::try_from(max_output)
-        .unwrap_or(u64::MAX)
+        .expect("usize output limit fits in u64")
         .saturating_add(1);
     decoder.take(read_limit).read_to_end(&mut output)?;
     if output.len() > max_output {
