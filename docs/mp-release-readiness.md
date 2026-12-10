@@ -264,3 +264,38 @@ build/release/CI audit; tick hotspot code audit.
   lazy/on-demand snapshot encode (P0-1) → owner-walk registry (P0-3) →
   LOS grid culling (P0-4) → checkpoint CoW/sparse (P0-2, highest risk to
   rollback exactness, validate by hash comparisons).
+- **Determinism-core audit**: P0 (mechanism verified, divergence
+  needs-runtime-confirmation): tick code calls libm transcendentals
+  (`sin/cos/tan/acos` in movement, formation, bow, fog; `geo` boolean ops)
+  across Cranelift-dev, LLVM-release, wasm-musl/libm, and mingw targets —
+  1-ulp differences are routine and there is **no cross-target hash-equality
+  gate** (wasm gate is compile-only). **Confirmed: the same call sites exist
+  on `fork/main`** (`movement.rs:2206-2207`, `movement_step.rs:470`).
+  Fix/test: portable deterministic transcendentals in `robin_util`, or restrict
+  MP to matched targets until a native↔wasm↔windows replay-hash gate passes.
+  P1-1: gameplay `LevelAssets` (profile manager, speech catalog/durations,
+  mission program bytecode, sprite scripts) are **neither hashed nor compared
+  at handshake** — only grid lengths + script-name existence are preflighted;
+  the frame-0 hash-equal fast path can skip adoption while peers keep divergent
+  local assets forever (generalizes the Spellforge names gap). Fix: assets
+  digest exchanged in Hello/Welcome on all transports (exists today only for
+  browser/distributed-mod content identity). P1-2: true-headless driver never
+  queues a live sound boundary (graphical flow does post-tick) → pending
+  speech never resolves → deterministic divergence within frames of the first
+  exclamation, then snapshot-adopt loop; `fork/main` headless reconstructs
+  sound boundaries only under `replay_upgrade_capture`, live path still
+  suspect — re-trace + twin test (headless vs graphical hashes per frame), or
+  refuse headless+MP at launch. P1-3: same-drain `Input` then `InitialSnapshot`
+  — stale `late_inputs` survive adoption (only `Disconnected` clears them) →
+  spurious reconnect loops. P2s: console/Ezekiel local mutations never
+  broadcast in MP; nested-selection adjacency inference lacks per-seat sequence
+  numbers (rests on single-stream FIFO); hash masking hides −0.0/NaN-sign and
+  HashMap iteration-order divergence (clean today, fragile tomorrow).
+  Clean-checked: input ordering at all three sort points, transactional
+  splice/reconstruction, RNG single-stream + seed serialization, speech
+  timing locale-independence, skipped-field audit, no wall-clock in tick.
+- **Discovery phase complete (14/14 audits).** Branch rebased onto
+  `fork/main` (`f4cf13414`) with ledger commits replayed cleanly. Next:
+  (1) re-verify each ledger P0/P1 against `fork/main` code with targeted
+  tests/reads, (2) baseline tick measurement with extended bench,
+  (3) fault/soak harness, (4) fix workers in separate worktrees.
