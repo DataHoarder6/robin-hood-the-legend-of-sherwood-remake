@@ -1939,6 +1939,30 @@ fn npc_out_of_view_precedes_same_slot_body_fifo() {
     body.element.set_position_map(MapPoint::new(80.0, 0.0));
     body.pc.life_points = 0;
 
+    // Forecast extraction requires a real sector identity. The lost PC stands
+    // behind the soldier at (-200, 0), so install one ordinary motion sector
+    // covering every actor and assign its exact identity to all three.
+    engine.world.fast_grid_mut().size_map(8, 8);
+    engine.world.fast_grid_mut().allocate_layers(1);
+    let sector_index = engine.world.fast_grid_mut().add_sector(
+        crate::engine::test_support::square_sector(
+            1,
+            0,
+            MapPoint::new(-300.0, -300.0),
+            MapPoint::new(300.0, 300.0),
+        ),
+        0,
+    );
+    let index = crate::fast_find_grid::SectorIndex::new(sector_index).unwrap();
+    let sector = crate::position_interface::SectorHandle::new(1)
+        .unwrap()
+        .with_arena_index(index);
+    for id in [soldier_id, lost_pc_id, body_id] {
+        engine
+            .elem_mut(id)
+            .set_sector_topology(Some(sector), Some(index));
+    }
+
     let mut assets = engine.test_runtime_assets();
     let profile = std::sync::Arc::make_mut(&mut assets.profile_manager)
         .characters
