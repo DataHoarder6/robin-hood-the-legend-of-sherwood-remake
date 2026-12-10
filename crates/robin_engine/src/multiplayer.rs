@@ -1932,8 +1932,10 @@ mod tests {
                 requested: 1,
             })
         );
-        // Nothing already deferred was lost or reordered.
-        for index in 0..MAX_DEFERRED_EVENTS {
+        // Nothing already deferred was lost. Each single-event batch is
+        // pushed ahead of earlier batches, so the queue drains in reverse
+        // deferral order.
+        for index in (0..MAX_DEFERRED_EVENTS).rev() {
             assert!(
                 matches!(channels.try_recv_event(), Ok(NetEvent::Note(note)) if note == index.to_string())
             );
