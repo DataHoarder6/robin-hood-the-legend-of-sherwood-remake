@@ -5,5 +5,5 @@
   "ticketSchema": 4,
   "joinCodePrefix": "rhmp3-",
   "contentSchema": 2,
-  "shippingDatadirSchema": 24
+  "shippingDatadirSchema": 25
 }
