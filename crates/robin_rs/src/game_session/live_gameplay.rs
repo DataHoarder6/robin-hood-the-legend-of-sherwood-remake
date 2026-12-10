@@ -390,7 +390,18 @@ fn dispatch_gameplay_action(
             }
         }
         GameAction::Unhorse => {
-            for command in crate::game_input::resolve_unhorse(host, engine) {
+            // Unhorse is host-authoritative; a non-host client dispatching
+            // it is disconnected by the host's protocol check, so gate here.
+            let resolved = crate::game_input::resolve_unhorse(host, engine);
+            if !resolved.is_empty() && !host.transport.authoritative_transition_actions_enabled() {
+                game.display_message(
+                    "Unhorse is available only to the multiplayer host after synchronization finishes."
+                        .to_string(),
+                    100,
+                );
+                return;
+            }
+            for command in resolved {
                 dispatch_local_command(&host.transport, commands, &command);
             }
         }
