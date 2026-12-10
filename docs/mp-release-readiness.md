@@ -89,3 +89,24 @@ build/release/CI audit; tick hotspot code audit.
 - Lesson recorded: **no finding from a stale-tree audit is actionable until
   re-verified on `fork/main`.** Expect a large fraction of the remaining
   audits' P0s to disposition as already-fixed.
+- **Spellforge snapshot audit**: no verified P0. Two P1s **confirmed still
+  present on `fork/main`** by coordinator inspection (same constants/mechanisms):
+  (P1-1) instruction budget is a Lua count-hook that `pcall` can catch and reset —
+  `while true do pcall(function() while true do end end) end` freezes a peer in
+  snapshot-adoption replay with no wall-clock timeout anywhere in
+  `robin_spellforge`; fix = non-catchable budget error in the rilua patch.
+  (P1-2) 16MiB memory limit bypassed by pre-allocation before checks
+  (`string.rep` `Vec::with_capacity(total)`, `string.format` padding,
+  `table.concat`) → host OOM abort on one peer only (split/crash divergence);
+  fix = pre-check output size vs alloc limit in those stdlib functions.
+  P1-3 (needs runtime confirmation): Lua name bindings are peer-local, no names
+  digest in snapshot identity; frame-0 hash-equal fast path can skip adoption
+  while peers hold different heaps — mitigated on the distributed-mod path by
+  full-mod SHA, open on the local-copy join path. P2s: snapshot budget ignores
+  `tape.failure` bytes; attach mutates assets before adoption validation;
+  package SHA recomputed on every tape commit; residual `gcinfo`/`print`/
+  `newproxy` nondeterminism surface; poison-recovery latent (panic = peer crash
+  today); adoption replay unbounded with no progress timeout.
+  Clean-checked: budget/hash recomputation before hashing/attach, journal
+  digest derived-not-trusted, deterministic table/float formatting, no
+  wall-clock in VM, yield boundaries fail gracefully on all peers.
