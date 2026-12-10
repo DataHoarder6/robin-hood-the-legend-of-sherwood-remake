@@ -475,7 +475,7 @@ mod tests {
         document["schema_version"] = 999.into();
         assert!(decode_profile_archive(&document.to_string(), "selected").is_err());
         document["schema_version"] = PROFILE_ARCHIVE_SCHEMA_VERSION.into();
-        document["sha256"] = "0".repeat(64);
+        document["sha256"] = "0".repeat(64).into();
         assert!(decode_profile_archive(&document.to_string(), "selected").is_err());
         document["sha256"] =
             serde_json::from_str::<serde_json::Value>(&encoded).unwrap()["sha256"].clone();
@@ -632,7 +632,7 @@ pub(crate) fn encode_profile_archive(manager: &PlayerProfileManager) -> std::io:
     let serialized = serde_json::to_string(&ProfileArchiveEnvelope {
         schema_version: PROFILE_ARCHIVE_SCHEMA_VERSION,
         sha256,
-        manager: &*manager_raw,
+        manager: &manager_raw,
     })
     .map_err(|error| std::io::Error::other(ProfileArchiveError::Malformed(error)))?;
     if serialized.len() > crate::persistence_input::PROFILE_ARCHIVE_BYTES {
