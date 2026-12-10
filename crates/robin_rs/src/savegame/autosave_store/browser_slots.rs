@@ -200,6 +200,7 @@ mod tests {
     #[test]
     fn browser_autosave_written_before_coop_pause_fields_still_decodes() {
         use super::super::{decode_browser_blob, encode_browser_blob};
+        use crate::persistence_input::BlobLimits;
         use serde_json::Value;
 
         fn remove_coop_pause_fields(value: &mut Value) {
@@ -229,10 +230,10 @@ mod tests {
         // cooperative-pause aggregate existed, so its JSON has none of the
         // gate fields. Rebuild that payload from a current fixture.
         let save = fixture();
-        let encoded = encode_browser_blob(&save).unwrap();
-        let mut document: Value = decode_browser_blob(&encoded).unwrap();
+        let encoded = encode_browser_blob(&save, BlobLimits::SAVE).unwrap();
+        let mut document: Value = decode_browser_blob(&encoded, BlobLimits::SAVE).unwrap();
         remove_coop_pause_fields(&mut document);
-        let legacy = encode_browser_blob(&document).unwrap();
+        let legacy = encode_browser_blob(&document, BlobLimits::SAVE).unwrap();
 
         let store = MemoryStore::default();
         let filename = "Autosave_1795546495_0000";
