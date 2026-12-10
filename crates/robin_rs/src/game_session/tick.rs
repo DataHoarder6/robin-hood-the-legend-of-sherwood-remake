@@ -112,7 +112,7 @@ pub(super) fn tick_audio(
     resolve_audio_boundary(engine, assets, resolved_exclamations, playing_back)
 }
 
-fn resolve_audio_boundary(
+pub(super) fn resolve_audio_boundary(
     engine: &engine_api::Engine,
     assets: &engine_api::LevelAssets,
     resolved_exclamations: Vec<crate::sound::ResolvedHostExclamation>,

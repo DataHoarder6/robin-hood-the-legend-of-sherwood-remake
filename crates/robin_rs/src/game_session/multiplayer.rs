@@ -780,6 +780,10 @@ impl NetDrain<'_> {
                     self.network.adopt_snapshot(adopted, false);
                     self.rewind_buffer.clear_recent_checkpoints();
                     self.rewrote_sim_state = true;
+                    // The adopted generation replaces the timeline the
+                    // late inputs in this drain were collected against;
+                    // splice none of them into it (mirror `Disconnected`).
+                    self.late_inputs.clear();
                 }
                 self.admission_events
                     .push(MultiplayerAdmissionEvent::BeginSim {
@@ -970,6 +974,10 @@ impl NetDrain<'_> {
                             replacing_prediction_future,
                         );
                         self.rewrote_sim_state = true;
+                        // Pre-snapshot late inputs in this drain belong to
+                        // the abandoned timeline; drop them instead of
+                        // splicing them into the fresh journal.
+                        self.late_inputs.clear();
                     }
                     Err(error) => {
                         return Err(SessionProtocolFailure::SnapshotIncompatible {
@@ -1015,6 +1023,9 @@ impl NetDrain<'_> {
                             .seed_initial_anchor(frame, &self.manager.engine);
                         self.network.abandon_prediction();
                         self.rewrote_sim_state = true;
+                        // Replacing the prediction future abandons the
+                        // timeline this drain's late inputs targeted.
+                        self.late_inputs.clear();
                     }
                 } else {
                     let host = &*self.host;
@@ -1049,6 +1060,9 @@ impl NetDrain<'_> {
                                 replacing_prediction_future,
                             );
                             self.rewrote_sim_state = true;
+                            // Divergent frame-0 adoption replaces the local
+                            // timeline; pre-snapshot late inputs are dropped.
+                            self.late_inputs.clear();
                             if self.host.transport.net().is_some() {
                                 publish_ready_to_sim(&self.host.transport, frame)?;
                             }
@@ -3064,6 +3078,199 @@ mod tests {
                 corrected.encode_native_snapshot()
             );
         }
+    }
+
+    /// Same-drain stale late input + snapshot adoption: an input collected
+    /// as late against the abandoned timeline (target 24 at local frame 35)
+    /// must not splice into the fresh journal seeded by the adopted
+    /// snapshot (frame 30). The adoption clears the drain's late bucket
+    /// (mirroring `Disconnected`), so no rollback is attempted and no
+    /// spurious `ReconnectForSnapshot` is emitted.
+    #[test]
+    fn same_drain_late_input_before_initial_snapshot_is_dropped_without_reconnect() {
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        host.transport.await_authoritative_snapshot();
+        incoming
+            .send(NetEvent::Input {
+                server_frame: 35,
+                origin_frame: 24,
+                target_frame: 24,
+                input: PlayerInput::new(PlayerId(2), PlayerCommand::CrouchDown),
+            })
+            .expect("queue pre-snapshot late input");
+        let engine_bytes = manager.engine.encode_native_snapshot();
+        incoming
+            .send(NetEvent::InitialSnapshot {
+                frame: 30,
+                engine_bytes,
+            })
+            .expect("queue snapshot adoption");
+        let mut rewind = RewindBuffer::new();
+        let mut pending = super::super::runtime::reconciliation::NetworkReconciliation::default();
+
+        let drain = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            35,
+            &mut pending,
+            &mut assets,
+            &mut rewind,
+        )
+        .expect("same-drain snapshot adoption clears the stale late input");
+
+        assert_eq!(drain.adopted_frame, Some(30));
+        assert!(drain.rewrote_sim_state);
+        assert_eq!(
+            drain.admission_events,
+            [MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame: 30 }]
+        );
+        assert!(drain.rollback.is_none(), "no rollback from a cleared input");
+        assert!(drain.inputs.is_empty());
+        let outbound: Vec<NetOutbound> = std::iter::from_fn(|| outgoing.try_recv().ok()).collect();
+        assert!(
+            outbound
+                .iter()
+                .any(|out| matches!(out, NetOutbound::ReadyToSim { frame: 30 })),
+            "snapshot adoption must still announce readiness: {outbound:?}"
+        );
+        assert!(
+            !outbound.iter().any(|out| matches!(
+                out,
+                NetOutbound::ReconnectForSnapshot { .. }
+                    | NetOutbound::ReconnectAllForSnapshot { .. }
+            )),
+            "stale pre-snapshot input must not trigger a reconnect: {outbound:?}"
+        );
+        assert!(
+            host.transport.reconnecting(),
+            "barrier still awaits BeginSim"
+        );
+    }
+
+    /// Chosen semantics for `target >= snapshot frame` in one batch: the
+    /// simple clear wins. An input that was classified late against the
+    /// abandoned timeline before the snapshot arrived (target 32 at local
+    /// frame 35, snapshot frame 30) is dropped as superseded/stale-
+    /// generation even though its target is at/after the adopted frame; it
+    /// is neither spliced nor reclassified into the future queue. An input
+    /// arriving after the adoption for the adopted frame itself is a
+    /// genuine future input and is delivered normally.
+    #[test]
+    fn same_drain_pre_snapshot_late_input_at_future_frame_is_dropped_not_spliced() {
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        host.transport.await_authoritative_snapshot();
+        let dropped = PlayerInput::new(PlayerId(2), PlayerCommand::CrouchDown);
+        incoming
+            .send(NetEvent::Input {
+                server_frame: 35,
+                origin_frame: 32,
+                target_frame: 32,
+                input: dropped,
+            })
+            .expect("queue pre-snapshot late input at a future target");
+        let engine_bytes = manager.engine.encode_native_snapshot();
+        incoming
+            .send(NetEvent::InitialSnapshot {
+                frame: 30,
+                engine_bytes,
+            })
+            .expect("queue snapshot adoption");
+        let kept = PlayerInput::new(PlayerId(2), PlayerCommand::SetLockAlt(true));
+        incoming
+            .send(NetEvent::Input {
+                server_frame: 30,
+                origin_frame: 30,
+                target_frame: 30,
+                input: kept.clone(),
+            })
+            .expect("queue post-snapshot input for the adopted frame");
+        let mut rewind = RewindBuffer::new();
+        let mut pending = super::super::runtime::reconciliation::NetworkReconciliation::default();
+
+        let drain = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            35,
+            &mut pending,
+            &mut assets,
+            &mut rewind,
+        )
+        .expect("same-drain adoption drops the stale-generation late input");
+
+        assert_eq!(drain.adopted_frame, Some(30));
+        assert!(drain.rollback.is_none(), "no rollback from a cleared input");
+        assert_eq!(
+            drain.inputs.len(),
+            1,
+            "only the post-adoption future input is delivered; the pre-snapshot \
+             late input is dropped, not reclassified"
+        );
+        assert_eq!(drain.inputs[0].player_id, kept.player_id);
+        assert!(
+            matches!(drain.inputs[0].command, PlayerCommand::SetLockAlt(true)),
+            "the delivered input must be the post-adoption SetLockAlt, not the dropped CrouchDown"
+        );
+        assert_eq!(pending.pending_frame_count(), 0);
+        let outbound: Vec<NetOutbound> = std::iter::from_fn(|| outgoing.try_recv().ok()).collect();
+        assert!(
+            !outbound.iter().any(|out| matches!(
+                out,
+                NetOutbound::ReconnectForSnapshot { .. }
+                    | NetOutbound::ReconnectAllForSnapshot { .. }
+            )),
+            "dropped stale-generation input must not trigger a reconnect: {outbound:?}"
+        );
+    }
+
+    /// The `BeginSim` adoption path replaces the timeline cursor the same
+    /// way a snapshot does, so it clears the same drain's late bucket: a
+    /// pre-`BeginSim` input below the rollback horizon must not splice
+    /// into (or fail against) the adopted generation.
+    #[test]
+    fn same_drain_late_input_before_begin_sim_adoption_is_dropped_without_reconnect() {
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        let mut rewind = rewind_with_horizon(&manager, 25, 35);
+        incoming
+            .send(NetEvent::Input {
+                server_frame: 35,
+                origin_frame: 23,
+                target_frame: 24,
+                input: PlayerInput::new(PlayerId(2), PlayerCommand::CrouchDown),
+            })
+            .expect("queue pre-BeginSim late input");
+        incoming
+            .send(NetEvent::BeginSim {
+                frame: 36,
+                start_epoch_ms: 123,
+            })
+            .expect("queue BeginSim adoption");
+        let mut pending = super::super::runtime::reconciliation::NetworkReconciliation::default();
+
+        let drain = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            35,
+            &mut pending,
+            &mut assets,
+            &mut rewind,
+        )
+        .expect("BeginSim adoption clears the stale late input");
+
+        assert_eq!(drain.adopted_frame, Some(36));
+        assert!(drain.rollback.is_none());
+        assert!(drain.inputs.is_empty());
+        assert_eq!(
+            drain.admission_events,
+            [MultiplayerAdmissionEvent::BeginSim {
+                frame: 36,
+                start_epoch_ms: 123,
+            }]
+        );
+        assert!(
+            outgoing.try_recv().is_err(),
+            "stale pre-BeginSim input must not emit a reconnect request"
+        );
+        assert!(!host.transport.reconnecting());
     }
 
     #[test]
