@@ -6299,6 +6299,7 @@ dependencies = [
  "bitcode 0.6.9 (git+https://github.com/phiresky/bitcode.git?rev=59051e886ff8cd24bfc63ef0cef6321372829604)",
  "robin_build_info",
  "robin_engine",
+ "robin_run_types",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

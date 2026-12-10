@@ -484,6 +484,10 @@ mod tests {
 
     #[test]
     fn verifier_job_requires_every_limit_field() {
+        // Intentional wire break from fork/main: `ReplayAdmissionLimits` there
+        // carried `#[serde(default)]`, so a partial limits document decoded
+        // with the rest defaulted. The moved type in `robin_run_types`
+        // requires all 22 fields; a missing field must fail closed.
         let mut value = serde_json::to_value(job()).unwrap();
         value["limits"]
             .as_object_mut()

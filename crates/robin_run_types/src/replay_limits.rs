@@ -16,7 +16,18 @@ pub const VERSION_HASH_BYTES: usize = 12;
 /// (15 recordings; largest JSONL 1.314 MB, 3,746 frames, ~1 KB campaign), while
 /// remaining small enough for the verifier worker's external resource limits
 /// to terminate amplification safely. See `crates/robin_highscores/README.md`.
+///
+/// Wire contract: all 22 fields are required and no unknown fields are
+/// accepted. This is an intentional break from fork/main, where this type
+/// carried `#[serde(default)]` in `robin_replay_format` and partial or empty
+/// limits JSON/TOML decoded with the remaining fields defaulted. During the
+/// move to this leaf crate the default was dropped so a partial document
+/// fails closed with a missing-field error instead of silently admitting
+/// ceilings the operator did not write. Stray keys inside `[limits]` are
+/// likewise rejected, matching the outer `deny_unknown_fields` on
+/// `VerifierJobV2` and `WorkerConfig` and the deleted `VerificationLimitsV1`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplayAdmissionLimits {
     /// Entire binary artifact.
     pub max_input_bytes: usize,
