@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Prepare the next MINOR release from landed sources: bump the crate versions,
-# add the tag's whats-new entry, commit, tag locally and regenerate the notes.
-# REFUSES a patch bump, a missing source, or a version that disagrees with the
-# latest tag. It never moves or deletes a tag.
+# add the tag's whats-new entry, regenerate the notes, commit, then tag. The
+# notes generator quotes each tag's own tree and history, so it needs a tag
+# to run against: this run creates the annotated tag provisionally at HEAD,
+# generates the notes, commits manifest+notes, and moves the tag there. The
+# tag is never pushed in between, and on any failure this run's provisional
+# tag is deleted and the touched files restored, so no tag survives on a tree
+# that lacks the manifest entry or the notes section and the run retries
+# cleanly. REFUSES a patch bump, a missing source, or a version that disagrees
+# with the latest tag. It never moves or deletes a tag it did not create.
 #
 #   scripts/release/prepare-next-minor.sh [--repo DIR]
 #
@@ -62,6 +68,30 @@ esac
 mapfile -t commits < <(git log --format='%H' "$previous"..HEAD | cut -c1-12)
 (( ${#commits[@]} > 0 )) || fail 'no-landed-source'
 
+# Snapshot the files this run may touch before touching any of them, so a
+# failure restores the pre-run tree exactly and the run retries cleanly.
+notes_file=docs/RELEASE_NOTES.md
+[ -f "$notes_file" ] || fail 'no-release-notes'
+touched=("$cargo" Cargo.lock "$manifest" "$notes_file")
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/robin-next-minor.XXXXXX")
+cleanup() {
+    [ -n "${scratch:-}" ] && [ -d "$scratch" ] && rm -rf -- "$scratch"
+}
+rollback() {
+    local rc=$?
+    if [ $rc -ne 0 ]; then
+        if [ -n "${provisional:-}" ] &&
+           [ "$(git rev-parse --verify -q "refs/tags/$tag^{commit}" 2>/dev/null || true)" = "$base_commit" ]; then
+            git tag -d "$tag" >/dev/null
+        fi
+        for path in "${touched[@]}"; do cp -- "$scratch/$(basename -- "$path")" "$path"; done
+        git reset --quiet -- "${touched[@]}" || true
+    fi
+    exit $rc
+}
+trap 'rollback' EXIT
+for path in "${touched[@]}"; do cp -- "$path" "$scratch/$(basename -- "$path")"; done
+
 python3 -B - "$version" "$next" "$staged" "$cargo" Cargo.lock "$manifest" "${commits[@]}" <<'PY'
 import json
 import pathlib
@@ -91,14 +121,19 @@ pathlib.Path(manifest_path).write_text(
 )
 PY
 
-if [ "$staged" = 0 ]; then
-    git add -- "$cargo" Cargo.lock "$manifest"
-    git commit --quiet -m "release: bump to $next"
-else
-    git add -- "$manifest"
-fi
-git tag -a "$tag" -m "$tag"
-
 notes=${ROBIN_RELEASE_NOTES:-$repo/scripts/release-notes.sh}
+base_commit=$(git rev-parse HEAD)
+git tag -a "$tag" -m "$tag"
+provisional=1
 bash "$notes" whats-new --repo "$repo" || fail 'notes-generation-failed'
+
+git add -- "${touched[@]}"
+if git diff --cached --quiet; then
+    fail 'preparation-made-no-change'
+fi
+git commit --quiet -m "release: bump to $next"
+git tag -f "$tag" -m "$tag" HEAD >&2
+provisional=
+trap - EXIT
+cleanup
 printf '%s\n' "$next"
