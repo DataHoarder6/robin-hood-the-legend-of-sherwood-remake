@@ -314,6 +314,7 @@ impl SaveGameManager {
         Ok(())
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(super) fn copy_display_metadata(&mut self, src: usize, dst: usize) -> Result<()> {
         let state = self.catalog.state_at(src)?;
         let cached = self.catalog.is_cached(src);

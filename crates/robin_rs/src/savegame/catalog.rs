@@ -163,6 +163,7 @@ impl SlotCatalog {
 
     /// Replace a slot with cache-derived metadata, keeping the identity-only
     /// admission of the source entry.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(super) fn replace_cached(
         &mut self,
         index: usize,
@@ -195,6 +196,7 @@ impl SlotCatalog {
     }
 
     /// Whether this entry was admitted from a rebuilt cache.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(super) fn is_cached(&self, index: usize) -> bool {
         self.entries.get(index).is_some_and(|entry| entry.cached)
     }

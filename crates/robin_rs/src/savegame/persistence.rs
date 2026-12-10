@@ -4,6 +4,7 @@ use super::{SaveGame, SaveIndex, SpecialSaveRecovery};
 use crate::save_file;
 use std::path::Path;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn publish_payload(
     receipt_path: &Path,
     payload_path: &Path,

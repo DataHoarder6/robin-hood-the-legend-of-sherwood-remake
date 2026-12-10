@@ -128,6 +128,7 @@ impl SaveGameManager {
         self.retire_owned_receipt()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn publish_thumbnail(&self, index: usize, thumbnail: Option<&Thumbnail>) {
         // A preview is not part of the authoritative payload transaction.
         if let Some(thumb) = thumbnail {

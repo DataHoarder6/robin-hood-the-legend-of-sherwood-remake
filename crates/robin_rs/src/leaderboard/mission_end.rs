@@ -496,6 +496,7 @@ impl MissionEndLeaderboardController {
         self.registration.clone()
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn set_registration_handle(
         &mut self,
         handle: crate::leaderboard_registration::RegistrationHandle,

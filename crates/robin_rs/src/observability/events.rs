@@ -46,7 +46,7 @@ pub(crate) enum EventKind {
     CampaignChoice,
     /// This process hosts the session; the endpoint and seat are its own.
     /// Hosting exists only with the multiplayer transport.
-    #[cfg(feature = "multiplayer")]
+    #[cfg(all(feature = "multiplayer", not(target_arch = "wasm32")))]
     HostStarted,
     Admission,
     /// A peer joined, either by its `ConnectSeat` or this process dialing out.

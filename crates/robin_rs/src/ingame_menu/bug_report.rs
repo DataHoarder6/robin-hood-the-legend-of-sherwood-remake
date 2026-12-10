@@ -64,8 +64,10 @@ pub enum BugReportOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SubmitAttempt {
     /// A bundle was reserved and the request queued at this path.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Queued(String),
     /// Reserve or enqueue failed with this message.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     QueueFailed(String),
     /// This build has no bundle mechanism at all (browser).
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

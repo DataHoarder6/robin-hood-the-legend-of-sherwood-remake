@@ -4,11 +4,14 @@
 //! differ between them as explicit parameters, so a fixture never silently
 //! changes what a test asserts.
 
+#[cfg(not(target_arch = "wasm32"))]
 use robin_run_protocol::{
-    ArtifactRefV1, BoardMetricV1, BoardMissionV2, BoardSimulationPolicyV1, BoardV2, Digest32,
-    OfficialContentEditionV1, OpaqueId, ParticipantPublicDisclosureV1, PublicKey32,
-    RANKED_REPLAY_MEDIA_TYPE_V1, RankedSimulationDifficultyV1, RankedSimulationPolicyV1,
-    ReplayArtifactV1, SCHEMA_VERSION_V3, SubmissionV3, ViewerContentRequirementV2,
+    ArtifactRefV1, Digest32, ParticipantPublicDisclosureV1, PublicKey32,
+    RANKED_REPLAY_MEDIA_TYPE_V1, ReplayArtifactV1, SCHEMA_VERSION_V3, SubmissionV3,
+};
+use robin_run_protocol::{
+    BoardMetricV1, BoardMissionV2, BoardSimulationPolicyV1, BoardV2, OfficialContentEditionV1,
+    OpaqueId, RankedSimulationDifficultyV1, RankedSimulationPolicyV1, ViewerContentRequirementV2,
 };
 use std::collections::BTreeMap;
 

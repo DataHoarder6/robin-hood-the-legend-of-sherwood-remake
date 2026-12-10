@@ -453,6 +453,7 @@ pub(crate) fn slot_left_x(screen_width: u16, slot_index: u16, slot_count: usize)
 /// Screen rect of one portrait slot, for diagnostics that hit-test a point and
 /// need to name the area that claimed it. Uses the same layout constants as
 /// [`hit_test_portrait`] so the two cannot disagree.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn portrait_slot_rect(
     screen_width: u16,
     screen_height: u16,

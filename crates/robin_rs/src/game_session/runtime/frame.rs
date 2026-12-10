@@ -303,6 +303,7 @@ impl MissionFrame {
 
     /// External actions staged for after this frame's simulation, read by the
     /// bug-report snapshot so a stuck mission shows what it was about to run.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::game_session) fn post_external_actions(
         &self,
     ) -> &[robin_engine::engine::ExternalAction] {

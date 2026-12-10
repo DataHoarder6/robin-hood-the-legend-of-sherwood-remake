@@ -27,6 +27,7 @@ fn can_defer_initial_autosave(
 
 /// Whether the game thread may compose/await a save thumbnail on this frame.
 /// False on the first mission frame for the nonurgent entry autosave.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn should_capture_thumbnail_on_game_thread(
     frame: u32,
     reason: Option<crate::autosave::AutosaveReason>,
