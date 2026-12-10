@@ -337,3 +337,75 @@ build/release/CI audit; tick hotspot code audit.
   PARTIAL (`local_hashes` capped 256 fixed; `peer_hashes`/`pending_inputs`
   still unbounded; `validate_link` still outside fallback; JSONL frame lines
   unbounded, duplicate `h/sv/lb` last-wins).
+- **Re-verification — barriers cluster**: (1) Duplicate BeginSim PARTIAL —
+  exactly-one-per-connection now (mutually exclusive gates, 3 tests), but
+  epoch still re-minted (`now+100`) at 2 of 3 send sites when
+  snapshot_frame > begun_frame, and client `Running`+BeginSim still fatals
+  (no tolerance arm). (2) Ready barrier FIXED for initial/resync/never-ready
+  (120s budget + watchdog eviction + forced begin; caveat: bogus
+  `ReadyToSim{u32::MAX}` unclamped — see peer-input cluster). (3) Snapshot
+  transition PARTIAL — deadline/eviction/commit landed (60s + 1s/64KiB),
+  expiry commits instead of aborting (no resume-old-mission outcome);
+  `awaiting` still writers-only (pre-disconnected seat excluded, rejoins next
+  mission; bounded, not wedged). (4) Re-Prepare PARTIAL — server
+  duplicate-ack fixed; client still rejects a second Prepare on a live
+  connection (recovery works only via Disconnected-abandons-Prepared).
+  (5) Modal quorum PARTIAL — dead seats no longer block (mask = published
+  sim seats, shrunk on release; frozen-but-connected bounded by 300s ack
+  budget); HTTP-step bypass LIVE (gated, by-design test asserts it);
+  host-fail during modal bounded but not modal-aware.
+- **Re-verification — peer-input bounds: 0 FIXED, 5 LIVE, 3 PARTIAL.**
+  LIVE: ReadyToSim frame unclamped into barrier max (intentional per comment,
+  test encodes it); far-future origin/hash accumulation (server stamps
+  `max(now,origin)+2` unclamped, client queues any target ≥ effective,
+  `peer_hashes` uncapped); nested bitcode plain `decode` with only outer
+  frame caps (contrast sprite admission's `decode_with_limit`);
+  `current_epoch_ms()` expect-panic wrapper still called per-frame;
+  Welcome seat not checked `< coop.players`, BroadcastInput unvalidated at
+  decode. PARTIAL: bogus ModalProposal (wrong-session dropped per-peer;
+  valid-session non-active shared instance still fatal to host + drains
+  lose queued events); host clock fields (180s admission watchdog bounds
+  far-future BeginSim to a freeze-then-fatal; StateHash schedule has no
+  window — far-future clock_frame spins, far-future delay pauses forever);
+  commit path still `panic!`s on closed writer queue (`server.rs:492-502`)
+  while dispatch side is typed; required-broadcast aborts fan-out on first
+  closed writer; ModalDecision/Prepare delivery failures `fail_server` the
+  whole session instead of detaching one peer.
+- **Re-verification — matchmaking cluster: gossip SIGNING landed**
+  (`edec3454e`, pre-dates fork/main — ledger corrected): Announce/Start are
+  signed and verified against `game.id` key before any state. Still LIVE:
+  native Hello seat grant unconditional (item 1, product decision pending);
+  `validate_started_game` does NOT pin expected_players/coop/start_at
+  (existing test blesses expected 2→3 divergence — forged Start with valid
+  signature fields intact can still mis-launch); Join/Leave unauthenticated
+  (sender discarded; host bakes spoofable count into authoritative config);
+  DHT read_slot no seq window, uncapped merge, re-bootstrap only at
+  neighbors==0; pre-seat admissions unbounded (30-min decision timeout, no
+  semaphore/per-endpoint cap); parked seats immortal post-BeginSim (TTL
+  product decision; eviction covers ready-barrier only, seat numbers never
+  recycled); listings/DHT-bootstrap caps absent (signature gate only);
+  host-side content possession unverified (`resume_offset==len` lie);
+  TS 5-player ticket rejection LIVE; host issuance still logs full ticket
+  (browser client side FIXED — no ticket in diagnostics; `?connect=` query
+  path LIVE).
+- **Re-verification — determinism cluster**: (1) Libm transcendentals PARTIAL —
+  no portable replacements, ~15 tick-reachable call sites inventoried;
+  Linux↔Windows parity-cross gate exists (1 corpus case, provisioned-only);
+  wasm↔native hash gate absent; actual 1-ulp divergence UNCONFIRMED
+  (needs runtime replay comparison). (2) LevelAssets handshake identity LIVE
+  (native local-copy path; frame-0 skip keeps divergent local assets).
+  (3) Headless live sound boundary LIVE (only prod `queue_sound_boundary`
+  callsite is graphical flow; headless reconstructs only under
+  `replay_upgrade_capture`). (4) Same-drain stale `late_inputs` LIVE
+  (adoption paths don't clear; Disconnected does). (5) Console/Ezekiel
+  PARTIAL (WIN/LOSE broadcast fixed; sim cheats + DIES IRAE/Ezekiel still
+  local-only ungated). (6) Per-seat seq LIVE-absent; adjacency inference
+  unchanged (stable sorts mitigate; no splice test).
+- **Bench baseline (worker `mp-bench5p`, cherry-picked `3edd44a54`)**:
+  5 PCs asserted present (mission-authored PCs also tick — 9 total on H07;
+  bench animates each seat's assigned PC), 2500 frames/mission, animated
+  GroupMove orders, warmup 25. Release profile: worst wall p99 = 2.44ms
+  (H07), p99.9 = 5.36ms (S01), all missions pass ≤20ms assert.
+  Scope: engine tick only (excludes snapshot encode/clone/hash/render) —
+  gate 4 not yet certifiable end-to-end until P0-1/P0-2 costs are included
+  or separately budgeted.
