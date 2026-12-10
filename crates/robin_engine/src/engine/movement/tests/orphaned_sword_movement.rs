@@ -6,6 +6,7 @@ mod suite {
         HumanData, NpcData, PcData, Posture, SoldierData,
     };
     use crate::engine::test_support::actors::TestActor;
+    use crate::engine::test_support::square_sector;
     use crate::engine::test_support::unmapped_conversion;
     use crate::order::Order;
     use crate::sequence::{
@@ -150,6 +151,20 @@ mod suite {
             .position_iface
             .set_pathfinder_index(crate::position_interface::PathfinderIndex::new(0).unwrap());
         element.set_position_map(start);
+        if !on_lift {
+            // The non-lift arm stands in ordinary motion sector 0, which the
+            // fixture installs below so the path request's required sector
+            // resolves to real geometry containing (100, 100).
+            element.set_sector(Some(
+                crate::position_interface::SectorHandle::new(0).unwrap(),
+            ));
+            engine.world.fast_grid_mut().size_map(8, 8);
+            engine.world.fast_grid_mut().allocate_layers(1);
+            engine.world.fast_grid_mut().add_sector(
+                square_sector(0, 0, MapPoint::new(0.0, 0.0), MapPoint::new(200.0, 200.0)),
+                0,
+            );
+        }
         if on_lift {
             use crate::fast_find_grid::GridSector;
             use crate::sector::{LiftType, SectorNumber, SectorType};
@@ -1331,6 +1346,17 @@ mod suite {
             .position_iface
             .set_pathfinder_index(crate::position_interface::PathfinderIndex::new(0).unwrap());
         element.set_position_map(start);
+        // The dispatched path request requires the owner's sector; assign the
+        // installed ordinary motion sector 0 containing (100, 100).
+        element.set_sector(Some(
+            crate::position_interface::SectorHandle::new(0).unwrap(),
+        ));
+        engine.world.fast_grid_mut().size_map(8, 8);
+        engine.world.fast_grid_mut().allocate_layers(1);
+        engine.world.fast_grid_mut().add_sector(
+            square_sector(0, 0, MapPoint::new(0.0, 0.0), MapPoint::new(200.0, 200.0)),
+            0,
+        );
         let owner = engine.add_test_entity(Entity::Pc(ActorPc {
             element,
             actor: ActorData {
