@@ -268,7 +268,8 @@ fn rgba_to_rgb565_budgets_the_decoded_buffer_before_converting() {
     let mut short = keyed_pixels();
     short.rgba.pop();
     let error = format!("{:#}", rgba_to_rgb565_keyed(&short).unwrap_err());
-    assert!(error.contains("expected 128 bytes"), "{error}");
+    // 8x4 RGBA is 8*4*4 = 128 bytes; the error ends at the number.
+    assert!(error.contains("expected 128"), "{error}");
     assert!(rgba_to_rgb565_opaque(&short).is_err());
 
     let over = DecodedRgba {
