@@ -1616,6 +1616,20 @@ impl GameSaveFile {
         // The typed parse stops at the closing brace; the probe above
         // deliberately does not check the tail, so this parse owns it.
         deserializer.end().context("parsing save payload")?;
+        // Genuine v96 saves carry `engine.ai.global.door_rally_points`, always
+        // serialized there; the field was deleted outright in 5ecf366bd and
+        // the current graph owns no home for it. Tolerate exactly that one
+        // legacy key at this boundary — by source version and pointer — so
+        // `migrate_96_to_97` can run. Every other unknown field, and this
+        // key in any other version, still fails below.
+        let unknown: Vec<String> = if source_version == SaveFormatVersion::V96 {
+            unknown
+                .into_iter()
+                .filter(|path| path != "engine.ai.global.door_rally_points")
+                .collect()
+        } else {
+            unknown
+        };
         if let Some(first) = unknown.first() {
             bail!(
                 "save payload has unknown field at {first} (all: {})",
@@ -2210,9 +2224,29 @@ mod tests {
         .unwrap();
         let schema = HistoricalSaveSchema::version_96();
         let missing = schema.missing_required(&document);
+        // These v96 fields were removed by design before v97 (RH-026
+        // toggles 331edf326; rally list 5ecf366bd) and are load-tolerated,
+        // never re-serialized: the toggles deserialize-and-discard in
+        // `AiGlobalState`, the rally key is filtered at the v96 boundary
+        // in `decode_payload`. Any other missing field is a migration
+        // hole and must fail here.
+        const REMOVED_AT_V97: &[&str] = &[
+            "engine.ai.global.attribute_display",
+            "engine.ai.global.door_rally_points",
+            "engine.ai.global.speech_display",
+        ];
+        let unexpected: Vec<&String> = missing
+            .iter()
+            .filter(|field| !REMOVED_AT_V97.contains(&field.as_str()))
+            .collect();
         assert!(
-            missing.is_empty(),
-            "fields always serialized at v96 are no longer owned by the current graph: {missing:?}"
+            unexpected.is_empty(),
+            "fields always serialized at v96 are no longer owned by the current graph: {unexpected:?}"
+        );
+        assert_eq!(
+            missing.len(),
+            REMOVED_AT_V97.len(),
+            "every designed v97 removal must still be absent from current writes: {missing:?}"
         );
     }
 
@@ -2264,12 +2298,25 @@ mod tests {
         let (mut engine, _) = fresh_engine();
         engine.test_set_frame_counter(12345);
         let host = Host::scratch(800.0, 600.0);
-        let document = version_96_document(GameSaveFile::capture(
+        let mut document = version_96_document(GameSaveFile::capture(
             &engine,
             &host,
             7,
             "v96 fixture".into(),
         ));
+        // A genuine v96 save carries the three `ai.global` keys removed at
+        // v97 (RH-026 toggles; rally list 5ecf366bd). The projected fixture
+        // never writes them, so inject all three: true must decode to false
+        // and the rally elements must be discarded, not rejected as unknown.
+        let global = document["engine"]["ai"]["global"]
+            .as_object_mut()
+            .expect("v96 fixture ai.global object");
+        global.insert("attribute_display".into(), serde_json::json!(true));
+        global.insert("speech_display".into(), serde_json::json!(true));
+        global.insert(
+            "door_rally_points".into(),
+            serde_json::json!([{ "position": { "x": 1.5 }, "door_index": 3 }]),
+        );
         let directory = tempdir().unwrap();
         let path = directory.path().join("v96.json");
         fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();

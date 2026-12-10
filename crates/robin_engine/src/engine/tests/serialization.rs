@@ -415,10 +415,17 @@ fn save_roundtrip_drops_display_flags() {
 
 #[test]
 fn legacy_save_keys_for_removed_ai_global_fields_still_load() {
-    // Saves written before RH-026 carry `attribute_display`,
-    // `speech_display` and `door_rally_points` under `ai.global`. The
-    // fields are gone from the schema, so the keys must be ignored on
-    // load rather than rejected.
+    // v96 saves carry `attribute_display`, `speech_display` and
+    // `door_rally_points` under `ai.global`, all always serialized there.
+    // The toggles are presentation-only (RH-026) and the rally list was
+    // deleted outright (5ecf366bd), so current saves never write them.
+    // The toggles stay deserializable (`#[serde(default,
+    // skip_serializing)]`) and decode to `false`; the strict v96 save
+    // boundary tolerates the deleted rally key by JSON pointer. This
+    // engine-level load proves the toggles discard their values and that
+    // none of the legacy keys moves the state hash. `door_rally_points`
+    // carries a non-empty v96-shaped payload to prove its elements are
+    // consumed and discarded rather than ignored by position.
     let mut document: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&EngineInner::new()).unwrap()).unwrap();
     let global = document
@@ -428,12 +435,20 @@ fn legacy_save_keys_for_removed_ai_global_fields_still_load() {
     let object = global.as_object_mut().expect("ai.global object");
     object.insert("attribute_display".into(), serde_json::Value::Bool(true));
     object.insert("speech_display".into(), serde_json::Value::Bool(true));
-    object.insert("door_rally_points".into(), serde_json::Value::Array(vec![]));
+    object.insert(
+        "door_rally_points".into(),
+        serde_json::json!([{ "position": { "x": 1.5 }, "door_index": 3 }]),
+    );
 
     let restored: EngineInner =
         serde_json::from_value(document).expect("legacy save keys must be ignored");
     assert!(!restored.ai.global.attribute_display);
     assert!(!restored.ai.global.speech_display);
+    assert_eq!(
+        crate::replay::state_hash(&restored),
+        crate::replay::state_hash(&EngineInner::new()),
+        "legacy keys must not change the state hash"
+    );
 }
 
 #[test]
