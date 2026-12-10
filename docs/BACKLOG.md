@@ -45,3 +45,26 @@ Last verified: 2026-11-21
 - No live worktree.
 
 <!-- backlog: key=handover-docs live=no -->
+
+## Preserved review-remediation follow-ups (RH-028–RH-041)
+
+Filed during the 2026-12-09 review-remediation landing (`98b8d4320`); ticket
+details lived in that worktree's gitignored SDD directory and are preserved
+here so they survive worktree retirement. Defect-class items also have rows
+in [`DEFECTS.md`](DEFECTS.md) (D30–D34). No live worktree for any item.
+
+- **RH-028** v96 serde-default cleanup — see D30.
+- **RH-029** `probe_save_document` `Bare` naming — rename for clarity; no behavior.
+- **RH-030** `DecompressedTooLarge` dead variant in persistence input — remove or wire.
+- **RH-031** browser signer one key per role — see D31.
+- **RH-032** whole-tree backticked-path check in the docs gate (56 known tokens) — argument-less audit must check backticks tree-wide.
+- **RH-033** split `save_file.rs` (pure move, last by design).
+- **RH-034** RH-027 DEFECTS row + PC-naming classification — see D32.
+- **RH-036** `OriginalElementOrder` exhaustive destructure needs the hash-form (output unchanged).
+- **RH-037** `EventQueueFull` Fatal diagnostic dropped on full queue — see D33.
+- **RH-038** tokio unbounded bridge, host-local — see D34.
+- **RH-039** thumbnail `png::Limits` aligned to the `THUMBNAIL_PNG_BYTES` artifact ceiling.
+- **RH-040** `TESTING.md` lint prose corrected to the single clippy invocation.
+- **RH-041** `contracts` suite added to the CI matrix (`.github/workflows/rust-quality.yml`).
+
+<!-- backlog: key=rh-followups-028-041 live=no -->
