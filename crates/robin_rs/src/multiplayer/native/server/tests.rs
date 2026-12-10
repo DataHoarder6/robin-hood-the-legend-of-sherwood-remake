@@ -3074,7 +3074,6 @@ fn retired_generation_refuses_stale_admission() {
     assert!(error.to_string().contains("shutting down"));
 }
 
-<<<<<<< HEAD
 // ─── Peer-driven queue bounds ───────────────────────────────────────
 //
 // The policy under test is the one recorded in `native/peer_limits.rs`: one
@@ -3384,21 +3383,10 @@ async fn commit_queue_overflow_evicts_the_peer_and_wakes_the_drain() {
     for _ in 0..PEER_WRITER_QUEUE_FRAMES {
         writer.try_send(NetMsg::Note("fill".into())).unwrap();
     }
-=======
-/// Once a mission's snapshot transition is committed, its writers are detached
-/// and the mission is leaving. A seat that reconnects into that window must be
-/// refused, or it is admitted into a generation that can never run again (the
-/// HQ exit raced a client's relaunch and installed the old mission's Welcome,
-/// which the client then failed on when the replacement mission welcomed it).
-#[test]
-fn a_committed_transition_refuses_late_admission() {
-    let (context, _events) = dispatch_test_context();
->>>>>>> 36d5d92 (fix(multiplayer): refuse seats into a mission that committed its exit)
     let id = robin_engine::multiplayer::SnapshotTransitionId {
         session_id: context.session_id,
         sequence: 1,
     };
-<<<<<<< HEAD
     super::commit_snapshot_transition(&context, Some((id, vec![(1, writer)])));
     // The commit frame could not be queued; eviction - not a recorded success -
     // wakes the drain, so even an hour-long budget returns promptly.
@@ -3435,7 +3423,21 @@ fn peer_budget_is_released_with_its_seat() {
     assert!(
         admitted >= PEER_MESSAGE_BUDGET as usize,
         "a reclaimed seat starts with a full budget again, got {admitted}"
-=======
+    );
+}
+
+/// Once a mission's snapshot transition is committed, its writers are detached
+/// and the mission is leaving. A seat that reconnects into that window must be
+/// refused, or it is admitted into a generation that can never run again (the
+/// HQ exit raced a client's relaunch and installed the old mission's Welcome,
+/// which the client then failed on when the replacement mission welcomed it).
+#[test]
+fn a_committed_transition_refuses_late_admission() {
+    let (context, _events) = dispatch_test_context();
+    let id = robin_engine::multiplayer::SnapshotTransitionId {
+        session_id: context.session_id,
+        sequence: 1,
+    };
     {
         let mut peers = context.peers.lock();
         peers.transitions.begin(PendingSnapshotTransition {
@@ -3459,7 +3461,6 @@ fn peer_budget_is_released_with_its_seat() {
     assert!(
         error.to_string().contains("changing missions"),
         "unexpected refusal: {error}"
->>>>>>> 36d5d92 (fix(multiplayer): refuse seats into a mission that committed its exit)
     );
 }
 
