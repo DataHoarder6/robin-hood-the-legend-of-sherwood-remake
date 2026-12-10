@@ -264,6 +264,31 @@ impl HeadlessMission {
         super::frame_perf::record(super::frame_perf::Phase::Simulation, simulation_start);
         self.runtime.drain_host_rpc(&mut frame);
         self.drain_headless_modals(&mut frame, args.config.cli.replay_upgrade_capture);
+        // Cross the sound boundary exactly as the graphical driver does in
+        // `finish_interactive_audio`: after the tick and the post-tick
+        // RPC/modal drains, before PostInitialize, resolve the pending
+        // speech FIFO through the timing catalog (mixer resolutions are
+        // deliberately discarded) and queue it for the next frame's
+        // admission. Playback owns its recorded boundaries, so nothing is
+        // queued while playing back; the replay-upgrade capture
+        // reconstruction above is untouched. An empty FIFO resolves to no
+        // boundary, matching `tick_audio`.
+        let boundary = {
+            let playing_back = self.runtime.timeline.replay().playback().is_some();
+            let view = self.runtime.world.ingress();
+            super::tick::resolve_audio_boundary(
+                &view.manager.engine,
+                view.assets,
+                Vec::new(),
+                playing_back,
+            )
+        };
+        if let Some(boundary) = boundary {
+            self.runtime
+                .timeline
+                .lifecycle_mut()
+                .queue_sound_boundary(boundary);
+        }
         if let (Some(capture), Some((ordinal, before, after, sound_boundary))) =
             (capture.as_mut(), captured_boundary)
         {
@@ -288,6 +313,10 @@ impl HeadlessMission {
             .timeline
             .lifecycle_mut()
             .trace(FrameContractStage::ModalDrain);
+        self.runtime
+            .timeline
+            .lifecycle_mut()
+            .trace(FrameContractStage::Audio);
 
         // Original ordering differs here: graphical crosses this boundary
         // after presentation, but headless must do so before frame-zero
@@ -920,6 +949,224 @@ mod tests {
                 .map(|commands| commands.len()),
             Some(1)
         );
+    }
+
+    /// Build a playerless-host headless mission whose engine can produce the
+    /// one catalogued exclamation the twin test drives (group
+    /// `0x5742_000e`, 25 frames), mirroring the speech fixture in
+    /// `multiplayer::tests::late_speech_command_resolves_at_previously_silent_boundary`.
+    fn headless_speech_mission(host: Host) -> (HeadlessMission, robin_engine::element::EntityId) {
+        use robin_engine::engine::{SpeechTimingCatalog, SpeechTimingGroup, SpeechTimingVariant};
+
+        let (mut engine, mut assets) = robin_engine::test_support::fresh_engine_sized(640.0, 480.0);
+        let pc = crate::host::test_support::add_pc_with_status(
+            &mut engine,
+            10.0,
+            10.0,
+            robin_engine::element::Posture::Upright,
+            true,
+            100,
+        );
+        Arc::make_mut(&mut assets.profile_manager).characters =
+            vec![robin_engine::profiles::CharacterProfile {
+                exclamation_id: 0x5742_0000,
+                ..Default::default()
+            }];
+        assets
+            .audio
+            .publish_timing(
+                Default::default(),
+                Arc::new(SpeechTimingCatalog {
+                    groups: [(
+                        0x5742_000e,
+                        SpeechTimingGroup {
+                            gaps: 0,
+                            variants: vec![SpeechTimingVariant {
+                                sample_identity: "fixture.wav".into(),
+                                duration_frames: Some(25),
+                            }],
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                }),
+                Default::default(),
+            )
+            .expect("publish fixture speech timing");
+        let assets = Arc::new(assets);
+        let manager = EngineManager::new(engine);
+        let timeline = TimelineRuntime::new(
+            ReplayAndRollback {
+                recording_control: Arc::<crate::replay_service::ReplayService>::default()
+                    .recording(),
+                recorder: None,
+                player: None,
+                rollback_checker: None,
+                rewind_buffer: RewindBuffer::new(),
+                start_paused: false,
+            },
+            FrameContract::Headless,
+            false,
+            true,
+        );
+        let control = MissionControl::new(
+            false,
+            manager.engine.weather().night_color,
+            manager.engine.weather().ambiance,
+        );
+        let runtime = MissionRuntime::new(
+            crate::http_server::SessionIngress::detached_for_test(),
+            MissionWorld::new(
+                host,
+                Game::default(),
+                manager,
+                Arc::clone(&assets),
+                DevState::default(),
+            ),
+            timeline,
+            control,
+            None,
+        );
+        (
+            HeadlessMission {
+                runtime,
+                policy: HeadlessPolicy {
+                    auto_dismiss_modals: true,
+                    exit_when_replay_finishes: false,
+                },
+                modals: SessionModalScheduler::default(),
+                scenario: None,
+            },
+            pc,
+        )
+    }
+
+    /// Twin test for the headless live sound boundary: the same
+    /// speech-producing scenario driven (A) through the true-headless live
+    /// loop and (B) through a manual graphical-style loop that queues the
+    /// deterministic boundary post-tick exactly as `finish_interactive_audio`
+    /// does (mixer resolutions discarded, catalog resolution of the pending
+    /// FIFO, queued only when a boundary exists). Per-frame `state_hash` and
+    /// `pending_exclamations` drain must match for 120 frames, including the
+    /// `HeroSpeak` frame, its boundary consumption on the next frame, and its
+    /// 25-frame playing window.
+    #[test]
+    fn headless_live_sound_boundary_matches_graphical_queueing_over_120_frames() {
+        const SPEECH_FRAME: u32 = 5;
+        const FRAMES: u32 = 120;
+
+        // The live twin's channel ends stay alive in this scope (as in
+        // `due_network_commands_are_applied_after_the_headless_checkpoint`);
+        // dropping the outgoing receiver closes the session channel.
+        let (channels, incoming, _outgoing, _frame_cursor, _initial_snapshot) = NetChannels::new();
+        let mut live_host = Host::scratch(640.0, 480.0);
+        live_host.transport = crate::host::HostTransport::test_session(channels, PlayerId::HOST);
+        let (mut live, live_pc) = headless_speech_mission(live_host);
+        let (mut graphical, graphical_pc) = headless_speech_mission(Host::scratch(640.0, 480.0));
+        let request = crate::main_entry::MissionRequest::default();
+        let mut saw_pending = false;
+        let mut saw_playing = false;
+
+        for frame in 0..FRAMES {
+            // Twin A: true-headless live loop (HeroSpeak arrives as a due
+            // network input on its target frame).
+            if frame == SPEECH_FRAME {
+                incoming
+                    .send(NetEvent::Input {
+                        server_frame: frame,
+                        origin_frame: frame,
+                        target_frame: frame,
+                        input: PlayerInput::host(PlayerCommand::HeroSpeak {
+                            pc_id: live_pc,
+                            expression: 14,
+                        }),
+                    })
+                    .expect("queue speech input");
+            }
+            live.run_frame(&request)
+                .unwrap_or_else(|error| panic!("headless live frame {frame}: {error:?}"));
+
+            // Twin B: manual graphical-style loop.
+            {
+                let mut mission_frame = graphical.runtime.begin_frame(0);
+                if frame == SPEECH_FRAME {
+                    mission_frame
+                        .stage_commands()
+                        .commands
+                        .push(PlayerInput::host(PlayerCommand::HeroSpeak {
+                            pc_id: graphical_pc,
+                            expression: 14,
+                        }));
+                }
+                graphical.runtime.run_tick(
+                    super::super::runtime::TickPolicy {
+                        skip_tick: false,
+                        paused: false,
+                    },
+                    &mut mission_frame,
+                );
+                let boundary = {
+                    let playing_back = graphical.runtime.timeline.replay().playback().is_some();
+                    let view = graphical.runtime.world.ingress();
+                    super::super::tick::resolve_audio_boundary(
+                        &view.manager.engine,
+                        view.assets,
+                        Vec::new(),
+                        playing_back,
+                    )
+                };
+                if let Some(boundary) = boundary {
+                    graphical
+                        .runtime
+                        .timeline
+                        .lifecycle_mut()
+                        .queue_sound_boundary(boundary);
+                }
+                graphical.runtime.run_post_initialize(&mut mission_frame);
+                graphical.commit_simulation_history(&mut mission_frame, true);
+                graphical.finish_frame_recording(&mut mission_frame);
+            }
+
+            let live_engine = &live.runtime.world.view().manager.engine;
+            let graphical_engine = &graphical.runtime.world.view().manager.engine;
+            saw_pending |= !live_engine.sound_sim().pending_exclamations.is_empty();
+            saw_playing |= !live_engine.sound_sim().playing_exclamations.is_empty();
+            assert_eq!(
+                robin_engine::replay::state_hash(live_engine),
+                robin_engine::replay::state_hash(graphical_engine),
+                "headless-live and graphical boundary queueing diverged at frame {frame}"
+            );
+            assert_eq!(
+                live_engine.sound_sim().pending_exclamations.len(),
+                graphical_engine.sound_sim().pending_exclamations.len(),
+                "pending exclamations drained differently at frame {frame}"
+            );
+            assert_eq!(
+                live_engine.sound_sim().playing_exclamations.len(),
+                graphical_engine.sound_sim().playing_exclamations.len(),
+                "playing exclamations diverged at frame {frame}"
+            );
+        }
+
+        assert!(
+            saw_pending,
+            "the scenario must produce a pending exclamation"
+        );
+        assert!(
+            saw_playing,
+            "the queued boundary must move the exclamation into playing"
+        );
+        for mission in [&live, &graphical] {
+            let engine = &mission.runtime.world.view().manager.engine;
+            assert!(
+                engine.sound_sim().pending_exclamations.is_empty(),
+                "pending exclamations must drain identically to empty"
+            );
+            assert!(
+                engine.sound_sim().playing_exclamations.is_empty(),
+                "the 25-frame exclamation must finish within {FRAMES} frames"
+            );
+        }
     }
 
     #[test]
