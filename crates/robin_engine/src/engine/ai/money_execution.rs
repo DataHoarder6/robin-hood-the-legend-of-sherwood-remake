@@ -732,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn sorting_keys_survive_native_rollback_but_not_persisted_saves_or_hashes() {
+    fn sorting_keys_survive_native_rollback_and_hashes_but_not_persisted_saves() {
         use robin_util::state_hash::StateHash;
         use std::hash::Hasher;
         let mut human = crate::element::HumanData::default();
@@ -743,7 +743,10 @@ mod tests {
         human.sorting_distance = 160_000.0;
         let mut after = std::collections::hash_map::DefaultHasher::new();
         human.state_hash(&mut after);
-        assert_eq!(before.finish(), after.finish());
+        // `#[state_hash(include)]` with `#[serde(skip)]` (element.rs):
+        // the key is hashed and survives bitcode rollback, but a
+        // persisted JSON save drops it.
+        assert_ne!(before.finish(), after.finish());
         assert_eq!(human.clone().sorting_distance, 160_000.0);
         assert_eq!(serde_json::to_string(&human).unwrap(), json);
         assert_ne!(bitcode::encode(&human), binary);
