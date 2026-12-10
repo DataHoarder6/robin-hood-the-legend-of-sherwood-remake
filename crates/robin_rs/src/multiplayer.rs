@@ -224,7 +224,16 @@ mod tests {
         let (server_in_tx, server_in_rx) = event_channel();
         let (server_out_tx, server_out_rx) = channel::<NetOutbound>();
         let server_cursor = new_frame_cursor();
-        let server_snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        // A peer readies only for a frame the host sent it: seed the cached
+        // frame-0 snapshot the handshake offers the joining client, or its
+        // ReadyToSim is refused and its input is dropped.
+        let server_snapshot = std::sync::Arc::new(std::sync::Mutex::new(Some(
+            robin_engine::multiplayer::InitialSnapshotData {
+                frame: 0,
+                state_hash: 0,
+                engine_bytes: vec![1, 2, 3],
+            },
+        )));
         let expected_config = robin_engine::engine::SimConfig {
             amount_of_speaking: 9,
             ..Default::default()
