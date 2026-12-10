@@ -92,6 +92,18 @@ impl Engine {
             .test_set_mission_flags(quit_won, quit_lost, mission_won);
     }
 
+    /// Set one seat's coop-assigned character, growing the seat list as the
+    /// production assignment does. Diagnostics tests pin the owning-seat
+    /// attribution the game itself derives from this field.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn test_set_seat_assignment(&mut self, seat: usize, assigned: Option<EntityId>) {
+        let index = self.inner.ensure_seat(crate::player_command::PlayerId(
+            u8::try_from(seat).expect("test seat fits PlayerId"),
+        ));
+        self.inner.players.seats[index].assigned_character = assigned;
+    }
+
     #[cfg(feature = "test-helpers")]
     #[doc(hidden)]
     pub fn test_set_frame_counter(&mut self, frame: u32) {

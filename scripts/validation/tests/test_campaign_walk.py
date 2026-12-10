@@ -2097,6 +2097,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
             "deployment": {
                 "mission_idx": 22,
                 "committed": False,
+                "control": "Shared",
                 "beam_mes": 3,
                 "required_characters": [0],
                 "required_actions": ["Tie"],
@@ -2141,6 +2142,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
             "deployment": {
                 "mission_idx": 22,
                 "committed": True,
+                "control": "Shared",
                 "beam_mes": 2,
                 "required_characters": [0],
                 "required_actions": ["Tie"],
@@ -2176,6 +2178,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
             "deployment": {
                 "mission_idx": 22,
                 "committed": False,
+                "control": "Shared",
                 "beam_mes": 2,
                 "required_characters": [9],
                 "required_actions": [],
@@ -2194,6 +2197,391 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         names = [call.args[0] for call in run.events.event.call_args_list]
         self.assertIn("hq_team_requirement_unavailable", names)
 
+    def test_hq_team_composition_prefers_host_owned_satisfier_over_peer_owned(self):
+        """A peer-owned satisfier is never selected by the host's composition.
+
+        H40 mission 22: the team was composed [51, 20, 66, 86, 95] and PC 66
+        was seat 1's coop-assigned PC. The host's `SelectPc` for it is
+        rejected by ``coop_can_select`` under Assigned control, so it never
+        walked into the deployment zone and `StartMission` never enabled —
+        but the walk hung a full deadline instead of naming the gap. The
+        host must pick the next host-owned satisfier for the requirement.
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {
+                "mission_idx": 22,
+                "committed": False,
+                "beam_mes": 2,
+                "control": "Assigned",
+                "required_characters": [],
+                "required_actions": ["Tie"],
+                "team_requirements_met": False,
+                "candidates": [
+                    {"pc_id": 66, "profile_index": 3, "selected": False,
+                     "owning_seat": 1, "satisfies": ["action:Tie"]},
+                    {"pc_id": 70, "profile_index": 5, "selected": False,
+                     "owning_seat": 0, "satisfies": ["action:Tie"]},
+                    {"pc_id": 71, "profile_index": 6, "selected": False,
+                     "owning_seat": 0, "satisfies": []},
+                ],
+            },
+        }})
+        posts = []
+        run.post = mock.Mock(
+            side_effect=lambda peer, name, path, body, description:
+            posts.append((name, path, body)) or {"ok": True})
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        run.compose_hq_mission_team(host, 22)
+
+        # The host selects the host-owned satisfier (70), not the peer's (66),
+        # then fills the quota with the next host-owned man.
+        self.assertEqual(posts, [
+            ("hq_unselect", "/command", "UnselectAllPcs"),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": {"Pc": 70}, "append": True}}),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": {"Pc": 71}, "append": True}}),
+        ])
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_deployment_surface", names)
+        self.assertNotIn("hq_team_requirement_unavailable", names)
+
+    def test_hq_team_composition_fails_loudly_when_only_a_peer_owns_the_satisfier(self):
+        """A requirement only a peer-owned PC can satisfy fails before deploy.
+
+        Under Assigned control the host cannot select another seat's PC
+        and the peer's own selection never walks it into the host's zone,
+        so no driver-side select can ever admit it. The composition must
+        record a named event and raise before committing — never silently
+        hang on StartMission.
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {
+                "mission_idx": 22,
+                "committed": False,
+                "beam_mes": 2,
+                "control": "Assigned",
+                "required_characters": [],
+                "required_actions": ["Tie"],
+                "team_requirements_met": False,
+                "candidates": [
+                    {"pc_id": 66, "profile_index": 3, "selected": False,
+                     "owning_seat": 1, "satisfies": ["action:Tie"]},
+                    {"pc_id": 70, "profile_index": 5, "selected": False,
+                     "owning_seat": 0, "satisfies": []},
+                ],
+            },
+        }})
+        run.post = mock.Mock(return_value={"ok": True})
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        with self.assertRaisesRegex(suite.ScenarioDeadline, "peer-owned"):
+            run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_deployment_surface", names)
+        self.assertIn("hq_team_requirement_peer_owned_only", names)
+        detail = next(
+            call.kwargs for call in run.events.event.call_args_list
+            if call.args[0] == "hq_team_requirement_peer_owned_only")
+        self.assertEqual(detail["requirement"], "action=Tie")
+        self.assertEqual(detail["owning_seat"], 1)
+        run.post.assert_not_called()
+
+    def test_hq_team_composition_under_exclusive_fails_loudly_for_a_peer_owned_satisfier(self):
+        """Exclusive cannot prove a peer-owned required PC unheld.
+
+        `coop_can_select` under Exclusive admits any PC no other active
+        seat currently holds — but the published `selected` flag follows
+        the host seat only, and `initialize_coop_party` seeds each peer
+        seat's selection with its assigned PC from party construction.
+        The host therefore cannot prove a peer-owned PC selectable: its
+        `SelectPc` may be rejected and the walk would hang. The
+        composition must name the gap and fail before posting, exactly
+        as under Assigned — never silently staff around it.
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {
+                "mission_idx": 22,
+                "committed": False,
+                "beam_mes": 2,
+                "control": "Exclusive",
+                "required_characters": [],
+                "required_actions": ["Tie"],
+                "team_requirements_met": False,
+                "candidates": [
+                    {"pc_id": 66, "profile_index": 3, "selected": False,
+                     "owning_seat": 1, "satisfies": ["action:Tie"]},
+                    {"pc_id": 70, "profile_index": 5, "selected": False,
+                     "owning_seat": 0, "satisfies": []},
+                ],
+            },
+        }})
+        run.post = mock.Mock(return_value={"ok": True})
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        with self.assertRaisesRegex(suite.ScenarioDeadline, "peer-owned"):
+            run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_team_requirement_peer_owned_only", names)
+        detail = next(
+            call.kwargs for call in run.events.event.call_args_list
+            if call.args[0] == "hq_team_requirement_peer_owned_only")
+        self.assertEqual(detail["requirement"], "action=Tie")
+        self.assertEqual(detail["owning_seat"], 1)
+        run.post.assert_not_called()
+
+    def test_hq_team_composition_under_exclusive_selects_an_unheld_pc(self):
+        """Exclusive admits an unowned PC: no seat holds it, so it is proven.
+
+        `owning_seat` null means no seat's `assigned_character` names the
+        PC; under Exclusive `coop_can_select` rejects only a PC another
+        active seat currently selects, and an unowned PC is in no seat's
+        initial selection. The host select is therefore provable and the
+        composition selects it normally — while a peer-owned satisfier
+        alongside it would still fail loudly (above).
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {
+                "mission_idx": 22,
+                "committed": False,
+                "beam_mes": 2,
+                "control": "Exclusive",
+                "required_characters": [],
+                "required_actions": ["Tie"],
+                "team_requirements_met": False,
+                "candidates": [
+                    {"pc_id": 66, "profile_index": 3, "selected": False,
+                     "owning_seat": None, "satisfies": ["action:Tie"]},
+                    {"pc_id": 70, "profile_index": 5, "selected": False,
+                     "owning_seat": 0, "satisfies": []},
+                ],
+            },
+        }})
+        posts = []
+        run.post = mock.Mock(
+            side_effect=lambda peer, name, path, body, description:
+            posts.append((name, path, body)) or {"ok": True})
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        run.compose_hq_mission_team(host, 22)
+
+        self.assertEqual(posts, [
+            ("hq_unselect", "/command", "UnselectAllPcs"),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": {"Pc": 66}, "append": True}}),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": {"Pc": 70}, "append": True}}),
+        ])
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertNotIn("hq_team_requirement_peer_owned_only", names)
+        self.assertNotIn("hq_team_requirement_unavailable", names)
+
+    def test_hq_team_composition_without_control_fields_fails_before_posting(self):
+        """An older binary publishing no `control` fails loudly, never staffs.
+
+        Absent `control` (or an unknown one) proves nothing about which
+        PCs the host may select; staffing blind is exactly the H40 stall,
+        where the host's `SelectPc` for a peer-owned PC is rejected and
+        StartMission never enables. The composition records a named event
+        and raises before any post instead.
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {
+                "mission_idx": 22,
+                "committed": False,
+                "beam_mes": 2,
+                "required_characters": [],
+                "required_actions": ["Tie"],
+                "team_requirements_met": False,
+                "candidates": [
+                    {"pc_id": 66, "profile_index": 3, "selected": False,
+                     "satisfies": ["action:Tie"]},
+                    {"pc_id": 70, "profile_index": 5, "selected": False,
+                     "satisfies": []},
+                ],
+            },
+        }})
+        run.post = mock.Mock(return_value={"ok": True})
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        with self.assertRaisesRegex(suite.ScenarioDeadline, "no known"):
+            run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_deployment_control_unknown", names)
+        run.post.assert_not_called()
+
+    def test_hq_team_composition_with_unknown_control_fails_before_posting(self):
+        """An unrecognised `control` string is an absent one: fail loudly."""
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {
+                "mission_idx": 22,
+                "committed": False,
+                "control": "Banana",
+                "beam_mes": 2,
+                "required_characters": [],
+                "required_actions": ["Tie"],
+                "team_requirements_met": False,
+                "candidates": [
+                    {"pc_id": 66, "profile_index": 3, "selected": False,
+                     "owning_seat": 0, "satisfies": ["action:Tie"]},
+                ],
+            },
+        }})
+        run.post = mock.Mock(return_value={"ok": True})
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        with self.assertRaisesRegex(suite.ScenarioDeadline, "no known"):
+            run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_deployment_control_unknown", names)
+        run.post.assert_not_called()
+
+    def test_hq_team_composition_under_assigned_without_owning_seat_fails_before_posting(self):
+        """Assigned with an unproven owner fails loudly, never staffs blind.
+
+        A candidate publishing no well-typed `owning_seat` (absent, null,
+        bool, or non-int) cannot be proven host-selectable; under Assigned
+        `coop_can_select` admits only the seat's `assigned_character`, so
+        selecting it blind reintroduces the H40 stall. The composition
+        records a named event and raises before any post.
+        """
+        for owner in (None, True, "0"):
+            with self.subTest(owning_seat=owner):
+                run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+                host = types.SimpleNamespace(seat=0, name="host")
+                candidate = {"pc_id": 66, "profile_index": 3,
+                             "selected": False, "satisfies": ["action:Tie"]}
+                if owner is not None:
+                    candidate["owning_seat"] = owner
+                run.answer = mock.Mock(return_value={"sherwood_hud": {
+                    "deployment": {
+                        "mission_idx": 22,
+                        "committed": False,
+                        "control": "Assigned",
+                        "beam_mes": 2,
+                        "required_characters": [],
+                        "required_actions": ["Tie"],
+                        "team_requirements_met": False,
+                        "candidates": [candidate],
+                    },
+                }})
+                run.post = mock.Mock(return_value={"ok": True})
+                run.events = types.SimpleNamespace(event=mock.Mock())
+
+                with self.assertRaisesRegex(
+                        suite.ScenarioDeadline, "no well-typed owning_seat"):
+                    run.compose_hq_mission_team(host, 22)
+
+                names = [call.args[0]
+                         for call in run.events.event.call_args_list]
+                self.assertIn("hq_deployment_owning_seat_unproven", names)
+                run.post.assert_not_called()
+
+    def test_hq_team_composition_unowned_satisfier_is_selectable_not_peer_owned(self):
+        """An `owning_seat` of null is unowned, never labelled peer-owned.
+
+        Diagnostics publishes `owning_seat: null` for a PC no seat owns;
+        that PC is not any peer's. Under Exclusive it is in no seat's
+        initial selection, so `coop_can_select` admits it and the host
+        select is provable — the composition staffs it and records no
+        blocked-requirement event at all. (Under Assigned a null owner
+        instead fails the well-typed gate above, before any select.)
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {
+                "mission_idx": 22,
+                "committed": False,
+                "control": "Exclusive",
+                "beam_mes": 2,
+                "required_characters": [],
+                "required_actions": ["Tie"],
+                "team_requirements_met": False,
+                "candidates": [
+                    {"pc_id": 66, "profile_index": 3, "selected": False,
+                     "owning_seat": None, "satisfies": ["action:Tie"]},
+                    {"pc_id": 67, "profile_index": 4, "selected": False,
+                     "owning_seat": 1, "satisfies": ["action:Tie"]},
+                ],
+            },
+        }})
+        posts = []
+        run.post = mock.Mock(
+            side_effect=lambda peer, name, path, body, description:
+            posts.append((name, path, body)) or {"ok": True})
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        run.compose_hq_mission_team(host, 22)
+
+        # The unowned satisfier (66) is selected; the peer-owned one (67)
+        # is never touched and never named a blocked requirement.
+        self.assertEqual(posts, [
+            ("hq_unselect", "/command", "UnselectAllPcs"),
+            ("hq_select", "/command", {"SelectPc": {"pc_id": {"Pc": 66}, "append": True}}),
+        ])
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertNotIn("hq_team_requirement_peer_owned_only", names)
+        self.assertNotIn("hq_team_requirement_unowned_only", names)
+
+    def test_hq_team_composition_blocked_requirement_labels_first_blocked_pc(self):
+        """The only-satisfier event labels by the first blocked PC's owner.
+
+        When every satisfier is non-selectable the failure names the
+        first blocked PC in roster order: `peer_owned` when it belongs
+        to another seat, `unowned` when `owning_seat` is null — either
+        way the composition raises before posting, and an unowned PC is
+        never mislabelled as a peer's.
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        run.answer = mock.Mock(return_value={"sherwood_hud": {
+            "deployment": {
+                "mission_idx": 22,
+                "committed": False,
+                "control": "Exclusive",
+                "beam_mes": 2,
+                "required_characters": [],
+                "required_actions": ["Tie"],
+                "team_requirements_met": False,
+                "candidates": [
+                    {"pc_id": 66, "profile_index": 3, "selected": False,
+                     "owning_seat": 1, "satisfies": ["action:Tie"]},
+                    {"pc_id": 67, "profile_index": 4, "selected": False,
+                     "owning_seat": 1, "satisfies": ["action:Tie"]},
+                ],
+            },
+        }})
+        run.post = mock.Mock(return_value={"ok": True})
+        run.events = types.SimpleNamespace(event=mock.Mock())
+
+        with self.assertRaisesRegex(suite.ScenarioDeadline, "peer-owned"):
+            run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_team_requirement_peer_owned_only", names)
+        self.assertNotIn("hq_team_requirement_unowned_only", names)
+        detail = next(
+            call.kwargs for call in run.events.event.call_args_list
+            if call.args[0] == "hq_team_requirement_peer_owned_only")
+        self.assertEqual(detail["requirement"], "action=Tie")
+        self.assertEqual(detail["owning_seat"], 1)
+        self.assertEqual(detail["pc_ids"], [66, 67])
+        run.post.assert_not_called()
+
     def test_hq_team_composition_drops_a_candidate_without_a_numeric_pc_id(self):
         """A non-numeric `pc_id` is dropped loudly, never silently staffed.
 
@@ -2208,6 +2596,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
             "deployment": {
                 "mission_idx": 22,
                 "committed": False,
+                "control": "Shared",
                 "beam_mes": 2,
                 "required_characters": [0],
                 "required_actions": [],

@@ -2594,11 +2594,38 @@ class ScenarioRun:
         from `/host-debug`; the selection is the same replicated player
         command the portrait bar sends, and the deployment message that walks
         the men into the zone is posted right after the commit.
+
+        Only host-controllable PCs can ever arrive: the msg-1000 walk reads
+        the host seat's selection (`seats[0]`), and under Assigned control
+        the host's `SelectPc` for a PC assigned to another seat is rejected
+        by `coop_can_select`. Under Exclusive control a PC is selectable
+        unless another active seat currently holds it — and a peer seat
+        holds its `assigned_character` from co-op party construction
+        (`initialize_coop_party` seeds each seat's selection with its
+        assigned PC), while the published `selected` flag follows the
+        host seat only. A peer-owned required PC under Exclusive is
+        therefore unprovable: the host's select may be rejected, so it
+        fails loudly here exactly as under Assigned instead of hanging
+        on StartMission. A requirement only a PC the host cannot select
+        can satisfy is uncomposable by any driver-side select — record
+        it and fail before deploying instead of hanging (H40 mission
+        22: PC 66 was seat 1's coop-assigned PC). The published surface
+        is the driver's only proof of selectability: an absent or
+        unknown `control` (an older or partial payload), or — under
+        Assigned — a candidate with no well-typed `owning_seat`, fails
+        loudly before any post rather than silently staffing as Shared
+        and reintroducing the H40 hang. Shared is the only control
+        that restricts nothing.
         """
         surface = self.hq_surface(host, "HQ team composition")
         deployment = surface.get("deployment") if isinstance(surface, dict) else None
         if not isinstance(deployment, dict) or deployment.get("mission_idx") != index:
             return
+        # Log the full deployment surface at compose time: the admitted
+        # team and each candidate's owning seat are exactly what a stalled
+        # walk would otherwise have to reconstruct from logs.
+        self.events.event("hq_deployment_surface", peer=host.name,
+                          mission_idx=index, deployment=deployment)
         # The candidates are published with a bare numeric `pc_id` (the
         # entity-table index a `SelectPc` command echoes back as
         # `{"Pc": N}`); a candidate without one cannot be selected, so
@@ -2611,6 +2638,58 @@ class ScenarioRun:
             else:
                 self.events.event("hq_candidate_without_pc_id", peer=host.name,
                                   mission_idx=index, candidate=candidate)
+        control = deployment.get("control")
+        host_seat = host.seat if isinstance(getattr(host, "seat", None), int) \
+            and not isinstance(getattr(host, "seat", None), bool) else 0
+        known_controls = ("Shared", "Exclusive", "Assigned")
+        if control not in known_controls:
+            self.events.event(
+                "hq_deployment_control_unknown", peer=host.name,
+                mission_idx=index, control=control)
+            raise ScenarioDeadline(
+                f"{host.name}: mission {index} deployment publishes no known "
+                f"coop control ({control!r}); the host cannot prove which "
+                f"PCs it may select, so composing blind would reintroduce "
+                f"the H40 stall — failing before any select is posted")
+        if control == "Assigned":
+            for candidate in candidates:
+                owner = candidate.get("owning_seat")
+                if not isinstance(owner, int) or isinstance(owner, bool):
+                    self.events.event(
+                        "hq_deployment_owning_seat_unproven",
+                        peer=host.name, mission_idx=index,
+                        pc_id=candidate["pc_id"], owning_seat=owner)
+                    raise ScenarioDeadline(
+                        f"{host.name}: mission {index} candidate PC "
+                        f"{candidate['pc_id']} publishes no well-typed "
+                        f"owning_seat ({owner!r}) under Assigned control; "
+                        f"the host cannot prove it may select that PC, so "
+                        f"composing blind would reintroduce the H40 stall "
+                        f"— failing before any select is posted")
+
+        def selectable(candidate):
+            """Whether the host seat can select this candidate right now.
+
+            Mirrors `coop_can_select`: Shared admits every PC; Assigned
+            admits only the seat's `assigned_character` (proven above);
+            Exclusive admits a PC unless another active seat currently
+            holds it. The published `selected` flag follows the host
+            seat only, so it cannot prove a peer seat unheld — and
+            `initialize_coop_party` seeds every peer seat's selection
+            with its assigned PC. A peer-owned PC under Exclusive is
+            therefore treated as not host-selectable: if it is the only
+            satisfier of a requirement the composition fails loudly
+            (see the requirement loop), and it is never quota filler.
+            """
+            if control == "Shared":
+                return True
+            owner = candidate.get("owning_seat")
+            if not isinstance(owner, int) or isinstance(owner, bool):
+                # Exclusive (Assigned was proven well-typed above): an
+                # unowned PC is held by no seat, so Exclusive admits it.
+                return control == "Exclusive"
+            return owner == host_seat
+
         required = [f"character={profile}"
                     for profile in deployment.get("required_characters") or []]
         required += [f"action={action}"
@@ -2625,12 +2704,45 @@ class ScenarioRun:
                 continue
             for candidate in candidates:
                 if key in (candidate.get("satisfies") or []) \
-                        and candidate["pc_id"] not in chosen_set:
+                        and candidate["pc_id"] not in chosen_set \
+                        and selectable(candidate):
                     chosen.append(candidate["pc_id"])
                     chosen_set.add(candidate["pc_id"])
                     covered.update(candidate.get("satisfies") or [])
                     break
             else:
+                # No host-selectable satisfier. If a PC the host cannot
+                # select does satisfy it, no driver-side select can admit
+                # that PC: under Assigned the host's select is rejected;
+                # under Exclusive a peer-owned PC is held by its seat
+                # from party construction (the host-seat `selected` flag
+                # cannot prove it unheld); and the peer's selection never
+                # reaches the host-seat walk. Name it and fail before
+                # deploying rather than hanging. The event and message
+                # distinguish a peer-owned satisfier from one no seat
+                # owns, so an `owning_seat` of null is never mislabelled.
+                blocked = [candidate for candidate in candidates
+                           if key in (candidate.get("satisfies") or [])
+                           and not selectable(candidate)]
+                if control in ("Assigned", "Exclusive") and blocked:
+                    owner = blocked[0].get("owning_seat")
+                    labelled = "peer_owned" if isinstance(owner, int) \
+                        and not isinstance(owner, bool) else "unowned"
+                    labelled_text = "peer-owned" if labelled == "peer_owned" \
+                        else "unowned"
+                    self.events.event(
+                        f"hq_team_requirement_{labelled}_only",
+                        peer=host.name, mission_idx=index,
+                        requirement=requirement, owning_seat=owner,
+                        pc_ids=[candidate["pc_id"] for candidate in blocked])
+                    raise ScenarioDeadline(
+                        f"{host.name}: mission {index} requirement {requirement} is "
+                        f"only satisfiable by {labelled_text} PC(s) "
+                        f"{[candidate['pc_id'] for candidate in blocked]} "
+                        f"(owning seat {owner}) under {control} control; the host "
+                        f"cannot select them and the deployment walk reads only "
+                        f"the host seat's selection, so StartMission could "
+                        f"never enable")
                 self.events.event("hq_team_requirement_unavailable", peer=host.name,
                                   mission_idx=index, requirement=requirement)
         quota = deployment.get("beam_mes")
@@ -2638,7 +2750,7 @@ class ScenarioRun:
         for candidate in candidates:
             if len(chosen) >= quota:
                 break
-            if candidate["pc_id"] not in chosen_set:
+            if candidate["pc_id"] not in chosen_set and selectable(candidate):
                 chosen.append(candidate["pc_id"])
                 chosen_set.add(candidate["pc_id"])
         if not chosen:
@@ -2686,6 +2798,11 @@ class ScenarioRun:
                 "hq_start_readiness_dismissed")
             time.sleep(0.1)
         else:
+            # Log the final HUD surface on the readiness deadline: the
+            # admitted team and the gate state are what distinguish a
+            # peer-owned satisfier (H40 mission 22) from a slow walk.
+            self.events.event("hq_start_readiness_surface", peer=host.name,
+                              mission_idx=index, surface=surface)
             raise ScenarioDeadline(
                 f"{host.name}: StartMission never became enabled at the HQ")
         rect = surface.get("start_mission") if isinstance(surface, dict) else None

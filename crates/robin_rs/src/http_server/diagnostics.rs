@@ -231,6 +231,16 @@ fn sherwood_deployment(
         .get(mission_idx)?
         .profile(&assets.profile_manager);
     let selected = engine.hero_selection(local_seat);
+    // The seat whose coop assignment owns each PC — the same attribution
+    // `initialize_coop_party` stamps into `SeatState::assigned_character`
+    // and `coop_can_select` enforces. `None` for a PC no seat owns; a
+    // driver must never guess a seat from a pc_id range.
+    let owning_seat = |id: robin_engine::element::EntityId| {
+        engine
+            .seats()
+            .iter()
+            .position(|seat| seat.assigned_character == Some(id))
+    };
 
     let candidates: Vec<serde_json::Value> = engine
         .pc_ids()
@@ -263,6 +273,7 @@ fn sherwood_deployment(
                 "campaign_character": campaign_character,
                 "profile_index": profile_idx.map(|idx| idx.0),
                 "selected": selected.contains(&id),
+                "owning_seat": owning_seat(id),
                 "satisfies": satisfies,
             }))
         })
@@ -271,6 +282,8 @@ fn sherwood_deployment(
     Some(serde_json::json!({
         "mission_idx": mission_idx,
         "committed": campaign.next_mission_idx.is_some(),
+        "control": format!("{:?}", engine.sim_config().coop.control),
+        "mission_team_indices": campaign.mission_team_indices,
         "beam_mes": profile.number_of_beam_mes,
         "required_characters": profile.required_character_indices,
         "required_actions": profile
@@ -1281,6 +1294,157 @@ mod tests {
         // rather than a second, competing campaign source.
         assert!(state.get("campaign").is_some());
         assert!(state["campaign"].is_null());
+    }
+
+    /// The deployment surface names each candidate's owning seat, the coop
+    /// control, and the script-admitted team — the facts a driver needs to
+    /// compose only from host-controllable PCs.
+    ///
+    /// H40 mission 22: PC 66 was seat 1's coop-assigned PC; the host's
+    /// `SelectPc` is rejected by `coop_can_select` under Assigned control
+    /// and the script's selection view is host-seat only, so the PC never
+    /// arrived and `StartMission` never enabled. The owning seat is derived
+    /// exactly as the game assigns coop PCs: the seat whose
+    /// `assigned_character` is this PC (`initialize_coop_party`), never a
+    /// pc_id range.
+    #[test]
+    fn deployment_publishes_owning_seat_control_and_admitted_team() {
+        use robin_engine::campaign::{Campaign, PcDescription};
+        use robin_engine::coop::{CharacterControl, CoopRules};
+        use robin_engine::element::{ActorPc, ElementData, ElementKind, Entity};
+        use robin_engine::engine::SeatState;
+        use robin_engine::mission::{Mission, MissionStatus};
+        use robin_engine::player_command::PlayerId;
+        use robin_engine::profiles::{CharacterProfileIdx, MissionProfile, MissionType};
+
+        let mut assets = LevelAssets::new();
+        let profiles = std::sync::Arc::make_mut(&mut assets.profile_manager);
+        profiles.missions.clear();
+        profiles.missions.push(MissionProfile {
+            mission_type: MissionType::Hq,
+            ..Default::default()
+        });
+        profiles.missions.push(MissionProfile {
+            mission_type: MissionType::Historical,
+            number_of_beam_mes: 2,
+            required_character_indices: vec![7],
+            ..Default::default()
+        });
+
+        let campaign = Campaign {
+            missions: (0..2)
+                .map(|idx| Mission {
+                    profile_idx: Some(idx),
+                    status: MissionStatus::Available,
+                    ..Mission::new()
+                })
+                .collect(),
+            accessible_mission_indices: vec![1],
+            current_mission_idx: Some(0),
+            next_mission_idx: Some(1),
+            characters: (0..3)
+                .map(|_| PcDescription {
+                    character_profile_idx: Some(CharacterProfileIdx(7)),
+                    instanced: true,
+                    ..Default::default()
+                })
+                .collect(),
+            mission_team_indices: vec![0],
+            ..Default::default()
+        };
+        let sim_config = engine_api::SimConfig {
+            coop: CoopRules {
+                campaign: true,
+                players: 2,
+                control: CharacterControl::Assigned,
+                assignments: [0, 1, 2, 3, 4],
+                ..Default::default()
+            },
+            // Empty LevelAssets registers no mission program, so the engine
+            // must not try to load one (the pattern every other empty-assets
+            // fixture uses).
+            script_enabled: false,
+            ..Default::default()
+        };
+        let mut engine = Engine::new_for_test_with_simulation(
+            800.0,
+            600.0,
+            campaign,
+            &mut assets,
+            0,
+            sim_config,
+        )
+        .expect("construct deployment fixture engine");
+
+        // Three PCs in roster order; seat 0 owns the first, seat 1 the
+        // second (the coop-assigned shape), the third belongs to no seat.
+        // Each PC carries the roster's character profile so the test-entity
+        // backfill claims the seeded campaign descriptions above instead of
+        // extending the roster with profile-0 entries.
+        let mut pc_ids = Vec::new();
+        for _ in 0..3 {
+            let mut element = ElementData::default();
+            element.kind = ElementKind::ActorPc;
+            element.active = true;
+            pc_ids.push(engine.test_add_entity(Entity::Pc(ActorPc {
+                element,
+                actor: Default::default(),
+                human: Default::default(),
+                pc: robin_engine::element::PcData {
+                    profile_index: CharacterProfileIdx(7),
+                    ..Default::default()
+                },
+            })));
+        }
+        let host = engine.test_add_entity(Entity::Pc(ActorPc {
+            element: {
+                let mut element = ElementData::default();
+                element.kind = ElementKind::ActorPc;
+                element.active = true;
+                element
+            },
+            actor: Default::default(),
+            human: Default::default(),
+            pc: robin_engine::element::PcData {
+                profile_index: CharacterProfileIdx(7),
+                ..Default::default()
+            },
+        }));
+        engine.test_set_seat_assignment(0, Some(pc_ids[0]));
+        engine.test_set_seat_assignment(1, Some(pc_ids[1]));
+
+        let deployment = sherwood_deployment(&engine, &assets, PlayerId::HOST)
+            .expect("the fixture sits at the HQ with a committed mission");
+        assert_eq!(deployment["control"], "Assigned");
+        assert_eq!(deployment["mission_team_indices"], serde_json::json!([0]));
+        let by_pc_id = |pc_id: u32| {
+            deployment["candidates"]
+                .as_array()
+                .expect("candidates is an array")
+                .iter()
+                .find(|candidate| candidate["pc_id"] == pc_id)
+                .expect("candidate published")
+        };
+        assert_eq!(
+            by_pc_id(pc_ids[0].index())["owning_seat"],
+            serde_json::json!(0)
+        );
+        assert_eq!(
+            by_pc_id(pc_ids[1].index())["owning_seat"],
+            serde_json::json!(1),
+            "the coop-assigned PC names seat 1, derived from assigned_character"
+        );
+        assert_eq!(
+            by_pc_id(pc_ids[2].index())["owning_seat"],
+            serde_json::Value::Null,
+            "a PC no seat owns it publishes null, never a guessed seat"
+        );
+        assert_eq!(
+            by_pc_id(host.index())["owning_seat"],
+            serde_json::Value::Null
+        );
+        let _ = SeatState::default();
+        debug_assert!(engine.seat(PlayerId(1)).is_some());
     }
 
     #[test]
