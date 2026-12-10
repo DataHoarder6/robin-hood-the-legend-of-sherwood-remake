@@ -129,16 +129,41 @@ mod tests {
             .unwrap();
 
         // Retain a full campaign attempt without trimming history: the probe
-        // must report it as durable campaign progress, not zero.
-        let encoded = storage
-            .read_text(BROWSER_PROFILE_STORE_KEY)
-            .unwrap()
-            .unwrap();
-        let mut document: serde_json::Value = serde_json::from_str(&encoded).unwrap();
-        document["manager"]["profiles"][0]["campaign_history"]["attempts"] =
-            serde_json::json!([{}]);
-        storage
-            .write_text(BROWSER_PROFILE_STORE_KEY, &document.to_string())
+        // must report it as durable campaign progress, not zero. The attempt
+        // is recorded and promoted through the typed campaign API, then saved
+        // through the store so the sealed envelope covers it.
+        let mut profiles = robin_engine::profiles::ProfileManager::new();
+        profiles
+            .missions
+            .push(robin_engine::profiles::MissionProfile {
+                id: 42,
+                mission_name: "Campaign Pilot Mission".into(),
+                ..Default::default()
+            });
+        let mut campaign = robin_engine::campaign::Campaign::default();
+        campaign.missions.push(robin_engine::mission::Mission {
+            profile_idx: Some(0),
+            ..robin_engine::mission::Mission::new()
+        });
+        campaign.current_mission_idx = Some(0);
+        campaign.record_mission_attempt(
+            0,
+            robin_engine::campaign_history::MissionAttemptOutcome::Won,
+            Some(100),
+            Some(1),
+            60,
+            robin_engine::engine::SimConfig::default(),
+            &robin_engine::mission_stat::MissionStat::default(),
+            None,
+        );
+        assert_eq!(
+            manager.profiles[0]
+                .promote_campaign_history(&campaign, &profiles)
+                .unwrap(),
+            1
+        );
+        PlayerProfileStore::for_directory("browser-save")
+            .save(&manager)
             .unwrap();
 
         let probe = crate::campaign_persistence::probe();

@@ -44,6 +44,9 @@ mod browser {
     use super::*;
     use crate::blob_store::{BlobStore as _, BrowserLocalStorage};
     use crate::persistence_input::{BlobLimits, PROFILE_ARCHIVE_BYTES as BYTE_LIMIT};
+    use crate::player_profile_store::{
+        BROWSER_SAVE_DIRECTORY, PROFILE_ARCHIVE_SCHEMA_VERSION, decode_profile_archive,
+    };
     use crate::savegame::autosave_store::{AutosaveManifest, decode_browser_blob};
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
@@ -86,51 +89,34 @@ mod browser {
         if bytes > BYTE_LIMIT {
             return rejected(bytes, "oversize");
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        // One parser owns admission: schema, sha256 seal, shape and active
+        // profile. A successful decode guarantees an active profile exists.
+        let Ok(manager) = decode_profile_archive(&text, BROWSER_SAVE_DIRECTORY) else {
             return rejected(bytes, "corrupt");
         };
-        if value.get("schema_version").and_then(|v| v.as_u64()) != Some(1) {
-            return rejected(bytes, "corrupt");
-        }
-        let manager = value.get("manager");
-        let profiles = manager
-            .and_then(|m| m.get("profiles"))
-            .and_then(|p| p.as_array());
-        let active = manager
-            .and_then(|m| m.get("active_index"))
-            .and_then(|v| v.as_u64())
-            .and_then(|index| profiles.and_then(|p| p.get(index as usize)));
-        let Some(active) = active else {
+        let Some(active) = manager.get_active() else {
             return rejected(bytes, "corrupt");
         };
-        let identity = active.get("name").and_then(|v| v.as_str()).map(digest);
-        // `active` is already the unwrapped `&Value`, so the digest is computed
-        // directly from it. Config digests intentionally cover only settings,
-        // never the player's name or any save data. This path is always taken
-        // for a well-formed archive, so configDigest stays a non-null string.
+        let identity = digest(&active.name);
+        // Config digests intentionally cover only settings, never the
+        // player's name or any save data.
         let mut canonical = String::new();
-        for key in [
-            "difficulty",
-            "graphic_config",
-            "gameplay_config",
-            "sound_config",
-            "multiplayer_config",
+        for field in [
+            serde_json::to_string(&active.difficulty),
+            serde_json::to_string(&active.graphic_config),
+            serde_json::to_string(&active.gameplay_config),
+            serde_json::to_string(&active.sound_config),
+            serde_json::to_string(&active.multiplayer_config),
         ] {
-            if let Some(field) = active.get(key) {
-                canonical.push_str(&field.to_string());
-            }
+            canonical.push_str(&field.expect("typed profile fields serialize"));
         }
         let config = digest(&canonical);
-        let attempts = active
-            .get("campaign_history")
-            .and_then(|history| history.get("attempts"))
-            .and_then(|attempts| attempts.as_array())
-            .map_or(0, Vec::len);
+        let attempts = active.campaign_history.attempts().len();
         json!({
             "present": true,
             "archiveBytes": bytes,
             "byteLimit": BYTE_LIMIT,
-            "schemaVersion": 1,
+            "schemaVersion": PROFILE_ARCHIVE_SCHEMA_VERSION,
             "identityDigest": identity,
             "configDigest": config,
             "attemptCount": attempts,
