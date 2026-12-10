@@ -442,3 +442,79 @@ Tag summary: v0.8.0
 - `b66fbdcfe` test(campaign): bind a proof to the exact integration commit (#110)
 - `76cc49abd` test(android): ground APK boot evidence in real producers (#57/#58)
 - `4339afaf1` fix(nix): refresh cargo vendor hash for 0.7.0 lockfile
+
+## v0.9.0
+
+Tag summary: Robin Hood v0.9.0
+
+### What's new
+
+- **Touch secondary actions, quick-group latch and finger-sized HUD targets.**
+   A held finger (450 ms) or a timely second finger (250 ms) produces the
+   existing secondary click; slop cancels it without emitting one. Two
+   touch-only HUD controls latch quick-action planning and cycle quick-group
+   assignment/recall; a latched touch portrait tap assigns or recalls that
+   slot, while physical clicks and every keyboard path stay unchanged. HUD
+   presses show presentation-only feedback and never issue a `PlayerCommand`.
+   Zoom, corner, stature, Sherwood, plan and quick-group targets share one
+   boundary-inclusive 48×48 logical-pixel helper; points beyond the padding
+   stay world clicks. The gesture map is in `android/README.md`. Arm64
+   device/emulator evidence remains BLOCKED: only code-level fixtures run.
+
+### Source commits
+
+- `840b3876d` viewflip: 24-step baked direction ring and per-step background selection
+- `ac1d567ff` docs(defects): file H38 late-input desync
+- `81d7b8ffb` docs(defects): record exact-tree verification evidence
+- `9e09789bb` fix(campaign): refuse mission switches during pending practice
+- `3a07c110b` fix(snapshot): preload serialized sprite profiles before restore
+- `e5b6d1872` fix(player-select): clear stale modal backdrop
+- `c3e157ef2` docs(defects): mark campaign binding gate fixed
+- `8ceb6e076` fix(touch): align hover, cancel, and latch comments
+- `26b60d908` fix(touch): apply padded hit targets to HUD dispatch
+- `8646089d3` touch: share finger-sized hit targets and document controls
+- `de9cb8286` fix(touch): keep quick-group provenance through deferred release
+- `a46f7e64d` touch: gate quick-group latch to touch portrait taps
+- `0fa75f18b` touch: latch quick-group assignment and recall
+- `8eb50926c` test(touch): pin two-finger tap timing origin
+- `eed39edb1` touch: cancel synthetic right drags without consuming release
+- `fd683e0ce` touch: connect secondary gestures and press feedback
+- `4b7c4fe99` docs: plan Android touch control completion
+- `0446cb201` test: define build identity in the linked host doctest
+- `a56739d7c` editor: restore native walkway fixtures consumed by engine tests
+- `8bcc6aadb` editor: assert walkway shape instead of stale native fixture bytes
+- `e7a7bb219` editor: clear pre-existing lint, typecheck and fixture gate drift
+- `6b28dbfb2` editor: apply pinned oxfmt formatting
+- `8c5f4ec24` viewflip: box saved direction state to fit the frontend assembly budget
+- `6d41ca9bb` viewflip: 15-degree direction ring with host-selected alternate bake
+- `134dd7fed` docs: explain the fighting mechanics backlog
+- `527df68d2` fix(ship-dev): use the estate build-host default
+- `cab63068e` remote-check: the gate runs first; interactive checks yield
+- `24e614795` remote-check: put the gate's TMPDIR on tmpfs
+- `ce91f8285` gate: prove the changed packages, not fixed suites
+- `359cc1ce5` docs: replace the crate-split plan with a 60-second gate plan
+- `2aa2c6e8e` docs: plan the engine split into smaller crates
+- `b01e8c12f` deploy: stage and gate the private campaign binding before swap
+- `3eefb887c` fix(tooling): consume full worktree listing before pruning
+- `577bd85ac` docs(defects): record open browser and campaign bug rows
+- `1c50fb2f8` push-gate: check links only in Markdown that still exists
+- `78acdfffe` fixtures: run-fixtures' own runs ignore the landing's ROBIN_CHANGED_PATHS
+- `0b8621e24` gate: concurrent lanes, git sync and selected fixtures, inside the gate
+- `c46523f89` gate: two tiers, seconds before the push and the rest right after
+- `76e8df327` gate: cut steps another suite or CI already covers
+- `02c9736d2` gate: run Cargo-free suites alongside the Cargo suites, compile only the published wasm client
+- `9bb69b57b` lint: resolve robin_engine identically in both clippy runs
+- `cdf754eba` engine-geometry: keep small accessors inlinable from the engine
+- `e03507dc5` docs: record the script-layer split in the build-time evidence
+- `f47200d51` cargo: drop dependencies no source names
+- `3493b84e9` engine-script: keep the moved accessors inlinable from the engine
+- `2598f5cc1` engine: move the script layer into robin_engine_script
+- `7f0911cd8` docs: record the geometry split in the build-time evidence
+- `9e4309a88` engine: move the geometry and pathing layer into robin_engine_geometry
+- `ddf12b155` docs: record why a warm gate took 30 minutes
+- `6627783fe` cargo: build tests with the dev profile's settings
+- `a51a78a25` cargo: parallel compiler front end for every target
+- `cf3d7071e` remote-check: incremental gate copy without sccache, warm pool for checks
+- `582183f40` build: stamp the source commit in final artifacts, not in libraries
+- `3427f80cf` gate: stop per-suite rustflags thrash and move wasm-release off landings
+- `114e438b5` fix(nix): refresh cargo vendor hash for 0.8.0 lockfile
