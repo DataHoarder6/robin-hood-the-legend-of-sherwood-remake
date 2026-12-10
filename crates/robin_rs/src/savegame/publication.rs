@@ -86,7 +86,9 @@ impl SaveGameManager {
 
     /// Browser slot publication: one localStorage key, no file receipts. The
     /// catalog is memory-owned in the browser; the durable evidence is the
-    /// compressed, checksummed blob under the shared save namespace.
+    /// compressed, checksummed blob under the shared save namespace. Only the
+    /// QuickSave/Continue slots the browser backend was built for may publish
+    /// here; every other manual slot keeps the named unavailable error.
     #[cfg(target_arch = "wasm32")]
     fn commit_browser_slot(
         &mut self,
@@ -96,6 +98,12 @@ impl SaveGameManager {
     ) -> Result<CommittedSave> {
         use super::autosave_store::browser_slots::{self, BrowserSlotStore};
 
+        if !matches!(
+            metadata.special,
+            Some(SpecialSlot::QuickSave | SpecialSlot::Continue)
+        ) {
+            Self::require_synchronous_storage()?;
+        }
         let handle = self.slot_handle(index)?;
         anyhow::ensure!(
             metadata.filename == handle.name().as_str(),

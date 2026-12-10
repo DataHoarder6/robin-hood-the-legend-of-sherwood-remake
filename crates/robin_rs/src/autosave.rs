@@ -657,15 +657,40 @@ mod tests {
         assert_eq!(manager.count(), 0);
         let draft = manager.create("Memory draft".into(), 1);
         manager.remove(draft).unwrap();
-        // A supported persisted backend error must not be swallowed merely
-        // because the desktop manual backend is unavailable in a browser.
+        // The manifest is a rebuildable cache: a corrupt one is quarantined
+        // and rebuilt, never fatal. But a partially decodable store must not
+        // open writable — its undecodable payload could still be a real
+        // recovery point that a rebuilt index would then delete. Only a
+        // supported persisted error propagates.
         use crate::blob_store::{BlobStore as _, BrowserLocalStorage};
         let key = browser_key(directory, "manifest");
         let storage = BrowserLocalStorage::open().unwrap();
         storage.write_text(&key, "corrupt manifest").unwrap();
-        let result = SaveGameManager::open_for_context(&context);
+        let mut recovered = SaveGameManager::open_for_context(&context)
+            .expect("corrupt manifest is quarantined and rebuilt from payloads");
+        assert_eq!(recovered.count(), 0);
+        let draft = recovered.create("Recovery draft".into(), 1);
+        recovered.remove(draft).unwrap();
+        assert!(
+            storage
+                .read_text(&key)
+                .unwrap()
+                .is_some_and(|value| value != "corrupt manifest"),
+            "rebuilt manifest must replace the corrupt value"
+        );
         storage.remove(&key).unwrap();
-        assert!(result.unwrap_err().contains("load autosave manifest"));
+        // An undecodable published payload blocks a writable open.
+        let payload_key = browser_key(directory, "payload.Autosave_1_0000");
+        storage
+            .write_text(&payload_key, "undecodable payload")
+            .unwrap();
+        let result = SaveGameManager::open_for_context(&context);
+        storage.remove(&payload_key).unwrap();
+        let error = result.expect_err("undecodable payloads must refuse a writable open");
+        assert!(
+            error.contains("load autosave manifest"),
+            "wrong open error: {error}"
+        );
     }
 
     fn published_autosave(filename: impl Into<String>, timestamp: u64) -> SaveGame {
