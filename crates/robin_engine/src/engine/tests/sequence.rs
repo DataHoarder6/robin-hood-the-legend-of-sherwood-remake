@@ -2174,6 +2174,23 @@ fn initial_seek_dispatch_clears_outgoing_movement_goal_until_first_execute() {
     let mut engine = EngineInner::new();
     let assets = LevelAssets::new();
     let owner = engine.add_test_entity(make_test_pc(Posture::Upright));
+    // The dispatched concrete Move requires the owner's sector; assign the
+    // installed ordinary motion sector 0 containing the default position
+    // (0, 0) and the (100, 0) destination.
+    engine.elem_mut(owner).set_sector(Some(
+        crate::position_interface::SectorHandle::new(0).unwrap(),
+    ));
+    engine.world.fast_grid_mut().size_map(8, 8);
+    engine.world.fast_grid_mut().allocate_layers(1);
+    engine.world.fast_grid_mut().add_sector(
+        crate::engine::test_support::square_sector(
+            0,
+            0,
+            MapPoint::new(0.0, 0.0),
+            MapPoint::new(200.0, 200.0),
+        ),
+        0,
+    );
     let stale_goal = MapPoint::new(70.0, 80.0);
 
     let mut outgoing =
