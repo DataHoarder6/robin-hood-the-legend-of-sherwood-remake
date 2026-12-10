@@ -389,6 +389,11 @@ fn dispatch_gameplay_action(
                 dispatch_local_command(&host.transport, commands, &command);
             }
         }
+        GameAction::Unhorse => {
+            for command in crate::game_input::resolve_unhorse(host, engine) {
+                dispatch_local_command(&host.transport, commands, &command);
+            }
+        }
         GameAction::KeyControl => {
             dispatch_local_command(&host.transport, commands, &PlayerCommand::KeyControl);
         }

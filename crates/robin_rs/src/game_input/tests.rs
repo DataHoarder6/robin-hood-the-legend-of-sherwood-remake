@@ -1197,6 +1197,55 @@ fn right_click_with_bow_armed_and_empty_queue_disarms() {
     assert_cmds!(cmds, vec![PlayerCommand::UnselectAllActions]);
 }
 
+// ── resolve_unhorse ──
+
+fn add_mounted_soldier(engine: &mut Engine, x: f32, y: f32) -> EntityId {
+    let mut element = {
+        let mut initial_element = ElementData::from_initial_posture(Posture::Upright);
+        initial_element.kind = ElementKind::ActorSoldier;
+        initial_element.active = true;
+        initial_element
+    };
+    element.set_position_map(MapPoint::new(x, y));
+    engine.test_add_entity(engine_element::Entity::Soldier(ActorSoldier {
+        element,
+        actor: ActorData::default(),
+        human: HumanData::default(),
+        npc: NpcData {
+            life_points: 100,
+            ..Default::default()
+        },
+        soldier: SoldierData {
+            rider: true,
+            ..Default::default()
+        },
+    }))
+}
+
+#[test]
+fn unhorse_resolves_only_a_focused_mounted_soldier() {
+    let (mut engine, _assets, mut host) = fixture();
+    let mounted = add_mounted_soldier(&mut engine, 20.0, 20.0);
+    let unmounted = add_soldier(&mut engine, 30.0, 30.0, 100);
+
+    assert!(
+        resolve_unhorse(&host, &engine).is_empty(),
+        "no focused entity means no unhorse command"
+    );
+
+    host.frontend.input.feedback.focused_entity_id = Some(unmounted);
+    assert!(
+        resolve_unhorse(&host, &engine).is_empty(),
+        "an unmounted soldier is not a valid unhorse target"
+    );
+
+    host.frontend.input.feedback.focused_entity_id = Some(mounted);
+    assert_cmds!(
+        resolve_unhorse(&host, &engine),
+        vec![PlayerCommand::Unhorse { target: mounted }]
+    );
+}
+
 // ── resolve_action_drag ──
 
 #[test]
