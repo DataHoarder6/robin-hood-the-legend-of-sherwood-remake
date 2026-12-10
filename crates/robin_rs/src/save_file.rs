@@ -845,8 +845,10 @@ impl SaveHeader {
     /// discarding a successfully decoded entry as `TrailingComma` when
     /// the cursor still sits on `,`. The header therefore cannot be
     /// streamed out from under a following body through the `Deserializer`
-    /// machinery, and a structurally invalid tail is an error here (a
-    /// full load of such a file fails the same way).
+    /// machinery. The drain parses the object's structure (an invalid
+    /// entry before the closing brace is an error, exactly as a full load
+    /// would fail), but content after the closing brace is never examined
+    /// — the same tolerance [`probe_header`] already pins.
     ///
     /// Both accepted document shapes are read: a bare payload, and the sealed
     /// storage envelope around one (its version and checksum are verified
@@ -1888,14 +1890,13 @@ mod tests {
         assert_eq!(read.mission_id, 42);
         assert_eq!(read.provenance, test_provenance());
 
-        // The body is drained, not materialized: a document whose tail is
-        // structurally invalid after the header is an error here, exactly
-        // as a full load would fail on it. (serde_json's map entry points
-        // always `end_map`, so no early-exit header read exists.)
+        // The body is drained, not materialized, and content after the
+        // closing brace is never examined: a garbage tail past the object
+        // (which a full load rejects via its end check) is tolerated here.
         let mut truncated = std::fs::read(&path).unwrap();
         truncated.extend_from_slice(b", not valid payload");
         std::fs::write(&path, &truncated).unwrap();
-        assert!(SaveHeader::read_from_payload(&path).is_err());
+        assert!(SaveHeader::read_from_payload(&path).is_ok());
 
         // A document without a header is a named error, not an empty header.
         std::fs::write(&path, br#"{"engine": {}}"#).unwrap();
