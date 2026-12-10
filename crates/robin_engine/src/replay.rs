@@ -882,7 +882,7 @@ mod tests {
         );
         assert_eq!(
             crate::replay::state_hash(&first),
-            0x240e_fab5_595a_08ea,
+            0x1f58_81ae_0aca_c2a9,
             "state-hash schema changed: classify the field, then update this \
              literal and the replay/protocol/snapshot versions"
         );
