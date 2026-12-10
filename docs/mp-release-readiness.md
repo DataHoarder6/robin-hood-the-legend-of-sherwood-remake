@@ -175,3 +175,21 @@ build/release/CI audit; tick hotspot code audit.
     (D5), lost Commit wedge, non-atomic snapshot adoption vs in-flight
     BroadcastInput (D8), modal quorum over dead seats (D10, see modal above),
     half-open transport deadlines (D11).
+- **Snapshot/campaign-transition audit**: stale-tree P0-1 (duplicate Prepare
+  on reconnect fatally rejected by client, then host barrier wedges) and
+  P0-2 (transition `awaiting` built from current writers only, excluding
+  pre-disconnected roster seats; no timeout/abort) **appear addressed on
+  `fork/main`**: `PendingSnapshotTransition` carries `deadline_ms` with
+  `ExpiredTransition` eviction, payload budget helper exists, and client
+  Prepare refusal is now a logged `TransitionAborted` observability event
+  with `Result` propagation instead of a fatal invariant. Integration must
+  prove with tests: disconnect between Prepare and Commit → re-Prepare
+  idempotent re-ack; deadline expiry → eviction/abort path taken on all peers.
+  P1s to recheck on `fork/main`: (P1-3) Save transitions ack before
+  profile/history validation (CampaignExit validates pre-ack, Save does not);
+  (P1-4) client terminal Restart queues a local LoadRestart that always fails
+  in MP (spurious error dialog, possible next-mission leakage); (P1-5) host
+  Quit preserves continuation, suppressing the host-left fatal so clients
+  reconnect forever. P2s: commit-delivery panics (see invariant audit),
+  relay pinning captured once with no fallback, `validate_link` outside the
+  replay-restore fallback, deferred-exit asserts after consuming pending exit.
