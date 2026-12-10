@@ -37,7 +37,7 @@ pub fn game_secret_key() -> Result<SecretKey, MultiplayerError> {
     Ok(secret_key_from_seed(seed))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn secret_key_from_seed(seed: [u8; 32]) -> SecretKey {
     SecretKey::from_bytes(&seed)
 }
