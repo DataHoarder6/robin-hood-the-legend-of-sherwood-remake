@@ -652,7 +652,7 @@ fn current_snapshot_ack_commits_once_and_detaches_authority() {
 }
 
 #[test]
-fn ready_barrier_requires_attached_connected_quorum_and_preserves_provisional_frame_maximum() {
+fn ready_barrier_requires_attached_connected_quorum_and_ignores_non_sim_ready_values() {
     let mut barrier = super::server_protocol::ReadyBarrier {
         host_frame: Some(10),
         ..Default::default()
@@ -670,11 +670,15 @@ fn ready_barrier_requires_attached_connected_quorum_and_preserves_provisional_fr
         barrier.candidate(2, 3, [(true, true, Some(20))]),
         ReadyDecision::Wait
     );
+    // Semantics change: a non-sim-connected seat's ready value (25) no
+    // longer contributes to the release frame. Only admitted seats hold
+    // snapshot authority, so the begin frame is the admitted peer's 20 --
+    // a provisional seat can no longer move it with a peer-supplied value.
     assert_eq!(
         barrier.candidate(3, 2, [(true, true, Some(20)), (false, true, Some(25))]),
-        ReadyDecision::Begin(25)
+        ReadyDecision::Begin(20)
     );
-    barrier.commit(25, 100);
+    barrier.commit(20, 100);
     assert_eq!(
         barrier.candidate(4, 2, [(true, true, Some(20))]),
         ReadyDecision::Wait

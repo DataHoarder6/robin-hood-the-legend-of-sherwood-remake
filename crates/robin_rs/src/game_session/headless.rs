@@ -8,7 +8,6 @@ use super::runtime::{
 };
 use super::session_policy::SessionModalScheduler;
 use super::{StepUiGates, drain_steps};
-use crate::multiplayer::current_epoch_ms;
 use crate::scenario_spec::ScenarioRun;
 use robin_engine::game_operation::GameCode;
 use robin_engine::player_command::{PlayerCommand, PlayerInput};
@@ -160,7 +159,17 @@ impl HeadlessMission {
                 manager,
                 assets,
             } = world.ingress();
-            drain_mission_network(timeline, host, manager, assets, true, current_epoch_ms())?
+            drain_mission_network(
+                timeline,
+                host,
+                manager,
+                assets,
+                true,
+                // A pre-epoch system clock is a propagated error, never a
+                // panic and never a fabricated sample.
+                crate::multiplayer::try_current_epoch_ms()
+                    .map_err(crate::multiplayer::MultiplayerError::from)?,
+            )?
         };
         let mut network_paused = net_drain.pause_simulation;
         let mut tick_paused = self.runtime.control.manual_pause || network_paused;

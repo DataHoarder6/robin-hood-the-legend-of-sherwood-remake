@@ -119,7 +119,15 @@ pub(super) async fn run_server_outgoing_pump(
                 command,
             } => {
                 let now = context.frame_cursor.load(Ordering::Relaxed);
-                let target = now.max(origin_frame).saturating_add(INPUT_DELAY_FRAMES);
+                let target = super::server_protocol::bounded_input_target_frame(now, origin_frame);
+                if target < now.max(origin_frame).saturating_add(INPUT_DELAY_FRAMES) {
+                    tracing::warn!(
+                        now,
+                        origin_frame,
+                        target,
+                        "multiplayer: clamped far-future host input target to the bounded window"
+                    );
+                }
                 let inp = PlayerInput::new(PlayerId::HOST, command);
                 broadcast_input(&context, now, origin_frame, target, inp);
             }

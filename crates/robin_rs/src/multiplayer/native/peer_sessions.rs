@@ -563,6 +563,44 @@ mod tests {
     }
 
     #[test]
+    fn peer_ready_to_sim_u32_max_cannot_poison_begin_frame() {
+        // Host/snapshot frame is 10. A non-sim-connected seat reporting
+        // ReadyToSim{u32::MAX} must not move the begin frame past it; only
+        // the admitted peer's honest snapshot-frame ready counts.
+        let mut peers = ServerPeers::new(3);
+        for seat in [1, 2] {
+            let (sender, _receiver) = unbounded_channel();
+            claim_test_seat(&mut peers, seat, sender);
+        }
+        peers.sessions.connect_sim_seat(1);
+        let generation1 = *peers.sessions.generation(&1).unwrap();
+        let generation2 = *peers.sessions.generation(&2).unwrap();
+        peers.sessions.record_ready(1, generation1, 10).unwrap();
+        peers
+            .sessions
+            .record_ready(2, generation2, u32::MAX)
+            .unwrap();
+        peers.readiness.host_frame = Some(10);
+        // The recorded MAX sits on a non-sim-connected seat. Neither the
+        // quorum candidate nor the forced (expiry) release may let it move
+        // the begin frame past the host/snapshot frame 10.
+        use super::super::server_protocol::ReadyDecision;
+        let facts = [(true, true, Some(10)), (false, true, Some(u32::MAX))];
+        assert_eq!(
+            peers.readiness.candidate(0, 2, facts),
+            ReadyDecision::Begin(10)
+        );
+        let forced = peers
+            .readiness
+            .forced_frame([(true, true, Some(10)), (false, true, Some(u32::MAX))]);
+        assert!(
+            forced.is_some_and(|frame| frame <= 10),
+            "non-sim ReadyToSim(u32::MAX) poisoned the forced begin frame to {forced:?}"
+        );
+        assert_eq!(forced, Some(10));
+    }
+
+    #[test]
     fn registry_detachment_and_replacement_preserve_ownership_but_reset_readiness() {
         let mut peers = ServerPeers::new(2);
         let owner = PeerOwner::Native([7; 32]);

@@ -1810,7 +1810,16 @@ pub(super) fn apply_authenticated_peer_message(
                 return Ok(());
             }
             let now = context.frame_cursor.load(Ordering::Relaxed);
-            let target = now.max(origin_frame).saturating_add(INPUT_DELAY_FRAMES);
+            let target = super::server_protocol::bounded_input_target_frame(now, origin_frame);
+            if target < now.max(origin_frame).saturating_add(INPUT_DELAY_FRAMES) {
+                tracing::warn!(
+                    ?seat,
+                    now,
+                    origin_frame,
+                    target,
+                    "multiplayer: clamped far-future peer input target to the bounded window"
+                );
+            }
             let inp = PlayerInput::new(seat, command);
             broadcast_input(context, now, origin_frame, target, inp);
         }
@@ -1845,6 +1854,18 @@ pub(super) fn apply_authenticated_peer_message(
                 .map_err(|_| closed("host coop-pause acknowledgement channel is closed"))?;
         }
         NetMsg::ReadyToSim { frame } => {
+            // An honest peer readies at the authoritative snapshot frame it
+            // installed. Clamp the peer-supplied value to that snapshot
+            // frame (when one is published) so no ready value can move the
+            // begin frame beyond the snapshot the peer actually loaded.
+            // The snapshot lock is released before the peers lock is taken.
+            let snapshot_frame = context
+                .initial_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(|(snapshot_frame, _)| *snapshot_frame);
+            let frame = snapshot_frame.map_or(frame, |snapshot_frame| frame.min(snapshot_frame));
             let begin = {
                 let mut p = context.peers.lock();
                 p.sessions.record_ready(seat.0, session_generation, frame)?;
