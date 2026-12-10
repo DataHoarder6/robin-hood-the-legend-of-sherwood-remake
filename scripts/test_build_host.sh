@@ -295,6 +295,26 @@ else
     fail "prune left old=$(test -e "$work/prune-root/gate-old" && echo yes || echo no) new=$(test -e "$work/prune-root/gate-new" && echo yes || echo no) live=$(test -e "$work/prune-root/live" && echo yes || echo no)"
 fi
 
+# --- prune keeps a copy a live process is using --------------------------------
+# A manual build (fish -> nix develop -> cargo) bypasses remote-check.sh's
+# locks, so its copy's name is never on a keep-list. Deleting it mid-build left
+# three cargo tests hung for 1-1.9 days with (deleted) exes and cwds on
+# 2026-12-10, their copies and TMPDIRs removed beneath them.
+mkdir -p "$work/prune-root/in-use"
+: > "$work/prune-root/in-use/Cargo.toml"
+( cd "$work/prune-root/in-use" && sleep 60 ) &
+in_use_pid=$!
+# The sleeper's cwd is the copy, so prune's liveness test sees it.
+bash "$source_root/scripts/prune-copies.sh" "$work/prune-root" 7 'live' >/dev/null 2>&1 || true
+if [ -e "$work/prune-root/in-use" ]; then
+    pass "prune keeps a copy a live process is using"
+else
+    fail "prune deleted a copy with a live process in it"
+fi
+kill "$in_use_pid" 2>/dev/null || true
+wait "$in_use_pid" 2>/dev/null || true
+rm -rf -- "$work/prune-root/in-use"
+
 # --- a fresh sync keeps a fresh mtime so prune cannot delete it mid-build -----
 if grep -Fq 'touch .' "$source_root/scripts/remote-check.sh"; then
     pass "sync refreshes the gate copy mtime"
