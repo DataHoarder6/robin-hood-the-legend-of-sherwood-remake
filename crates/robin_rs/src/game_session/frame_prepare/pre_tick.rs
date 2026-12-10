@@ -22,7 +22,17 @@ fn drain_pre_tick_network(
     runtime
         .lifecycle_mut()
         .trace(FrameContractStage::SecondNetworkDrain);
-    let drain = drain_mission_network(runtime, host, manager, assets, false, current_epoch_ms())?;
+    let drain = drain_mission_network(
+        runtime,
+        host,
+        manager,
+        assets,
+        false,
+        // A pre-epoch system clock is a propagated error, never a panic
+        // and never a fabricated sample.
+        crate::multiplayer::try_current_epoch_ms()
+            .map_err(crate::multiplayer::MultiplayerError::from)?,
+    )?;
     if drain.rewrote_sim_state {
         frame.refresh_live_sound_boundary(&manager.engine, assets);
         // Every correction invalidates the open history capture. Snapshot

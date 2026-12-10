@@ -1290,9 +1290,36 @@ pub fn decode_msg(bytes: &[u8]) -> Result<NetMsg, String> {
             validate_display_name(host_nickname)
                 .map_err(|error| format!("invalid host display name: {error}"))?;
             sim_config.coop.validate()?;
+            // The assigned seat must lie inside the coop window the host
+            // itself declared (and inside MAX_PLAYERS). `players == 1` is
+            // the non-multiplayer default carried by legacy fixtures; a
+            // production Welcome for an admitted peer always declares the
+            // lobby's player count (>= 2), so the window check applies
+            // whenever a real coop window is declared.
+            let players = sim_config.coop.players;
+            if usize::from(your_seat.0) >= crate::coop::MAX_PLAYERS
+                || (players > 1 && your_seat.0 >= players)
+            {
+                return Err(format!(
+                    "host assigned seat {} outside the {players}-player coop window",
+                    your_seat.0
+                ));
+            }
             sim_config
                 .validate()
                 .map_err(|error| format!("host sent invalid simulation configuration: {error}"))?;
+        }
+        // BroadcastInput carries no coop context at decode time, so decode
+        // enforces the absolute MAX_PLAYERS window here; the narrower
+        // coop window is enforced at client admission (queue_input), which
+        // knows the seat must be a current player.
+        NetMsg::BroadcastInput { input, .. }
+            if usize::from(input.player_id.0) >= crate::coop::MAX_PLAYERS =>
+        {
+            return Err(format!(
+                "broadcast input player {} outside the maximum player window",
+                input.player_id.0
+            ));
         }
         NetMsg::ContentReject(ContentReject { reason, .. }) | NetMsg::Reject { reason } => {
             validate_safe_display_text(
@@ -2078,6 +2105,50 @@ mod tests {
                 ..
             } if decoded_config == sim_config && locale == "en-US"
         ));
+    }
+
+    #[test]
+    fn decode_rejects_welcome_seat_and_broadcast_input_outside_coop_window() {
+        // Welcome carries coop rules: your_seat must lie inside
+        // 0..coop.players (and inside MAX_PLAYERS).
+        let mut sim_config = crate::engine::SimConfig::default();
+        sim_config.coop.players = 2;
+        let welcome = |your_seat: PlayerId| NetMsg::Welcome {
+            your_seat,
+            session_id: MultiplayerSessionId([3; 32]),
+            mission_id: "Dem_Lei_MP".into(),
+            mission_seed: 7,
+            sim_config: sim_config.clone(),
+            speech_timing_locale: None,
+            host_nickname: "host".into(),
+        };
+        assert!(decode_msg(&encode_msg(&welcome(PlayerId(1)))).is_ok());
+        assert!(
+            decode_msg(&encode_msg(&welcome(PlayerId(2)))).is_err(),
+            "seat 2 is outside a 2-player coop window"
+        );
+        assert!(
+            decode_msg(&encode_msg(&welcome(PlayerId(5)))).is_err(),
+            "seat 5 exceeds MAX_PLAYERS"
+        );
+        // BroadcastInput has no coop context at decode time, so decode
+        // enforces the absolute MAX_PLAYERS window; the narrower
+        // coop window is enforced at client admission (queue_input).
+        let broadcast = |player_id: PlayerId| NetMsg::BroadcastInput {
+            server_frame: 10,
+            origin_frame: 10,
+            target_frame: 12,
+            input: PlayerInput::new(player_id, PlayerCommand::CrouchDown),
+        };
+        assert!(decode_msg(&encode_msg(&broadcast(PlayerId(4)))).is_ok());
+        assert!(
+            decode_msg(&encode_msg(&broadcast(PlayerId(5)))).is_err(),
+            "player 5 is outside the MAX_PLAYERS window"
+        );
+        assert!(
+            decode_msg(&encode_msg(&broadcast(PlayerId(99)))).is_err(),
+            "player 99 is outside the MAX_PLAYERS window"
+        );
     }
 
     #[test]

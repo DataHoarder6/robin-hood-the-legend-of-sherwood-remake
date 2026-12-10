@@ -43,8 +43,17 @@ fn begin_interactive_frame(
     // Publishes the current sim_frame to the server's broadcast
     // pump so peer-input target frames are stamped against a
     // fresh cursor.
-    let net_drain =
-        drain_mission_network(runtime, host, manager, assets, true, current_epoch_ms())?;
+    let net_drain = drain_mission_network(
+        runtime,
+        host,
+        manager,
+        assets,
+        true,
+        // A pre-epoch system clock is a propagated error, never a panic
+        // and never a fabricated sample.
+        crate::multiplayer::try_current_epoch_ms()
+            .map_err(crate::multiplayer::MultiplayerError::from)?,
+    )?;
     let now = crate::window::process_uptime_ms();
     if now.wrapping_sub(host.frontend.last_ping_ms) >= 2000 {
         host.frontend.last_ping_ms = now;

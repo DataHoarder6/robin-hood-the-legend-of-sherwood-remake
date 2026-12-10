@@ -5,11 +5,26 @@ use robin_engine::player_command::PlayerInput;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+/// Maximum retained hash samples per map, local or peer. A flood of
+/// far-future peer hashes can never grow past this.
+const MAX_HASH_SAMPLES: usize = 256;
+/// How far beyond the newest locally observed frame a peer-supplied input
+/// target or hash frame may lie before it is dropped at admission. Mirrors
+/// the server's stamped-target window.
+const MAX_PREDICTION_WINDOW_FRAMES: u32 = 250;
+/// Maximum distinct future frames with queued inputs.
+const MAX_PENDING_INPUT_FRAMES: usize = 256;
+
 #[derive(Default, Serialize)]
 pub(in crate::game_session) struct NetworkReconciliation {
     pending_inputs: BTreeMap<TimelineFrame, Vec<PlayerInput>>,
     peer_hashes: BTreeMap<u32, u64>,
     local_hashes: BTreeMap<u32, u64>,
+    /// Newest frame the local timeline has observed (tick, adoption or
+    /// hash comparison). Peer-supplied frames beyond this plus
+    /// [`MAX_PREDICTION_WINDOW_FRAMES`] are dropped at admission; `None`
+    /// until the timeline first steps, when nothing can be judged yet.
+    reference_frame: Option<u32>,
     /// Diagnostics: the most recent frame whose hashes were compared, match or
     /// mismatch. Survives prediction recovery because the comparison happened;
     /// only a new `BeginSim` generation clears it (its frame belongs to the
@@ -21,11 +36,57 @@ pub(in crate::game_session) struct NetworkReconciliation {
 }
 
 impl NetworkReconciliation {
+    fn note_reference(&mut self, frame: u32) {
+        self.reference_frame = Some(self.reference_frame.map_or(frame, |r| r.max(frame)));
+    }
+
+    /// Admission bound for a peer-supplied frame: the newest locally
+    /// observed frame plus the prediction window, when one is known.
+    fn prediction_ceiling(&self) -> Option<u32> {
+        let newest_local = self.local_hashes.keys().next_back().copied();
+        let reference = match (self.reference_frame, newest_local) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, None) => a,
+            (None, b) => b,
+        };
+        reference.map(|frame| frame.saturating_add(MAX_PREDICTION_WINDOW_FRAMES))
+    }
+
     pub(in crate::game_session) fn queue_input(
         &mut self,
         frame: TimelineFrame,
         input: PlayerInput,
     ) {
+        // Client admission: BroadcastInput decode enforces only the
+        // absolute MAX_PLAYERS window (it has no coop context); the seat
+        // must also lie inside the engine's player window here.
+        if usize::from(input.player_id.0) >= robin_engine::coop::MAX_PLAYERS {
+            tracing::warn!(
+                player = input.player_id.0,
+                frame = frame.number(),
+                "multiplayer: dropping input from a seat outside the player window"
+            );
+            return;
+        }
+        if let Some(ceiling) = self.prediction_ceiling()
+            && frame.number() > ceiling
+        {
+            tracing::warn!(
+                frame = frame.number(),
+                ceiling,
+                "multiplayer: dropping far-future input target beyond the prediction window"
+            );
+            return;
+        }
+        if !self.pending_inputs.contains_key(&frame)
+            && self.pending_inputs.len() >= MAX_PENDING_INPUT_FRAMES
+        {
+            tracing::warn!(
+                frame = frame.number(),
+                "multiplayer: dropping input; pending future frames are capped"
+            );
+            return;
+        }
         self.pending_inputs.entry(frame).or_default().push(input);
     }
 
@@ -33,6 +94,7 @@ impl NetworkReconciliation {
         &mut self,
         frame: TimelineFrame,
     ) -> Vec<PlayerInput> {
+        self.note_reference(frame.number());
         self.pending_inputs.remove(&frame).unwrap_or_default()
     }
 
@@ -62,6 +124,7 @@ impl NetworkReconciliation {
         frame: TimelineFrame,
         replacement: bool,
     ) {
+        self.note_reference(frame.number());
         if replacement {
             self.abandon_prediction();
         } else {
@@ -72,13 +135,27 @@ impl NetworkReconciliation {
     }
 
     pub(in crate::game_session) fn admit_remote_hash(&mut self, frame: u32, hash: u64) {
+        if let Some(ceiling) = self.prediction_ceiling()
+            && frame > ceiling
+        {
+            tracing::warn!(
+                frame,
+                ceiling,
+                "multiplayer: dropping far-future peer hash beyond the prediction window"
+            );
+            return;
+        }
         self.peer_hashes.insert(frame, hash);
+        while self.peer_hashes.len() > MAX_HASH_SAMPLES {
+            self.peer_hashes.pop_first();
+        }
     }
 
     pub(in crate::game_session) fn remember_local_hash(&mut self, frame: u32, hash: u64) {
+        self.note_reference(frame);
         // Preserve the first pre-tick sample across repeated paused presentations.
         self.local_hashes.entry(frame).or_insert(hash);
-        while self.local_hashes.len() > 256 {
+        while self.local_hashes.len() > MAX_HASH_SAMPLES {
             self.local_hashes.pop_first();
         }
     }
@@ -105,6 +182,7 @@ impl NetworkReconciliation {
         &mut self,
         current: TimelineFrame,
     ) -> Vec<(u32, u64, Option<u64>)> {
+        self.note_reference(current.number());
         let mut comparisons = Vec::new();
         while self
             .peer_hashes
@@ -222,6 +300,52 @@ mod tests {
         network.reset_for_new_generation();
         assert_eq!(network.last_compared_hash_frame(), None);
         assert_eq!(network.desync_count(), 1);
+    }
+
+    #[test]
+    fn far_future_origin_target_and_hash_frames_are_bounded() {
+        let mut network = NetworkReconciliation::default();
+        // Establish the current frame (10) as the prediction reference.
+        assert!(network.take_inputs(TimelineFrame::from_wire(10)).is_empty());
+        // A far-future target must be dropped, not queued indefinitely.
+        network.queue_input(
+            TimelineFrame::from_wire(10_000),
+            PlayerCommand::QuitMissionRequested.into(),
+        );
+        assert_eq!(network.pending_frame_count(), 0);
+        // An out-of-window player id must be dropped at admission.
+        network.queue_input(
+            TimelineFrame::from_wire(11),
+            robin_engine::player_command::PlayerInput::new(
+                robin_engine::player_command::PlayerId(99),
+                PlayerCommand::QuitMissionRequested,
+            ),
+        );
+        assert_eq!(network.pending_frame_count(), 0);
+        // A far-future peer hash must be dropped, not retained forever.
+        network.remember_local_hash(10, 1);
+        network.admit_remote_hash(u32::MAX, 9);
+        assert!(
+            network
+                .take_due_comparisons(TimelineFrame::from_wire(u32::MAX))
+                .is_empty(),
+            "far-future peer hash was retained"
+        );
+    }
+
+    #[test]
+    fn peer_hashes_flood_stays_at_cap() {
+        let mut network = NetworkReconciliation::default();
+        for frame in 0..1_000 {
+            network.admit_remote_hash(frame, u64::from(frame));
+        }
+        let retained = network
+            .take_due_comparisons(TimelineFrame::from_wire(u32::MAX))
+            .len();
+        assert!(
+            retained <= 256,
+            "peer_hashes flood retained {retained} entries, cap is 256"
+        );
     }
 
     #[test]

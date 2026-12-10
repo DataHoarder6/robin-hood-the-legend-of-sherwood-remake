@@ -10,7 +10,7 @@
 mod clock;
 mod error;
 
-pub use clock::{ClockError, current_epoch_ms};
+pub use clock::{ClockError, current_epoch_ms, try_current_epoch_ms};
 pub use error::{MessageError, MultiplayerError, SharedError};
 use robin_engine::multiplayer::NetChannels as EngineNetChannels;
 pub(crate) use robin_engine::multiplayer::{
