@@ -174,7 +174,7 @@ fn campaign_state(
         return None;
     }
     let campaign = engine.campaign();
-    let suggested_choice = campaign.suggested_next_mission();
+    let suggested_choice = campaign.suggested_next_mission(&assets.profile_manager);
     let complete = campaign.is_complete(&assets.profile_manager);
     // The map is waiting for a choice when the game is sitting on the HQ with
     // no committed next mission and a real field mission to launch.
@@ -213,6 +213,14 @@ fn campaign_state(
 /// facts published instead of re-deriving the profile rules or guessing.
 ///
 /// `None` unless the campaign is sitting at the HQ with a mission it can name.
+///
+/// A Pseudo mission is also named here when one is committed: it is a
+/// blazon campaign event with a zero beam-me quota, resolved through the
+/// HUD's men-to-blazon conversion rather than a launch. The blazon facts
+/// (`blazons_to_win`, `blazons_current`, the three conversion predicates
+/// and the convertible-peasant roster) are the same values the HUD
+/// evaluates, so a driver composes the conversion honestly instead of
+/// chasing beam-me slots that can never fill.
 fn sherwood_deployment(
     engine: &Engine,
     assets: &LevelAssets,
@@ -225,7 +233,7 @@ fn sherwood_deployment(
     }
     let mission_idx = campaign
         .next_mission_idx
-        .or_else(|| campaign.suggested_next_mission())?;
+        .or_else(|| campaign.suggested_next_mission(&assets.profile_manager))?;
     let profile = campaign
         .missions
         .get(mission_idx)?
@@ -279,12 +287,54 @@ fn sherwood_deployment(
         })
         .collect();
 
+    // Non-VIP gang members in roster order, mapped to their PC ids: the
+    // men a player would send to the blazon altar for a Pseudo event.
+    let convertible_pc_ids: Vec<usize> = campaign
+        .gang_indices
+        .iter()
+        .filter(|&&gi| {
+            campaign
+                .characters
+                .get(gi)
+                .and_then(|desc| desc.character_profile_idx)
+                .and_then(|cpi| assets.profile_manager.get_character(cpi))
+                .is_some_and(|character| !character.vip)
+        })
+        .filter_map(|&gi| {
+            candidates.iter().find_map(|candidate| {
+                if candidate.get("campaign_character").and_then(|v| v.as_u64()) != Some(gi as u64) {
+                    return None;
+                }
+                candidate
+                    .get("pc_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+            })
+        })
+        .collect();
+
     Some(serde_json::json!({
         "mission_idx": mission_idx,
         "committed": campaign.next_mission_idx.is_some(),
         "control": format!("{:?}", engine.sim_config().coop.control),
         "mission_team_indices": campaign.mission_team_indices,
+        "mission_type": format!("{:?}", profile.mission_type),
         "beam_mes": profile.number_of_beam_mes,
+        "blazons_to_win": profile.number_of_blazons_to_win,
+        "blazons_current": campaign.get_value(robin_engine::campaign::CampaignValue::Blazon),
+        "can_convert_merry_men": campaign.can_convert_merry_men_to_blazons(
+            mission_idx,
+            &assets.profile_manager
+        ),
+        "can_convert_money": campaign.can_convert_money_to_blazons(
+            mission_idx,
+            &assets.profile_manager
+        ),
+        "can_convert_mission": campaign.can_convert_mission_to_blazons(
+            mission_idx,
+            &assets.profile_manager
+        ),
+        "convertible_pc_ids": convertible_pc_ids,
         "required_characters": profile.required_character_indices,
         "required_actions": profile
             .required_actions

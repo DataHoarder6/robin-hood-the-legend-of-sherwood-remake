@@ -99,7 +99,7 @@ pub fn validate_fresh_mission_start(
     // Direct mission launch is also a legitimate fresh start. Its pending
     // mission selection and preselected restart checkpoint are recorded.
     let mut direct = fresh.clone();
-    direct.force_next_mission(mission_index);
+    direct.force_next_mission(profiles, mission_index);
     direct.current_mission_idx = Some(mission_index);
     direct.snapshot_preselected_with_simulation(simulation_seed, config);
     if matches(&direct) {
@@ -111,7 +111,7 @@ pub fn validate_fresh_mission_start(
         if config.coop.players <= 1 {
             return false;
         }
-        campaign.force_next_mission(mission_index);
+        campaign.force_next_mission(profiles, mission_index);
         campaign.snapshot_with_simulation(0, config);
         let (selected, index, seed, selected_config) =
             Engine::select_next_mission(campaign, profiles, 0, config);
@@ -305,7 +305,7 @@ mod tests {
                     |_| false,
                 );
             }
-            lobby.force_next_mission(0);
+            lobby.force_next_mission(&profiles, 0);
             lobby.snapshot_with_simulation(0, coop);
             let (mut selected, _, seed, _) = Engine::select_next_mission(lobby, &profiles, 0, coop);
             let check_lobby = |campaign: &Campaign| {

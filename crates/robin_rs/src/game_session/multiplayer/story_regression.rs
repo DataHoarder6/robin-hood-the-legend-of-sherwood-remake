@@ -886,7 +886,7 @@ fn one_robin_startup_scroll_reaches_both_players_in_authored_missions() {
             .iter()
             .position(|m| m.profile(&profiles).mission_filename == mission_name)
             .unwrap();
-        campaign.force_next_mission(mission);
+        campaign.force_next_mission(&profiles, mission);
         let config = SimConfig {
             script_enabled: true,
             coop: robin_engine::coop::CoopRules {
@@ -1107,7 +1107,7 @@ fn stock_three_player_navigation_tick_cost() {
             .iter()
             .position(|m| m.profile(&profiles).mission_filename == mission_name)
             .unwrap();
-        campaign.force_next_mission(mission);
+        campaign.force_next_mission(&profiles, mission);
         let config = SimConfig {
             script_enabled: true,
             coop: robin_engine::coop::CoopRules {

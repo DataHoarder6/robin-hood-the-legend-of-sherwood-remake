@@ -530,7 +530,7 @@ async fn run_rust_game_active(
     if config.cli.sherwood {
         tracing::info!("--sherwood: launching directly into the Sherwood HQ mission");
         campaign.reset(&profiles, application_context.sim_config().difficulty);
-        campaign.force_next_mission(0);
+        campaign.force_next_mission(&profiles, 0);
         campaign.current_mission_idx = Some(0);
         let Some(mut callbacks) =
             RustCallbacks::new_for_window(application_context.clone(), window).await?
@@ -882,7 +882,7 @@ impl MainMenuContext<'_> {
             // Without this a fresh campaign would announce one mission and
             // select another.
             if launch.plays_lobby_mission() {
-                campaign.force_next_mission(idx);
+                campaign.force_next_mission(&self.profiles, idx);
             }
             None
         };
@@ -1423,7 +1423,7 @@ async fn run_rust_game_headless_active(
             Some((idx, location, 0, initial_sim_config))
         } else if config.cli.sherwood {
             campaign.reset(&profiles, application_context.sim_config().difficulty);
-            campaign.force_next_mission(0);
+            campaign.force_next_mission(&profiles, 0);
             campaign.current_mission_idx = Some(0);
             Some((0, MissionLocation::Sherwood, 0, initial_sim_config))
         } else {

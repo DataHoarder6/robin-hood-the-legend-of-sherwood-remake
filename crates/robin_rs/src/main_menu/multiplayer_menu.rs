@@ -3792,7 +3792,7 @@ mod visual_tests {
         ] {
             let mut campaign = campaign.clone();
             campaign.current_mission_idx = Some(mission);
-            campaign.force_next_mission(mission);
+            campaign.force_next_mission(&profiles, mission);
             let mut assets = LevelAssets::new();
             assets.profile_manager = profiles.clone();
             assets.sprite_scriptor = Arc::new(
