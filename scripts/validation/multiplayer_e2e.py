@@ -2755,12 +2755,68 @@ class ScenarioRun:
                 chosen_set.add(candidate["pc_id"])
         if not chosen:
             return
-        self.post(host, "hq_unselect", "/command", "UnselectAllPcs",
-                  "HQ team unselect")
-        for pc_id in chosen:
+
+        def post_select(pc_id):
             self.post(host, "hq_select", "/command",
                       {"SelectPc": {"pc_id": {"Pc": pc_id}, "append": True}},
                       f"HQ team select {pc_id}")
+
+        self.post(host, "hq_unselect", "/command", "UnselectAllPcs",
+                  "HQ team unselect")
+        for pc_id in chosen:
+            post_select(pc_id)
+        # Proof-read the selection the walk will read. A posted `SelectPc`
+        # is not proof the PC is held in `seats[0].selection`: the engine
+        # rejects a select for a PC `is_pc_selectable` refuses (inactive,
+        # dead, unconscious, ...) and the driver cannot tell from the
+        # command reply. H39 mission 22 posted [51, 20, 58, 73, 55], but
+        # PC 20 — the only `LittleJohnCarry` carrier picked — never held,
+        # so char 22 never entered the team and `StartMission` never
+        # enabled while the other four filled the quota. For each
+        # requirement, some selectable satisfier must publish
+        # `selected: true` in a fresh readback; otherwise select the next
+        # satisfier, and fail before deploying when none holds.
+        def held_pc_ids():
+            proof_surface = self.hq_surface(host, "HQ team selection proof")
+            proof_deployment = (proof_surface.get("deployment")
+                                if isinstance(proof_surface, dict) else None)
+            if not isinstance(proof_deployment, dict):
+                return set()
+            return {candidate["pc_id"]
+                    for candidate in proof_deployment.get("candidates") or []
+                    if isinstance(candidate, dict)
+                    and isinstance(candidate.get("pc_id"), int)
+                    and not isinstance(candidate.get("pc_id"), bool)
+                    and candidate.get("selected") is True}
+
+        for requirement in required:
+            kind, _, value = requirement.partition("=")
+            key = f"{kind}:{value}"
+            satisfiers = [candidate["pc_id"] for candidate in candidates
+                          if key in (candidate.get("satisfies") or [])
+                          and selectable(candidate)]
+            if not satisfiers:
+                # No selectable satisfier exists; the requirement loop above
+                # already recorded it unavailable (or raised for a blocked
+                # satisfier). There is no posted select to proof.
+                continue
+            for pc_id in satisfiers:
+                if pc_id not in chosen_set:
+                    post_select(pc_id)
+                    chosen.append(pc_id)
+                    chosen_set.add(pc_id)
+                if pc_id in held_pc_ids():
+                    break
+                self.events.event("hq_selection_proof_failed", peer=host.name,
+                                  mission_idx=index, pc_ids=[pc_id],
+                                  requirement=requirement)
+            else:
+                raise ScenarioDeadline(
+                    f"{host.name}: mission {index} requirement {requirement} "
+                    f"is not held in the host selection: PC(s) {satisfiers} "
+                    f"do not appear selected in the engine readback after "
+                    f"the driver selected them, so the deployment walk "
+                    f"would never admit a satisfier — failing before deploy")
         self.events.event("hq_mission_team_selected", peer=host.name,
                           mission_idx=index, pc_ids=chosen, required=required)
 

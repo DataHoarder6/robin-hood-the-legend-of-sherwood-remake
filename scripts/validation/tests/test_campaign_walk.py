@@ -2083,6 +2083,38 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         suite.ScenarioRun.note_entered_missions(run)
         self.assertEqual(run.choices[0]["entered_idx"], 20)
 
+    def tracking_answer(self, deployment):
+        """An `answer` that publishes the posted selection like the engine.
+
+        The composition proof-reads `/host-debug` after posting its selects;
+        a static surface that never shows a PC selected would read every
+        requirement unheld. This mock tracks the engine's selection: the
+        first read publishes the fixture as-is, later reads publish
+        `selected` from what `post` selected.
+        """
+        live = {"selected": set(), "reads": 0}
+
+        def answer(peer, path, body, description):
+            live["reads"] += 1
+            if live["reads"] == 1:
+                return {"sherwood_hud": {"deployment": deployment}}
+            published = dict(deployment)
+            published["candidates"] = [
+                {**candidate,
+                 "selected": candidate.get("pc_id") in live["selected"]}
+                for candidate in deployment.get("candidates") or []
+            ]
+            return {"sherwood_hud": {"deployment": published}}
+
+        def post(peer, name, path, body, description):
+            if body == "UnselectAllPcs":
+                live["selected"].clear()
+            elif isinstance(body, dict) and "SelectPc" in body:
+                live["selected"].add(body["SelectPc"]["pc_id"]["Pc"])
+            return {"ok": True}
+
+        return answer, post
+
     def test_hq_team_composition_selects_the_required_men_first(self):
         """The men the mission needs are selected before the quota fills.
 
@@ -2093,8 +2125,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         """
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         host = types.SimpleNamespace(seat=0, name="host")
-        run.answer = mock.Mock(return_value={"sherwood_hud": {
-            "deployment": {
+        answer, track_post = self.tracking_answer({
                 "mission_idx": 22,
                 "committed": False,
                 "control": "Shared",
@@ -2112,12 +2143,15 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                     {"pc_id": 71, "profile_index": 7, "selected": False,
                      "satisfies": []},
                 ],
-            },
-        }})
+            })
+        run.answer = mock.Mock(side_effect=answer)
         posts = []
-        run.post = mock.Mock(
-            side_effect=lambda peer, name, path, body, description:
-            posts.append((name, path, body)) or {"ok": True})
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body))
+            return track_post(peer, name, path, body, description)
+
+        run.post = mock.Mock(side_effect=post)
         run.events = types.SimpleNamespace(event=mock.Mock())
 
         run.compose_hq_mission_team(host, 22)
@@ -2138,8 +2172,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
     def test_hq_team_composition_reuses_a_pc_covering_two_requirements(self):
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         host = types.SimpleNamespace(seat=0, name="host")
-        run.answer = mock.Mock(return_value={"sherwood_hud": {
-            "deployment": {
+        answer, track_post = self.tracking_answer({
                 "mission_idx": 22,
                 "committed": True,
                 "control": "Shared",
@@ -2153,12 +2186,15 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                     {"pc_id": 64, "profile_index": 3, "selected": False,
                      "satisfies": []},
                 ],
-            },
-        }})
+            })
+        run.answer = mock.Mock(side_effect=answer)
         posts = []
-        run.post = mock.Mock(
-            side_effect=lambda peer, name, path, body, description:
-            posts.append((name, path, body)) or {"ok": True})
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body))
+            return track_post(peer, name, path, body, description)
+
+        run.post = mock.Mock(side_effect=post)
         run.events = types.SimpleNamespace(event=mock.Mock())
 
         run.compose_hq_mission_team(host, 22)
@@ -2174,8 +2210,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
     def test_hq_team_composition_records_an_unavailable_requirement(self):
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         host = types.SimpleNamespace(seat=0, name="host")
-        run.answer = mock.Mock(return_value={"sherwood_hud": {
-            "deployment": {
+        answer, track_post = self.tracking_answer({
                 "mission_idx": 22,
                 "committed": False,
                 "control": "Shared",
@@ -2187,9 +2222,9 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                     {"pc_id": 51, "profile_index": 0, "selected": False,
                      "satisfies": []},
                 ],
-            },
-        }})
-        run.post = mock.Mock(return_value={"ok": True})
+            })
+        run.answer = mock.Mock(side_effect=answer)
+        run.post = mock.Mock(side_effect=track_post)
         run.events = types.SimpleNamespace(event=mock.Mock())
 
         run.compose_hq_mission_team(host, 22)
@@ -2209,8 +2244,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         """
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         host = types.SimpleNamespace(seat=0, name="host")
-        run.answer = mock.Mock(return_value={"sherwood_hud": {
-            "deployment": {
+        answer, track_post = self.tracking_answer({
                 "mission_idx": 22,
                 "committed": False,
                 "beam_mes": 2,
@@ -2226,12 +2260,15 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                     {"pc_id": 71, "profile_index": 6, "selected": False,
                      "owning_seat": 0, "satisfies": []},
                 ],
-            },
-        }})
+            })
+        run.answer = mock.Mock(side_effect=answer)
         posts = []
-        run.post = mock.Mock(
-            side_effect=lambda peer, name, path, body, description:
-            posts.append((name, path, body)) or {"ok": True})
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body))
+            return track_post(peer, name, path, body, description)
+
+        run.post = mock.Mock(side_effect=post)
         run.events = types.SimpleNamespace(event=mock.Mock())
 
         run.compose_hq_mission_team(host, 22)
@@ -2349,8 +2386,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         """
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         host = types.SimpleNamespace(seat=0, name="host")
-        run.answer = mock.Mock(return_value={"sherwood_hud": {
-            "deployment": {
+        answer, track_post = self.tracking_answer({
                 "mission_idx": 22,
                 "committed": False,
                 "beam_mes": 2,
@@ -2364,12 +2400,15 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                     {"pc_id": 70, "profile_index": 5, "selected": False,
                      "owning_seat": 0, "satisfies": []},
                 ],
-            },
-        }})
+            })
+        run.answer = mock.Mock(side_effect=answer)
         posts = []
-        run.post = mock.Mock(
-            side_effect=lambda peer, name, path, body, description:
-            posts.append((name, path, body)) or {"ok": True})
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body))
+            return track_post(peer, name, path, body, description)
+
+        run.post = mock.Mock(side_effect=post)
         run.events = types.SimpleNamespace(event=mock.Mock())
 
         run.compose_hq_mission_team(host, 22)
@@ -2502,8 +2541,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         """
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         host = types.SimpleNamespace(seat=0, name="host")
-        run.answer = mock.Mock(return_value={"sherwood_hud": {
-            "deployment": {
+        answer, track_post = self.tracking_answer({
                 "mission_idx": 22,
                 "committed": False,
                 "control": "Exclusive",
@@ -2517,12 +2555,15 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                     {"pc_id": 67, "profile_index": 4, "selected": False,
                      "owning_seat": 1, "satisfies": ["action:Tie"]},
                 ],
-            },
-        }})
+            })
+        run.answer = mock.Mock(side_effect=answer)
         posts = []
-        run.post = mock.Mock(
-            side_effect=lambda peer, name, path, body, description:
-            posts.append((name, path, body)) or {"ok": True})
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body))
+            return track_post(peer, name, path, body, description)
+
+        run.post = mock.Mock(side_effect=post)
         run.events = types.SimpleNamespace(event=mock.Mock())
 
         run.compose_hq_mission_team(host, 22)
@@ -2616,6 +2657,130 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         self.assertIn("hq_candidate_without_pc_id", names)
         self.assertIn("hq_team_requirement_unavailable", names)
         run.post.assert_not_called()
+
+    def hq_proof_run(self, selected_by_read):
+        """A compose run whose `/host-debug` readback tracks the posts.
+
+        `selected_by_read` maps a 1-based host-debug read count to the set of
+        `selected: true` pc_ids that read publishes. Reads before the first
+        key publish the candidates unselected. The run's `post` records the
+        posted commands and flips the live selection the way the engine's
+        `SelectPc`/`UnselectAllPcs` would, so a later read can publish the
+        post-selection state.
+        """
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host")
+        candidates = [
+            {"pc_id": 51, "profile_index": 0, "selected": False,
+             "owning_seat": 0, "satisfies": ["character:0"]},
+            {"pc_id": 20, "profile_index": 9, "selected": False,
+             "owning_seat": None, "satisfies": ["action:LittleJohnCarry"]},
+            {"pc_id": 58, "profile_index": 7, "selected": False,
+             "owning_seat": 1, "satisfies": ["action:Tie"]},
+            {"pc_id": 73, "profile_index": 7, "selected": False,
+             "owning_seat": None, "satisfies": ["action:Tie"]},
+            {"pc_id": 55, "profile_index": 8, "selected": False,
+             "owning_seat": None, "satisfies": []},
+            {"pc_id": 63, "profile_index": 9, "selected": False,
+             "owning_seat": None, "satisfies": ["action:LittleJohnCarry"]},
+        ]
+        live = {"selected": set()}
+        reads = [0]
+
+        def answer(peer, path, body, description):
+            reads[0] += 1
+            shown = selected_by_read(reads[0], set(live["selected"]))
+            published = []
+            for candidate in candidates:
+                clone = dict(candidate)
+                clone["selected"] = candidate["pc_id"] in shown
+                published.append(clone)
+            return {"sherwood_hud": {"deployment": {
+                "mission_idx": 22,
+                "committed": False,
+                "control": "Shared",
+                "beam_mes": 5,
+                "required_characters": [0],
+                "required_actions": ["LittleJohnCarry", "Tie"],
+                "team_requirements_met": False,
+                "mission_team_indices": [],
+                "candidates": published,
+            }}}
+
+        run.answer = mock.Mock(side_effect=answer)
+        posts = []
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body))
+            if body == "UnselectAllPcs":
+                live["selected"].clear()
+            elif isinstance(body, dict) and "SelectPc" in body:
+                live["selected"].add(body["SelectPc"]["pc_id"]["Pc"])
+            return {"ok": True}
+
+        run.post = mock.Mock(side_effect=post)
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        return run, host, posts, live
+
+    def test_hq_selection_proof_retries_with_the_next_satisfier(self):
+        """A posted select the engine rejects retries with the next satisfier.
+
+        H39 mission 22: the driver posted selects for [51, 20, 58, 73, 55],
+        but only [51, 58, 73, 55] ever held in `seats[0].selection` — PC 20
+        (the sole `LittleJohnCarry` carrier the driver picked) is
+        `selected: false` in the deadline surface and char 22 never entered
+        `mission_team_indices`, so `StartMission` never enabled. The walk's
+        quota filled with the other four, in arrival order. The driver must
+        proof-read the selection after posting: when a required carrier is
+        not in-engine selected, it re-selects the next satisfier of that
+        requirement (PC 63) before any deployment message is posted.
+        """
+        def selected_by_read(count, live_selected):
+            # The compose-time read publishes nobody selected; every later
+            # read publishes the live selection minus PC 20, which the engine
+            # never held despite the posted select.
+            if count == 1:
+                return set()
+            return live_selected - {20}
+
+        run, host, posts, live = self.hq_proof_run(selected_by_read)
+
+        run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_selection_proof_failed", names)
+        detail = next(
+            call.kwargs for call in run.events.event.call_args_list
+            if call.args[0] == "hq_selection_proof_failed")
+        self.assertEqual(detail["pc_ids"], [20])
+        self.assertEqual(detail["requirement"], "action=LittleJohnCarry")
+        selected_posts = [body["SelectPc"]["pc_id"]["Pc"] for _, _, body in posts
+                          if isinstance(body, dict) and "SelectPc" in body]
+        self.assertEqual(selected_posts, [51, 20, 58, 73, 55, 63])
+
+    def test_hq_selection_proof_fails_loudly_when_no_satisfier_holds(self):
+        """No held satisfier for a requirement fails before deploying.
+
+        When every `LittleJohnCarry` carrier the driver can pick is absent
+        from the in-engine selection, composing must name the PCs and raise
+        before `CampaignSelectNextMission`/msg1000 is ever posted — never
+        commit a team the walk cannot complete and hang on `StartMission`.
+        """
+        def selected_by_read(count, live_selected):
+            if count == 1:
+                return set()
+            return live_selected - {20, 63}
+
+        run, host, posts, live = self.hq_proof_run(selected_by_read)
+
+        with self.assertRaisesRegex(suite.ScenarioDeadline, "not held"):
+            run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_selection_proof_failed", names)
+        self.assertTrue(any(
+            isinstance(body, dict) and "DispatchStartupMessage" in body
+            for _, _, body in posts) is False)
 
     def test_hq_team_composition_is_a_no_op_without_a_matching_surface(self):
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
