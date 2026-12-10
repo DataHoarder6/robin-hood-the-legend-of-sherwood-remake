@@ -318,3 +318,22 @@ build/release/CI audit; tick hotspot code audit.
   p50/p95/p99/p99.9 JSON line (`ROBIN_TICK_BENCH_JSON:`) + assert
   wall p99/p99.9 ≤20ms, TESTING.md command switched to `--release` with
   `ROBINHOOD_DATA_DIR=/home/admin/Games/robin-hood/game`.
+- **Re-verification — Spellforge/replay cluster: 5 LIVE, 2 PARTIAL, 0 FIXED.**
+  (1) Budget pcall-escape LIVE (count-hook reset before fire, plain catchable
+  Runtime error, no cumulative counter, no wall-clock anywhere in
+  `robin_spellforge`). (2) Memory pre-allocation LIVE (`check_alloc_limit`
+  zero callers; `string.rep`/`format`/`table.concat` allocate up to GiB
+  before any check). (3) Names/frame-0/attach PARTIAL (tape hash covers
+  package sha indirectly; names still peer-local; attach mutates assets
+  before adoption validation). (4) Residual nondeterminism LIVE
+  (`gcinfo`/`print`/`newproxy` reachable, `tostring(table)` arena-index based).
+  (5) Replay spool 16MiB line cap LIVE (Spellforge header / network-snapshot
+  line / continuation prefix exceed by construction; mirror preflight before
+  primary write couples spool failure to primary). (6) Browser recorder gate
+  LIVE as policy gap — no MP/browser gate in `init_recording` on either
+  platform, and an existing test asserts every live peer records; campaign
+  must decide: enforce host-only (gate + clap conflict) or correct the docs
+  and pin the submission-side seat gate as the real boundary. (7) Bounds
+  PARTIAL (`local_hashes` capped 256 fixed; `peer_hashes`/`pending_inputs`
+  still unbounded; `validate_link` still outside fallback; JSONL frame lines
+  unbounded, duplicate `h/sv/lb` last-wins).
