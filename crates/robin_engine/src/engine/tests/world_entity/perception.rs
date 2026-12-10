@@ -1126,11 +1126,126 @@ fn civilian_alert_closes_recipient_and_result_continuation_synchronously() {
 
 #[test]
 fn review_civilian_sees_soldier_deletes_friends_before_acceptance_or_refusal() {
-    use crate::ai::{AiState, StimulusType};
-    use crate::element::DetectableType;
+    use crate::ai::{AiState, Stimulus, StimulusType, Substate};
+    use crate::element::{AiBrain, DetectableType};
 
     for state in [AiState::Default, AiState::Attacking] {
-        let engine = run_synchronous_civilian_alert(state, StimulusType::EventSeesSoldier, false);
+        // Local copy of run_synchronous_civilian_alert's fixture: the shared
+        // helper runs the dispatch itself, so it cannot carry the sector
+        // this route needs. EventSeesSoldier deletes friends, then an
+        // accepted CallAlert forecasts the soldier's destination
+        // (approach_reporting_soldier), which now panics on a sector-less
+        // actor. Install one ordinary motion sector covering both actors
+        // and assign its identity to them before dispatch.
+        let sim_context = crate::sim_rng::test_context();
+        let sim = &sim_context;
+        let mut engine = EngineInner::new();
+        engine.control.frame_counter = 100;
+        engine.add_test_entity(Entity::Target(crate::element::ElementTarget {
+            element: {
+                let mut initial_element = crate::element::ElementData::default();
+                initial_element.kind = crate::element::ElementKind::Target;
+                initial_element
+            },
+            fx: Default::default(),
+            target: Default::default(),
+        }));
+        let civilian_id =
+            engine.add_test_entity(make_test_civilian(crate::element::Posture::Upright));
+        let soldier_id =
+            engine.add_test_entity(make_test_ai_soldier(crate::element::Camp::Lacklandists));
+        let mut assets = LevelAssets::new();
+        std::sync::Arc::make_mut(&mut assets.profile_manager)
+            .civilians
+            .push(crate::profiles::CivilianProfile::default());
+        complete_test_runtime_fixture(&mut engine, &mut assets);
+
+        let Entity::Civilian(civilian) = engine.ent_mut(civilian_id) else {
+            panic!("test civilian changed kind")
+        };
+        civilian.element.active = true;
+        civilian.element.set_position_map(MapPoint::new(0.0, 0.0));
+        civilian.civilian.cached_camp = crate::element::Camp::Royalists;
+        civilian.npc.ai_brain = AiBrain::Friendly(Box::new(crate::ai_friendly::FriendlyAi::new(
+            civilian_id.index(),
+        )));
+        let friendly = civilian
+            .npc
+            .ai_brain
+            .friendly_mut()
+            .expect("test civilian has FriendlyAi");
+        friendly.base.owner_entity_id = Some(civilian_id);
+        friendly.base.antagonist = Some(crate::ai::AiEntityHandle::new(soldier_id.index()));
+        friendly.base.my_reconnaissance_report.update(
+            crate::ai::ReportType::Enemy,
+            crate::ai::Position {
+                x: 300.0,
+                y: 20.0,
+                sector: None,
+                level: 0,
+            },
+        );
+        friendly.base.set_ai_state(AiState::Seeking);
+        friendly.base.current_substate = Substate::SeekingCivilianRunningToSoldier;
+        civilian.npc.detectable_lists[crate::element::DetectableType::Friend as usize].push(
+            crate::element::Detectable {
+                element: Some(soldier_id),
+                detectable_type: crate::element::DetectableType::Friend,
+                ..Default::default()
+            },
+        );
+
+        let Entity::Soldier(soldier) = engine.ent_mut(soldier_id) else {
+            panic!("test soldier changed kind")
+        };
+        soldier.element.active = true;
+        soldier.element.set_position_map(MapPoint::new(20.0, 0.0));
+        let enemy = soldier
+            .npc
+            .ai_brain
+            .enemy_mut()
+            .expect("test soldier has EnemyAi");
+        enemy.base.me = soldier_id.index();
+        enemy.base.owner_entity_id = Some(soldier_id);
+        {
+            let base = &mut enemy.base;
+            base.set_ai_state(state);
+            base.current_substate = if state == AiState::Default {
+                Substate::DefaultOnPost
+            } else {
+                Substate::AttackingSwordfight
+            };
+        };
+
+        complete_test_runtime_fixture(&mut engine, &mut assets);
+
+        engine.world.fast_grid_mut().size_map(8, 8);
+        engine.world.fast_grid_mut().allocate_layers(1);
+        let sector_index = engine.world.fast_grid_mut().add_sector(
+            crate::engine::test_support::square_sector(
+                1,
+                0,
+                MapPoint::new(-400.0, -400.0),
+                MapPoint::new(400.0, 400.0),
+            ),
+            0,
+        );
+        let index = crate::fast_find_grid::SectorIndex::new(sector_index).unwrap();
+        let sector = crate::position_interface::SectorHandle::new(1)
+            .unwrap()
+            .with_arena_index(index);
+        for id in [civilian_id, soldier_id] {
+            engine
+                .elem_mut(id)
+                .set_sector_topology(Some(sector), Some(index));
+        }
+
+        engine.dispatch_think_with_drain(
+            TickCtx::new(sim, &assets),
+            civilian_id,
+            &Stimulus::with_human(StimulusType::EventSeesSoldier, soldier_id.index()),
+        );
+
         let civilian = engine
             .world
             .entities
