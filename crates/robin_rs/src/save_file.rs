@@ -2362,7 +2362,7 @@ mod tests {
             .as_object_mut()
             .expect("v96 fixture ai.global object");
         for key in ["attribute_display", "speech_display", "door_rally_points"] {
-            assert!(global.shift_remove(key).is_some(), "injected {key}");
+            assert!(global.remove(key).is_some(), "injected {key}");
         }
         let plain_path = directory.path().join("v96-plain.json");
         fs::write(&plain_path, serde_json::to_vec(&without_legacy).unwrap()).unwrap();
