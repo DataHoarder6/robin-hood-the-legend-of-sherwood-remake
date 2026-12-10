@@ -4,8 +4,6 @@
 
 use super::runtime::TimelineFrame;
 use crate::host::Host;
-#[cfg(test)]
-use crate::multiplayer::NetEventSender;
 use crate::rewind::RewindBuffer;
 use robin_engine::engine::{Engine, LevelAssets};
 use robin_engine::engine_manager as engine_manager_api;
@@ -2013,7 +2011,7 @@ mod tests {
         validate_preflighted_content,
     };
     use crate::host::Host;
-    use crate::multiplayer::{NetChannels, NetEvent, NetOutbound};
+    use crate::multiplayer::{NetChannels, NetEvent, NetEventSender, NetOutbound};
     use crate::rewind::RewindBuffer;
     use robin_engine::campaign::Campaign;
     use robin_engine::engine::{Engine, LevelAssets};
