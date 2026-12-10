@@ -214,7 +214,9 @@ async fn initialize_worker(
     let worker = WorkerConfig::load(config_path)?;
     let server = ServerConfig::load_for_worker(&worker.server_config)?;
     anyhow::ensure!(
-        server.max_replay_bytes <= worker.limits.max_input_bytes,
+        server.max_replay_bytes
+            <= u64::try_from(worker.limits.max_input_bytes)
+                .expect("in-memory usize limit fits u64"),
         "server replay admission limit exceeds the verifier's input limit"
     );
     notifier.status("Validating the isolated verifier launcher and raw content roots")?;
