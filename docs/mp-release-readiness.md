@@ -674,3 +674,20 @@ build/release/CI audit; tick hotspot code audit.
   and documented. GroupMove omitted (synthetic level has no sectors).
   This is gate infrastructure, not the ≥60-mission/≥200-fault release
   corpus — Tier-1 (iroh proxy) and Tier-2 (production processes) remain.
+- **B2 det_math integrated locally, push HELD for version window**
+  (`64fc2862b`→`b1de25440`; coordinator-verified util 39, determinism_gate
+  5, geometry 327 green): `libm 0.2.16` promoted to direct dep of
+  `robin_util` with `force-soft-floats` (verified to win feature
+  unification; transcendental polynomials contain no fma), wrapped as
+  `robin_util::det_math` (f32/f64 sin/cos/sin_cos/tan/acos/atan/hypot/ln).
+  All tick + load-time sites swapped (~30 sites across engine/geometry/
+  level_data incl. load-time hypot in compiled_elevation/stair paths);
+  presentation-only robin_rs sites untouched. **Zero golden/re-pin changes
+  and all five determinism chains unchanged**: exercised inputs are
+  bit-identical libm-vs-glibc or 1-ulp diffs washed out by f32 casts /
+  i16/u16 quantization before hashed state (broad sweeps confirm libm is
+  genuinely active and differs in general). B1 gate is therefore a weak
+  ULP detector — equality now holds by construction (same pure-Rust libm
+  source all targets). NO version constants touched by design: NET 79 +
+  REPLAY 83 bump lands at integration with A2 in ONE commit; integration
+  branch intentionally not pushed between B2 and that bump.
