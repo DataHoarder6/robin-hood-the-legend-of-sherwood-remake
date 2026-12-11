@@ -313,95 +313,129 @@ impl NetChannels {
     ) -> Result<(), String> {
         let mut retained = Vec::new();
         let mut other = Vec::new();
-        while let Ok(event) = self.try_recv_modal_event() {
-            match event {
-                NetEvent::ModalProposal { from, proposal } if is_host => {
-                    if proposal.instance.session_id != self.session_id()? {
-                        return Err("modal acknowledgement belongs to another session".into());
-                    }
-                    if self
-                        .modal_decision(proposal.instance, &proposal.kind)?
-                        .is_some()
-                    {
-                        continue; // An acknowledgement retransmitted after completion.
-                    }
-                    if !self.modal_instance_is_active(proposal.instance, &proposal.kind)? {
-                        if !is_shared_story_modal(&proposal.kind) {
-                            retained.push(NetEvent::ModalProposal { from, proposal });
+        // Drain into `retained`/`other` first. Every exit path below
+        // requeues them before propagating an error, so a fatal event
+        // cannot strand events already pulled from the transport/modal
+        // inbox. The closure turns the drain's `?`s into a value the
+        // requeue can precede instead of an early return that skips it.
+        let drain: Result<(), String> = (|| {
+            while let Ok(event) = self.try_recv_modal_event() {
+                match event {
+                    NetEvent::ModalProposal { from, proposal } if is_host => {
+                        if proposal.instance.session_id != self.session_id()? {
+                            return Err("modal acknowledgement belongs to another session".into());
+                        }
+                        if self
+                            .modal_decision(proposal.instance, &proposal.kind)?
+                            .is_some()
+                        {
+                            continue; // An acknowledgement retransmitted after completion.
+                        }
+                        if !self.modal_instance_is_active(proposal.instance, &proposal.kind)? {
+                            if !is_shared_story_modal(&proposal.kind) {
+                                retained.push(NetEvent::ModalProposal { from, proposal });
+                                continue;
+                            }
+                            // A peer-originated proposal naming no admitted
+                            // instance is that seat's failure, not the
+                            // host session's: drop only this proposal and
+                            // keep servicing every other event. The session
+                            // layer can identify the seat (`from`) but owns
+                            // no transport detach authority — forcing a
+                            // snapshot reconnect (the only signal available
+                            // here) would punish a possibly stale/racing
+                            // retransmit with a full resync, so warn+drop.
+                            tracing::warn!(
+                                from = ?from,
+                                instance = ?proposal.instance,
+                                kind = ?proposal.kind,
+                                "dropping modal proposal for a non-active shared instance"
+                            );
                             continue;
                         }
-                        return Err(
-                            "modal acknowledgement does not name an admitted instance".into()
-                        );
-                    }
-                    // Every client outcome acknowledges that the page was
-                    // read. The host still chooses whether to continue, load,
-                    // or restart, even when peers request different actions.
-                    if requires_modal_acknowledgements(&proposal.kind) {
-                        self.record_modal_vote(
-                            proposal.instance,
-                            &proposal.kind,
+                        // Every client outcome acknowledges that the page was
+                        // read. The host still chooses whether to continue, load,
+                        // or restart, even when peers request different actions.
+                        if requires_modal_acknowledgements(&proposal.kind) {
+                            self.record_modal_vote(
+                                proposal.instance,
+                                &proposal.kind,
+                                from,
+                                proposal.result,
+                            )?;
+                            if self
+                                .unanimous_modal_result(proposal.instance, &proposal.kind)?
+                                .is_none()
+                                && let Err(error) =
+                                    self.publish_modal_progress(proposal.instance, &proposal.kind)
+                            {
+                                tracing::error!(%error, "modal progress publication failed; retaining acknowledgement");
+                            }
+                        }
+                        self.record_visible_modal_request(VisibleModalRequest {
                             from,
-                            proposal.result,
-                        )?;
-                        if self
-                            .unanimous_modal_result(proposal.instance, &proposal.kind)?
+                            instance: proposal.instance,
+                            kind: proposal.kind,
+                            result: proposal.result,
+                            requested_frame: proposal.requested_frame,
+                        })?;
+                    }
+                    NetEvent::ModalDecision(decision) => {
+                        if is_host {
+                            return Err(
+                                "host received a remote authoritative modal decision".into()
+                            );
+                        }
+                        self.retain_modal_decision(decision)?;
+                    }
+                    NetEvent::ModalProgress(progress) => {
+                        if progress.instance.session_id != self.session_id()? {
+                            return Err("modal progress belongs to another session".into());
+                        }
+                        if is_host {
+                            // The transport supplies authenticated roster names.
+                            self.set_modal_player_names(progress.player_names);
+                        } else if self
+                            .modal_decision(progress.instance, &progress.kind)?
                             .is_none()
-                            && let Err(error) =
-                                self.publish_modal_progress(proposal.instance, &proposal.kind)
                         {
-                            tracing::error!(%error, "modal progress publication failed; retaining acknowledgement");
+                            self.apply_modal_progress(&progress)?;
+                            // Admission consumes this opening once its boundary is reached.
+                            if is_shared_story_modal(&progress.kind)
+                                && !self
+                                    .modal_instance_is_active(progress.instance, &progress.kind)?
+                            {
+                                let mut sync = self
+                                    .modal_sync
+                                    .lock()
+                                    .map_err(|_| "modal state lock poisoned")?;
+                                sync.pending_openings.retain(|old| {
+                                    old.instance != progress.instance || old.kind != progress.kind
+                                });
+                                sync.pending_openings.push(progress);
+                            }
                         }
                     }
-                    self.record_visible_modal_request(VisibleModalRequest {
-                        from,
-                        instance: proposal.instance,
-                        kind: proposal.kind,
-                        result: proposal.result,
-                        requested_frame: proposal.requested_frame,
-                    })?;
+                    event @ NetEvent::ModalProposal { .. } => retained.push(event),
+                    event => other.push(event),
                 }
-                NetEvent::ModalDecision(decision) => {
-                    if is_host {
-                        return Err("host received a remote authoritative modal decision".into());
-                    }
-                    self.retain_modal_decision(decision)?;
+            }
+            Ok(())
+        })();
+        let mut pending_error = drain.err();
+        for event in retained {
+            if let Err(error) = self.defer_modal_event(event) {
+                if pending_error.is_none() {
+                    pending_error = Some(error);
+                } else {
+                    tracing::error!(%error, "modal event requeue also failed");
                 }
-                NetEvent::ModalProgress(progress) => {
-                    if progress.instance.session_id != self.session_id()? {
-                        return Err("modal progress belongs to another session".into());
-                    }
-                    if is_host {
-                        // The transport supplies authenticated roster names.
-                        self.set_modal_player_names(progress.player_names);
-                    } else if self
-                        .modal_decision(progress.instance, &progress.kind)?
-                        .is_none()
-                    {
-                        self.apply_modal_progress(&progress)?;
-                        // Admission consumes this opening once its boundary is reached.
-                        if is_shared_story_modal(&progress.kind)
-                            && !self.modal_instance_is_active(progress.instance, &progress.kind)?
-                        {
-                            let mut sync = self
-                                .modal_sync
-                                .lock()
-                                .map_err(|_| "modal state lock poisoned")?;
-                            sync.pending_openings.retain(|old| {
-                                old.instance != progress.instance || old.kind != progress.kind
-                            });
-                            sync.pending_openings.push(progress);
-                        }
-                    }
-                }
-                event @ NetEvent::ModalProposal { .. } => retained.push(event),
-                event => other.push(event),
             }
         }
-        for event in retained {
-            self.defer_modal_event(event)?;
-        }
         self.defer_events(other);
+        if let Some(error) = pending_error {
+            return Err(error);
+        }
         if is_host {
             self.expire_modal_acks(now_ms, expired)?;
             let active: Vec<_> = self
@@ -1803,6 +1837,138 @@ mod tests {
                 .service_modal_session(false, 0, &mut |_, _, _| {})
                 .unwrap_err()
                 .contains("conflicting")
+        );
+    }
+
+    /// A peer with the valid session id fabricates a shared-story proposal
+    /// for an instance that was never admitted. Only that proposal fails:
+    /// the valid event queued ahead of it survives the drain and the host
+    /// session keeps servicing genuine proposals.
+    #[test]
+    fn host_drops_bogus_shared_modal_proposal_without_failing_session() {
+        let (host, host_in, _host_out) = fixture();
+        let session_id = host.session_id().unwrap();
+        // A valid non-modal event queued ahead of the bogus proposal: the
+        // drain pulls it into `other` before it can fail the session.
+        host_in.send(NetEvent::Note("valid".into())).unwrap();
+        host_in
+            .send(NetEvent::ModalProposal {
+                from: PlayerId(1),
+                proposal: ModalProposal {
+                    instance: ModalInstanceId {
+                        session_id,
+                        opened_frame: 0,
+                        occurrence: 99,
+                    },
+                    kind: ModalKind::Dialog { dialog_id: 4242 },
+                    result: DialogResult::Completed,
+                    requested_frame: 0,
+                },
+            })
+            .unwrap();
+        host.service_modal_session(true, 0, &mut |_, _, _| {})
+            .unwrap();
+        assert!(
+            matches!(
+                host.try_recv_event(),
+                Ok(NetEvent::Note(note)) if note == "valid"
+            ),
+            "the valid event ahead of the bogus proposal must not be lost"
+        );
+        assert!(
+            host.try_recv_modal_event().is_err(),
+            "the bogus proposal must be dropped, not retained"
+        );
+        // The session continues: a genuine proposal for an admitted,
+        // presented instance still completes the page.
+        host.modal_effect_admission()
+            .admit(std::slice::from_ref(&story()))
+            .unwrap();
+        let instance = host.present_modal(&story(), true).unwrap();
+        host.submit_modal_outcome(instance, &story(), DialogResult::Completed, true)
+            .unwrap();
+        host_in
+            .send(NetEvent::ModalProposal {
+                from: PlayerId(1),
+                proposal: ModalProposal {
+                    instance,
+                    kind: story(),
+                    result: DialogResult::Completed,
+                    requested_frame: 0,
+                },
+            })
+            .unwrap();
+        host.service_modal_session(true, 0, &mut |_, _, _| {})
+            .unwrap();
+        assert_eq!(
+            host.modal_decision(instance, &story()).unwrap(),
+            Some(DialogResult::Completed)
+        );
+    }
+
+    /// The drain restructured around requeue: even when a later event is a
+    /// genuine fatal error (a remote authoritative decision reaching the
+    /// host), events already drained into the retained/other sets are
+    /// pushed back before the error propagates.
+    #[test]
+    fn modal_session_error_path_requeues_retained_and_other_events() {
+        let (host, host_in, _) = fixture();
+        let session_id = host.session_id().unwrap();
+        // Retained: a non-shared proposal naming no active instance.
+        let retained_proposal = ModalProposal {
+            instance: ModalInstanceId {
+                session_id,
+                opened_frame: 0,
+                occurrence: 7,
+            },
+            kind: ModalKind::MissionState {
+                kind: crate::player_command::MissionStateModalKind::LeaveMissionNow,
+            },
+            result: DialogResult::Completed,
+            requested_frame: 0,
+        };
+        host_in
+            .send(NetEvent::ModalProposal {
+                from: PlayerId(1),
+                proposal: retained_proposal.clone(),
+            })
+            .unwrap();
+        // Other: a non-modal event for the ordinary session drain.
+        host_in.send(NetEvent::Note("keep me".into())).unwrap();
+        // Fatal: the host must never receive an authoritative decision.
+        host_in
+            .send(NetEvent::ModalDecision(ModalDecision {
+                instance: ModalInstanceId {
+                    session_id,
+                    opened_frame: 0,
+                    occurrence: 1,
+                },
+                kind: story(),
+                result: DialogResult::Completed,
+                decision_frame: 0,
+            }))
+            .unwrap();
+        assert!(
+            host.service_modal_session(true, 0, &mut |_, _, _| {})
+                .unwrap_err()
+                .contains("remote authoritative modal decision"),
+            "genuine fatal errors keep failing the service…"
+        );
+        // …but only after requeueing what the drain already pulled in.
+        assert!(
+            matches!(
+                host.try_recv_modal_event(),
+                Ok(NetEvent::ModalProposal { from, proposal })
+                    if from == PlayerId(1) && proposal == retained_proposal
+            ),
+            "the retained proposal must be requeued on the error path"
+        );
+        assert!(
+            matches!(
+                host.try_recv_event(),
+                Ok(NetEvent::Note(note)) if note == "keep me"
+            ),
+            "the other event must be requeued on the error path"
         );
     }
 }

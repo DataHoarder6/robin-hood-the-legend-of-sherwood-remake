@@ -963,6 +963,126 @@ async fn commit_frames_are_drained_before_the_endpoint_closes() {
     assert!(context.commit_drain.lock().is_none());
 }
 
+/// A detached peer whose writer queue closed before the commit fan-out
+/// must not panic the pump or strand the peers and host behind it: the
+/// closed seat is skipped (it resyncs via the continuation) and every
+/// remaining send — peer and host — still happens exactly once.
+#[test]
+fn closed_writer_at_commit_detaches_only_that_peer() {
+    let (context, events) = dispatch_test_context();
+    let id = robin_engine::multiplayer::SnapshotTransitionId {
+        session_id: context.session_id,
+        sequence: 1,
+    };
+    let (tx1, rx1) = unbounded_channel();
+    drop(rx1);
+    let (tx2, mut rx2) = unbounded_channel();
+    super::commit_snapshot_transition(&context, Some((id, vec![(1, tx1), (2, tx2)])));
+    assert!(
+        matches!(
+            rx2.try_recv(),
+            Ok(super::NetMsg::CommitSnapshotTransition { id: got }) if got == id
+        ),
+        "the live peer still receives its commit"
+    );
+    assert!(
+        rx2.try_recv().is_err(),
+        "the live peer receives exactly one commit"
+    );
+    assert!(
+        matches!(
+            events.try_recv(),
+            Ok(NetEvent::CommitSnapshotTransition { id: got }) if got == id
+        ),
+        "the host still receives its commit"
+    );
+    assert!(
+        matches!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "the host receives exactly one commit and no Fatal"
+    );
+    assert!(
+        !context.cancellation.load(super::Ordering::Acquire),
+        "a closed detached writer must not fail the server"
+    );
+}
+
+/// Required fan-out past a closed first writer: every live peer still
+/// receives the control, only the closed generation is detached, and
+/// the session does not fail.
+#[test]
+fn required_broadcast_continues_past_closed_writer() {
+    use robin_engine::multiplayer::{ModalDecision, ModalInstanceId};
+    use robin_engine::player_command::{DialogResult, ModalKind};
+    let (context, events) = dispatch_test_context();
+    *context.peers.lock() = ServerPeers::new(4);
+    let (tx1, rx1) = unbounded_channel();
+    context
+        .peers
+        .lock()
+        .sessions
+        .claim_seat(PeerOwner::Native([1; 32]), "closed", tx1)
+        .unwrap();
+    drop(rx1);
+    let (tx2, mut rx2) = unbounded_channel();
+    context
+        .peers
+        .lock()
+        .sessions
+        .claim_seat(PeerOwner::Native([2; 32]), "live2", tx2)
+        .unwrap();
+    let (tx3, mut rx3) = unbounded_channel();
+    context
+        .peers
+        .lock()
+        .sessions
+        .claim_seat(PeerOwner::Native([3; 32]), "live3", tx3)
+        .unwrap();
+    let message = NetMsg::ModalDecision(ModalDecision {
+        instance: ModalInstanceId {
+            session_id: context.session_id,
+            opened_frame: 10,
+            occurrence: 1,
+        },
+        kind: ModalKind::PopupText { text_id: 17 },
+        result: DialogResult::Completed,
+        decision_frame: 10,
+    });
+    assert!(
+        super::super::server_dispatch::broadcast_msg_required(&context, message.clone()).is_ok(),
+        "one closed writer must not fail the required broadcast"
+    );
+    for receiver in [&mut rx2, &mut rx3] {
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(NetMsg::ModalDecision(decision))
+                if decision.instance.session_id == context.session_id
+                    && decision.instance.opened_frame == 10
+                    && decision.instance.occurrence == 1
+                    && decision.kind == ModalKind::PopupText { text_id: 17 }
+                    && decision.result == DialogResult::Completed
+                    && decision.decision_frame == 10
+        ));
+        assert!(
+            receiver.try_recv().is_err(),
+            "exactly one copy per live peer"
+        );
+    }
+    {
+        let peers = context.peers.lock();
+        assert!(
+            peers.sessions.sender(&1).is_none(),
+            "the closed generation is detached"
+        );
+        assert!(peers.sessions.sender(&2).is_some());
+        assert!(peers.sessions.sender(&3).is_some());
+    }
+    assert!(
+        matches!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "no Fatal reached the host event channel"
+    );
+    assert!(!context.cancellation.load(super::Ordering::Acquire));
+}
+
 #[tokio::test]
 async fn commit_drain_deadline_releases_a_peer_that_never_writes() {
     let (context, _events) = dispatch_test_context();

@@ -489,17 +489,46 @@ pub(super) fn commit_snapshot_transition(
         senders: senders.clone(),
         written,
     });
-    for (_, sender) in &senders {
-        sender
+    // A detached peer whose writer queue already closed will resync to
+    // the replacement mission through the continuation published above;
+    // skipping it must never abort delivery to the remaining peers (or
+    // the host) halfway through the commit.
+    let mut closed = Vec::new();
+    for (seat, sender) in &senders {
+        if sender
             .send(NetMsg::CommitSnapshotTransition { id })
-            .unwrap_or_else(|_| {
-                panic!("snapshot transition commit queue closed before peer delivery")
-            });
+            .is_err()
+        {
+            let seat = *seat;
+            tracing::warn!(
+                seat,
+                transition = ?id,
+                "multiplayer: snapshot transition commit writer closed; peer will resync to the replacement mission"
+            );
+            closed.push(seat);
+        }
     }
-    context
+    // A closed writer can never produce its commit frame: release its
+    // bounded drain now instead of stranding it until the deadline.
+    for seat in closed {
+        notify_commit_frame_written(context, seat);
+    }
+    if context
         .incoming_tx
         .send(NetEvent::CommitSnapshotTransition { id })
-        .unwrap_or_else(|_| panic!("snapshot transition host event channel is closed"));
+        .is_err()
+    {
+        tracing::error!(
+            transition = ?id,
+            "multiplayer: snapshot transition host event channel is closed"
+        );
+        fail_server(
+            context,
+            MultiplayerError::ChannelClosed(
+                "snapshot transition host event channel is closed".into(),
+            ),
+        );
+    }
     // The detached writer queues are kept open by the drain above until the
     // runtime has seen every seat's commit frame. Dropping them here races the
     // writer and lets the client read `connection lost` instead of the commit

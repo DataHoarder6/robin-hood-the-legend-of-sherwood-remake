@@ -300,45 +300,95 @@ fn begin_host_snapshot_transition(
         id.session_id, context.session_id,
         "host snapshot transition belongs to another multiplayer session"
     );
-    let committed = {
+    let (committed, detached, all_closed) = {
         let mut peers = context.peers.lock();
         assert!(
             peers.transitions.pending().is_none(),
             "another multiplayer snapshot transition is already pending"
         );
-        let awaiting = peers
+        let to_send: Vec<(u8, UnboundedSender<NetMsg>)> = peers
             .sessions
             .senders()
-            .map(|(seat, _)| seat)
-            .copied()
-            .collect::<HashSet<_>>();
+            .map(|(seat, sender)| (*seat, sender.clone()))
+            .collect();
         let now_ms = super::elapsed_ms(context);
         let deadline_ms = now_ms.saturating_add(transition_budget_ms(&payload));
         tracing::info!(
             transition = ?id,
             payload_bytes = super::server_protocol::payload_bytes(&payload),
             budget_ms = transition_budget_ms(&payload),
-            awaiting = ?awaiting,
+            awaiting = ?to_send.iter().map(|(seat, _)| seat).collect::<Vec<_>>(),
             "multiplayer: snapshot transition prepared"
         );
-        peers.transitions.begin(PendingSnapshotTransition {
+        let prepare = NetMsg::PrepareSnapshotTransition {
             id,
             payload: payload.clone(),
-            awaiting,
-            answered: HashSet::new(),
-            started_ms: now_ms,
-            deadline_ms,
-        });
-        let prepare = NetMsg::PrepareSnapshotTransition { id, payload };
+        };
         // Keep the peer-state lock until every current writer has
         // queued Prepare. Otherwise its reader could disconnect,
-        // empty the readiness set, and queue Commit first.
-        for sender in peers.sessions.senders().map(|(_, sender)| sender) {
-            queue_peer_message(sender, prepare.clone(), Delivery::Required)?;
+        // empty the readiness set, and queue Commit first. A writer
+        // that already closed detaches only its own generation (it
+        // resyncs from the replacement snapshot) and is excluded from
+        // the barrier instead of aborting Prepare for every other peer.
+        let mut closed = Vec::new();
+        for (seat, sender) in &to_send {
+            if queue_peer_message(sender, prepare.clone(), Delivery::Required).is_err() {
+                tracing::warn!(
+                    seat = *seat,
+                    transition = ?id,
+                    "multiplayer: snapshot transition prepare writer closed; detaching peer"
+                );
+                closed.push(*seat);
+            }
         }
-        take_committed_snapshot_transition(&mut peers)
+        let mut detached = Vec::new();
+        for seat in &closed {
+            if peers
+                .sessions
+                .sender(seat)
+                .is_some_and(|sender| sender.is_closed())
+                && let Some(sender) = peers.sessions.detach_writer(seat)
+            {
+                let _ = sender.send(NetMsg::ReconnectRequired {
+                    reason: "snapshot transition prepare could not be delivered to this peer"
+                        .into(),
+                });
+                detached.push(*seat);
+            }
+        }
+        let awaiting = to_send
+            .iter()
+            .map(|(seat, _)| *seat)
+            .filter(|seat| !closed.contains(seat))
+            .collect::<HashSet<_>>();
+        // Delivery failed for every live peer: fail like the required
+        // broadcast instead of beginning a barrier nobody can answer.
+        // No writers at all is the pre-existing host-alone commit.
+        let all_closed = awaiting.is_empty() && !to_send.is_empty();
+        let committed = if all_closed {
+            None
+        } else {
+            peers.transitions.begin(PendingSnapshotTransition {
+                id,
+                payload: payload.clone(),
+                awaiting,
+                answered: HashSet::new(),
+                started_ms: now_ms,
+                deadline_ms,
+            });
+            take_committed_snapshot_transition(&mut peers)
+        };
+        (committed, detached, all_closed)
     };
+    if !detached.is_empty() {
+        super::publish_session_seats(context);
+    }
     commit_snapshot_transition(context, committed);
+    if all_closed {
+        return Err(MultiplayerError::ChannelClosed(
+            "snapshot transition prepare delivery failed for every connected peer".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -467,8 +517,30 @@ fn broadcast_with_delivery(
     Ok(())
 }
 
-/// Queue an authoritative message for every currently connected peer. A
-/// closed writer queue is a fatal session split, not a best-effort diagnostic.
+/// Detach one seat's writer only while it is still the closed queue
+/// collected by the caller. The check and the detach take the same lock;
+/// the pump also holds the session-dispatch authority, so a replacement
+/// generation cannot slip its live writer into this detach.
+fn detach_closed_writer(context: &ServerContext, seat: u8) -> Option<UnboundedSender<NetMsg>> {
+    let mut peers = context.peers.lock();
+    if peers
+        .sessions
+        .sender(&seat)
+        .is_some_and(|sender| sender.is_closed())
+    {
+        peers.sessions.detach_writer(&seat)
+    } else {
+        None
+    }
+}
+
+/// Queue an authoritative message for every currently connected peer.
+///
+/// A closed writer detaches only its own generation (the stale-input
+/// path's machinery: it resyncs from a snapshot on reconnect) and never
+/// aborts delivery to the remaining peers. The session fails only when
+/// delivery to every live peer failed — no peer received the control
+/// the host has already committed to.
 pub(super) fn broadcast_msg_required(
     context: &ServerContext,
     msg: NetMsg,
@@ -486,12 +558,45 @@ pub(super) fn broadcast_msg_required(
             .map(|(seat, sender)| (*seat, sender.clone()))
             .collect()
     };
-    for (seat, sender) in to_send {
-        queue_peer_message(&sender, msg.clone(), Delivery::Required).map_err(|_| {
-            MultiplayerError::ChannelClosed(
-                format!("authoritative multiplayer send queue for seat {seat} is closed").into(),
+    if to_send.is_empty() {
+        return Ok(());
+    }
+    let mut delivered = 0usize;
+    let mut closed = Vec::new();
+    for (seat, sender) in &to_send {
+        match queue_peer_message(sender, msg.clone(), Delivery::Required) {
+            Ok(()) => delivered += 1,
+            Err(error) => {
+                tracing::warn!(
+                    seat = *seat,
+                    %error,
+                    "multiplayer: required broadcast writer closed; detaching peer for snapshot resync"
+                );
+                closed.push(*seat);
+            }
+        }
+    }
+    let mut detached = Vec::new();
+    for seat in &closed {
+        if let Some(sender) = detach_closed_writer(context, *seat) {
+            let _ = sender.send(NetMsg::ReconnectRequired {
+                reason: "authoritative broadcast could not be delivered to this peer".into(),
+            });
+            detached.push(*seat);
+        }
+    }
+    if !detached.is_empty() {
+        // Detached seats left the simulation until they reconnect, so no
+        // shared page may await them meanwhile.
+        super::publish_session_seats(context);
+    }
+    if delivered == 0 {
+        return Err(MultiplayerError::ChannelClosed(
+            format!(
+                "authoritative multiplayer delivery failed for every connected peer (seats {closed:?})"
             )
-        })?;
+            .into(),
+        ));
     }
     Ok(())
 }
