@@ -660,3 +660,17 @@ build/release/CI audit; tick hotspot code audit.
   module requiring all five cases (no workflow change needed). Unproven
   remains: Windows MSVC libm (Tier-2 parity-cross), tan constants,
   sim_timeline ln, out-of-exercised-range inputs.
+- **Tier-0 soak harness integrated** (`367475ab5`→`b268936d1`;
+  coordinator-verified soak 4 in 19.6s + modal_session_ 3 green):
+  seeded fault-injecting Link over the full NetEvent surface (legacy modal
+  path preserved verbatim when fault mode off), QUIC-faithful lane model
+  (control/modal delay+dup FIFO; gameplay delay/reorder + loss-as-reconnect;
+  advisory droppable), 20 seeds × 600 frames with modal + disconnect
+  injection per run — **zero anomalies**: hash equality at every settled
+  25-frame boundary, modal exactly-once, seats/selection preserved.
+  Two divergences during development were harness-fixture artifacts
+  (asymmetric pending-input queues; frame-133 start leaving host journal
+  unseeded — soak starts at frame 0 like production hosts), fixed in-harness
+  and documented. GroupMove omitted (synthetic level has no sectors).
+  This is gate infrastructure, not the ≥60-mission/≥200-fault release
+  corpus — Tier-1 (iroh proxy) and Tier-2 (production processes) remain.
