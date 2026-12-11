@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::coordinates::{MapPoint, MapSize};
 use crate::element::EntityId;
+use robin_util::det_math;
 
 /// A seen hostile remains targetable for this many frames to avoid edge flicker.
 pub const SPOTTED_HYSTERESIS_FRAMES: u32 = 12;
@@ -669,8 +670,8 @@ fn circle_region(center: MapPoint, radius: f32) -> MultiPolygon<f32> {
         .map(|index| {
             let angle = std::f32::consts::TAU * index as f32 / SEGMENTS as f32;
             Coord {
-                x: center.x + radius * angle.cos(),
-                y: center.y + radius * angle.sin(),
+                x: center.x + radius * det_math::cos_f32(angle),
+                y: center.y + radius * det_math::sin_f32(angle),
             }
         })
         .collect();

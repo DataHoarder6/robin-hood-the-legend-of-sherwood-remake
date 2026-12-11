@@ -10,6 +10,8 @@ use crate::tactical_control::{
     CombatStance, TacticalDuty, TacticalFormation, TacticalPinnedGroup, TacticalUnitOrder,
 };
 
+use robin_util::det_math;
+
 use super::movement::{CIRCULAR_DISPATCH_RADIUS, GROUP_LIMIT_MAX};
 use super::{EngineInner, LevelAssets};
 
@@ -205,7 +207,7 @@ fn box_offsets(roles: &[FormationRole]) -> Vec<MapPoint> {
     for index in 0..outer_count {
         let angle =
             std::f32::consts::FRAC_PI_4 + std::f32::consts::TAU * index as f32 / outer_count as f32;
-        let direction = MapPoint::new(angle.cos(), angle.sin());
+        let direction = MapPoint::new(det_math::cos_f32(angle), det_math::sin_f32(angle));
         let scale = (half_width / direction.x.abs()).min(half_depth / direction.y.abs());
         offsets.push(MapPoint::new(direction.x * scale, direction.y * scale));
     }

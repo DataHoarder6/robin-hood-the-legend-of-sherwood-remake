@@ -1,5 +1,6 @@
 //! AI and non-player actor data and local behavior.
 use super::*;
+use robin_util::det_math;
 
 /// A detectable entity tracked by NPC vision.
 #[derive(
@@ -402,7 +403,7 @@ impl Default for AiActorData {
             view_radius_step: 10,
             view_alpha_start: crate::ai_vision::ALPHA_START,
             view_longrange_radius_factor: 1.0,
-            view_half_aperture_cosine: crate::ai_vision::NORMAL_HALF_APERTURE.cos(),
+            view_half_aperture_cosine: det_math::cos_f32(crate::ai_vision::NORMAL_HALF_APERTURE),
             view_future_half_aperture: crate::ai_vision::NORMAL_HALF_APERTURE,
             view_half_aperture_step: crate::parameters_ai::HALF_APERTURE_STEP,
             view_half_aperture_changes: false,

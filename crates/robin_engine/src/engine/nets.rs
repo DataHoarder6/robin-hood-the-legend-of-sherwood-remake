@@ -26,6 +26,7 @@ use crate::coordinates::MapPoint;
 use crate::coordinates::WorldVec3D;
 use crate::element::{Command, Entity, EntityId};
 use crate::engine::TickCtx;
+use robin_util::det_math;
 
 // ─── Constants ───────────────────────────────────────────────────────
 
@@ -998,7 +999,7 @@ impl EngineInner {
 /// Rotate a 2D vector by `angle` radians. Used by the
 /// crumple-detection 8-point ring iteration.
 fn rotate_2d((x, y): (f32, f32), angle: f32) -> (f32, f32) {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = det_math::sin_cos_f32(angle);
     (x * c - y * s, x * s + y * c)
 }
 

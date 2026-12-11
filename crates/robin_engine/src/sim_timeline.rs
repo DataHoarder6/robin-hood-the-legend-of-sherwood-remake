@@ -18,6 +18,7 @@ use web_time::Instant;
 
 use crate::engine::{Engine, LevelAssets, SimulationFrameOutput};
 use crate::player_command::PlayerInput;
+use robin_util::det_math;
 
 /// Dense recent rollback snapshots retained for multiplayer correction.
 /// Two seconds at the fixed 25 Hz sim rate.
@@ -771,7 +772,7 @@ fn exponential_bucket(age_frames: u32, interval: u32, growth: f32) -> u32 {
         return 0;
     }
     let ratio = age_frames as f32 / interval as f32;
-    (ratio.ln() / growth.ln()).floor() as u32 + 1
+    (det_math::ln_f32(ratio) / det_math::ln_f32(growth)).floor() as u32 + 1
 }
 
 fn validate_replay_boundary(checkpoint_frame: u32, target_frame: u32) -> Result<(), ReplayError> {

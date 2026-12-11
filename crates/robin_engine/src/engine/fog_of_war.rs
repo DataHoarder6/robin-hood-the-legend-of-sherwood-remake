@@ -14,6 +14,7 @@ use geo::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
+use robin_util::det_math;
 use std::collections::BTreeMap;
 
 /// Fog view distance relative to the mission's standard vision radius.
@@ -535,8 +536,8 @@ fn fog_map_domains(
         closed_line_string((0..CIRCLE_SEGMENTS).map(|index| {
             let angle = std::f32::consts::TAU * index as f32 / CIRCLE_SEGMENTS as f32;
             Coord {
-                x: center.x + radius * angle.cos(),
-                y: center.y + radius * angle.sin(),
+                x: center.x + radius * det_math::cos_f32(angle),
+                y: center.y + radius * det_math::sin_f32(angle),
             }
         })),
         Vec::new(),

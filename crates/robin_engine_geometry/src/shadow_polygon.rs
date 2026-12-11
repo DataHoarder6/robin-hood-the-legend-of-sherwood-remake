@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::position_interface::PlaneZCoeffs;
 use crate::sight_obstacle::{ObstaclePoint, SightObstacle};
+use robin_util::det_math;
 
 // ── Constants ─────────────────────────────────────────────────────
 /// Re-export of [`crate::position_interface::ASPECT_RATIO`].
@@ -281,7 +282,7 @@ fn project_vertex(
     let fraction = relative_height / viewer_height;
     let dx = point.x - viewer[0];
     let dy = point.y - viewer[1];
-    let distance = dx.hypot(dy);
+    let distance = det_math::hypot_f32(dx, dy);
     let horizon_scale = if distance > 0.001 {
         far_distance / distance
     } else {
@@ -336,7 +337,7 @@ fn project_eye_plane_shadow(
         .flat_map(|&point| {
             let dx = point.x - viewer[0];
             let dy = point.y - viewer[1];
-            let distance = dx.hypot(dy);
+            let distance = det_math::hypot_f32(dx, dy);
             let scale = if distance > 0.001 {
                 far_distance / distance
             } else {

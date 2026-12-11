@@ -10,6 +10,7 @@ use crate::engine::TickCtx;
 use crate::position_interface::SectorHandle;
 use crate::sequence::MoveFlags;
 use crate::sequence::SequenceElementRef;
+use robin_util::det_math;
 
 /// `(position, sector, current gameplay point)` of the FinalTol seek target.
 type LiveSeekTarget = Option<(MapPoint, Option<SectorHandle>, Option<MapPoint>)>;
@@ -467,7 +468,7 @@ impl EngineInner {
                         (0.0, 0.0)
                     } else {
                         let heading = (elem.direction() as f32) * std::f32::consts::PI / 8.0;
-                        (heading.cos(), heading.sin())
+                        (det_math::cos_f32(heading), det_math::sin_f32(heading))
                     };
                     let angle = combat_movement_angle((dx, dy), facing);
                     // MovingSword and MovingFastSword both use the

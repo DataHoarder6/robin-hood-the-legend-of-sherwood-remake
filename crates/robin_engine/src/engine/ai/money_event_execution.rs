@@ -4,6 +4,7 @@ use crate::ai::{
     ReportType, Stimulus, StimulusInfo, StimulusType, Substate,
 };
 use crate::parameters_ai;
+use robin_util::det_math;
 
 impl EngineInner {
     fn money_event_timer(&mut self, owner: EntityId, duration: u32) {
@@ -473,7 +474,7 @@ impl AiOwnerCtx<'_> {
             let b = self.engine.live_ai_position(friend);
             let dx = b.x - a.x;
             let dy = b.y - a.y;
-            if dx.hypot(dy) > parameters_ai::AI_HIT_DISTANCE as f32 + 3.0 {
+            if det_math::hypot_f32(dx, dy) > parameters_ai::AI_HIT_DISTANCE as f32 + 3.0 {
                 self.duty_go_near(
                     self.engine.live_ai_position(friend),
                     parameters_ai::AI_HIT_DISTANCE,

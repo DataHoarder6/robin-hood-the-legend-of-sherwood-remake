@@ -6,6 +6,7 @@ use geo::{
 use serde::{Deserialize, Serialize};
 
 use crate::stair_navigation::{StairNavigationPlane, StairRouteStep};
+use robin_util::det_math;
 
 #[derive(
     Debug,
@@ -160,7 +161,7 @@ impl StairNavigationFloor {
                 else {
                     return false;
                 };
-                (nearest.x() - point[0]).hypot(nearest.y() - point[1]) <= tolerance
+                det_math::hypot_f64(nearest.x() - point[0], nearest.y() - point[1]) <= tolerance
             }) {
                 return Ok(patch);
             }

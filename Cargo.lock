@@ -6512,6 +6512,7 @@ dependencies = [
  "fastrand",
  "geo",
  "indexmap",
+ "libm",
  "nonmax",
  "robin_display_text",
  "serde",

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::level_data::{RawLift, RawMotionArea};
 use crate::stair_navigation::StairNavigationPlane;
 use crate::stair_navigation_floor::{StairFloorPatch, StairNavigationFloor};
+use robin_util::det_math;
 
 #[derive(
     Debug,
@@ -231,7 +232,7 @@ fn contains_rounded_anchor(boundary: &geo::Polygon<f64>, point: [f32; 2]) -> boo
     // Independently encoded f32 vertices and anchors can round to opposite
     // sides of the same edge. Match the runtime route query's error budget.
     let tolerance = point.x().abs().max(point.y().abs()).max(1.0) * f64::from(f32::EPSILON) * 2.0;
-    (closest.x() - point.x()).hypot(closest.y() - point.y()) <= tolerance
+    det_math::hypot_f64(closest.x() - point.x(), closest.y() - point.y()) <= tolerance
 }
 
 #[cfg(test)]

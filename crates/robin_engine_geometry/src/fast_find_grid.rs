@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::coordinates::{GroundBBox, MapBBox, MapPoint, MapVec, MoveBox, MoveBoxHalfDiagonal};
 use crate::geo2d;
 use geo::Rect;
+use robin_util::det_math;
 
 // ---------------------------------------------------------------------------
 // SectorIndex — nominal newtype
@@ -3824,8 +3825,8 @@ impl FastFindGrid {
         loop {
             for dir_idx in 0..16u32 {
                 let angle = dir_idx as f32 * std::f32::consts::FRAC_PI_8;
-                let vx = angle.sin();
-                let vy = -angle.cos();
+                let vx = det_math::sin_f32(angle);
+                let vy = -det_math::cos_f32(angle);
                 *bbox = initial;
                 bbox.translate(MapVec::new(vx * radius_try, vy * radius_try));
                 if self.find_authorized_position_toward_map(bbox, center_initial, layer) {

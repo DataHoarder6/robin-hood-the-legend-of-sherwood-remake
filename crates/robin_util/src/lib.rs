@@ -4,6 +4,7 @@
 
 pub mod asset_fs;
 pub mod color;
+pub mod det_math;
 mod diagnostic_only;
 pub mod display_text;
 pub mod persistence_validation;

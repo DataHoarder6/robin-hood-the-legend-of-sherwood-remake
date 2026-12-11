@@ -4,6 +4,7 @@ use super::*;
 use crate::coordinates::{GroundPoint, MapPoint};
 use crate::element::{Entity, EntityId};
 use crate::engine::TickCtx;
+use robin_util::det_math;
 
 // ─── Mouse cursor constants ─────────────────────────────────────
 
@@ -1953,7 +1954,7 @@ impl EngineInner {
             let dx = target_point.x - hand_point.x;
             let dy = (target_ground_y - hand_ground_y) * INVERSE_ASPECT_RATIO_PROJ;
             let mut radius = if rel_height > 0.0 {
-                max_range + rel_height * THROW_ANGLE_BOW.tan()
+                max_range + rel_height * det_math::tan_f32(THROW_ANGLE_BOW)
             } else {
                 max_range
             };
@@ -2786,7 +2787,7 @@ impl EngineInner {
             // expands with height × tan(angle).
             let dx = target_3d.x - hand_point.x;
             let dy = (target_3d.y - hand_point.y) * INVERSE_ASPECT_RATIO_PROJ;
-            let cone_radius = throw_radius + rel_height * THROW_ANGLE_PROJECTILE.tan();
+            let cone_radius = throw_radius + rel_height * det_math::tan_f32(THROW_ANGLE_PROJECTILE);
             dx * dx + dy * dy < cone_radius * cone_radius
         } else {
             // Same level or below — sphere range check.

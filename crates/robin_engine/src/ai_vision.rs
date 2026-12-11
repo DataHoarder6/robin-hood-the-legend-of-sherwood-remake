@@ -36,6 +36,7 @@ use crate::order::OrderType;
 use crate::position_interface::{ASPECT_RATIO, INVERSE_ASPECT_RATIO, ObstacleHandle};
 use crate::sight_obstacle::ObstacleList;
 use crate::sight_obstacle::SightObstacle;
+use robin_util::det_math;
 
 struct ViewRadiusCacheDebugConfig {
     enabled: bool,
@@ -1309,7 +1310,7 @@ pub fn sector_to_forward(sector: i16) -> (f32, f32) {
 /// light box clips to nothing, and the night-light
 /// eye-to-3D-barycentre reachability rays are never issued.
 fn rotate_unit(x: f32, y: f32, theta: f32) -> (f32, f32) {
-    let (s, c) = theta.sin_cos();
+    let (s, c) = det_math::sin_cos_f32(theta);
     (x * c - y * s, x * s + y * c)
 }
 
@@ -1664,13 +1665,13 @@ pub fn refresh_view(
             let radius_factor = 1.0
                 - drunk_factor
                     * (0.6
-                        + 0.1 * npc.drunken_cone_iterators[0].cos()
-                        + 0.1 * npc.drunken_cone_iterators[1].sin());
+                        + 0.1 * det_math::cos_f32(npc.drunken_cone_iterators[0])
+                        + 0.1 * det_math::sin_f32(npc.drunken_cone_iterators[1]));
             let aperture_factor = 1.0
                 - drunk_factor
                     * (0.2
-                        + 0.1 * npc.drunken_cone_iterators[2].sin()
-                        + 0.1 * npc.drunken_cone_iterators[3].cos());
+                        + 0.1 * det_math::sin_f32(npc.drunken_cone_iterators[2])
+                        + 0.1 * det_math::cos_f32(npc.drunken_cone_iterators[3]));
 
             npc.view_radius = (npc.view_radius as f32 * radius_factor) as u16;
             npc.real_half_aperture *= aperture_factor;
@@ -1935,7 +1936,7 @@ fn vec_angle(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     if det == 0.0 {
         return if dot > 0.0 { 0.0 } else { std::f32::consts::PI };
     }
-    let angle = f64::from(det / dot).atan() as f32;
+    let angle = det_math::atan_f64(f64::from(det / dot)) as f32;
     if dot >= 0.0 {
         angle
     } else if det > 0.0 {

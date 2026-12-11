@@ -1,5 +1,6 @@
 //! Receiving-plane boundaries rebuilt from placed, compiled asset geometry.
 use crate::level_data::{CompiledAssetGeometry, RawElevationLine};
+use robin_util::det_math;
 use rstar::{
     AABB, RTree,
     primitives::{GeomWithData, Rectangle},
@@ -80,7 +81,7 @@ fn distance_to_segment(point: Point, (a, b): Edge) -> f64 {
         ((offset[0] * direction[0] + offset[1] * direction[1]) / length2).clamp(0., 1.)
     };
     let nearest = interpolate(a, b, t);
-    (point[0] - nearest[0]).hypot(point[1] - nearest[1])
+    det_math::hypot_f64(point[0] - nearest[0], point[1] - nearest[1])
 }
 fn interpolate(a: Point, b: Point, t: f64) -> Point {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
@@ -200,7 +201,7 @@ fn clip_passage_ground_edges(
         return Ok(());
     }
     let vector = subtract(goal, source);
-    let length = vector[0].hypot(vector[1]);
+    let length = det_math::hypot_f64(vector[0], vector[1]);
     if length == 0. {
         return Ok(());
     }
@@ -370,7 +371,7 @@ fn derive_with_spatial_index(
             let inside = inside.map(f64::from);
             let middle = [f64::from(door.point_mid.0), f64::from(door.point_mid.1)];
             let direction = subtract(middle, inside);
-            let length = direction[0].hypot(direction[1]);
+            let length = det_math::hypot_f64(direction[0], direction[1]);
             if length == 0. {
                 return Err("climbing passage has an approach at its midpoint".into());
             }
@@ -500,7 +501,7 @@ fn derive_with_spatial_index(
                     continue;
                 }
                 let direction = subtract(b, a);
-                let length = direction[0].hypot(direction[1]);
+                let length = det_math::hypot_f64(direction[0], direction[1]);
                 let unit_normal = [-direction[1] / length, direction[0] / length];
                 let middle = interpolate(a, b, 0.5);
                 // A fixed probe can jump across a thin overlap or gap and emit
@@ -734,7 +735,7 @@ fn derive_with_spatial_index(
                     f64::from(point.0) - middle[0],
                     f64::from(point.1) - middle[1],
                 ];
-                let length = v[0].hypot(v[1]);
+                let length = det_math::hypot_f64(v[0], v[1]);
                 (length > 0.).then(|| v.map(|x| x / length))
             };
             let Some(inward) = toward(door.point_in) else {
