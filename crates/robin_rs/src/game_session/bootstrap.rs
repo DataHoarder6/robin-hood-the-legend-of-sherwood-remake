@@ -254,6 +254,8 @@ impl MissionBootstrap {
             descriptor.clone(),
             self.loaded.engine_rng_seed,
             self.loaded.engine_sim_config,
+            self.host.transport.net().is_some(),
+            self.host.transport.local_seat() == robin_engine::player_command::PlayerId::HOST,
         )?;
         let playing_back = args.replay_data.is_some() || args.replay.is_some();
         // Playback pins its frame-0 save markers in TimelineRuntime and replays
@@ -388,6 +390,8 @@ impl MissionBootstrap {
         let leaderboard = (contract == FrameContract::Graphical)
             .then(super::leaderboard_runtime::MissionLeaderboardRuntime::new);
         let assets = Arc::new(self.loaded.assets);
+        let local_is_host =
+            self.host.transport.local_seat() == robin_engine::player_command::PlayerId::HOST;
         let replay = match init_replay_and_rollback(
             &self.loaded.replay_campaign,
             Arc::clone(&assets),
@@ -399,6 +403,7 @@ impl MissionBootstrap {
                 sim_config: self.loaded.engine_sim_config,
             },
             self.host.transport.net().is_some(),
+            local_is_host,
             self.recorder.take(),
         ) {
             Ok(replay) => replay,
@@ -413,12 +418,8 @@ impl MissionBootstrap {
                 ));
             }
         };
-        let mut timeline = TimelineRuntime::new(
-            replay,
-            contract,
-            wait_for_multiplayer_start,
-            self.host.transport.local_seat() == robin_engine::player_command::PlayerId::HOST,
-        );
+        let mut timeline =
+            TimelineRuntime::new(replay, contract, wait_for_multiplayer_start, local_is_host);
         debug_assert_eq!(timeline.lifecycle().contract(), contract);
         timeline
             .replay_mut()
@@ -2171,6 +2172,7 @@ mod tests {
                 sim_config: bootstrap.loaded.engine_sim_config,
             },
             false,
+            true,
             None,
         )
         .unwrap();

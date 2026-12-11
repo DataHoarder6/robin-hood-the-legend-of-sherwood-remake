@@ -177,12 +177,32 @@ pub(super) fn init_recording(
     mission_assets: robin_engine::mission_assets::MissionAssetDescriptor,
     engine_rng_seed: u64,
     engine_sim_config: robin_engine::engine::SimConfig,
+    is_multiplayer: bool,
+    local_is_host: bool,
 ) -> Result<Option<crate::replay_recording::SharedReplayRecorder>, super::MissionError> {
     use super::MissionError;
     // No recording while playing back (either source).
     let is_playing_back = args.replay_data.is_some() || args.replay.is_some();
+    // D-c: a browser multiplayer client (local seat not HOST) gets no recorder
+    // at all — no competing canonical replay and no per-frame browser-storage
+    // writes. The native host's server-ordered replay is the canonical record;
+    // native clients keep their diagnostic recordings. `cfg!` keeps the wasm
+    // decision in this one place while the pure predicate stays unit-testable
+    // from native builds.
+    let is_wasm = cfg!(target_arch = "wasm32");
+    let browser_mp_client = is_wasm && is_multiplayer && !local_is_host;
+    let wants_recording =
+        should_record_local_replay(is_playing_back, args.config.capture.map_output.is_some())
+            && browser_recording_allowed(is_wasm, is_multiplayer, local_is_host);
+    if browser_mp_client && !is_playing_back {
+        tracing::info!(
+            "multiplayer: browser client does not record; the host's canonical replay is the shared record"
+        );
+    }
+    // No recording path is resolved for playback or a gated browser client;
+    // every other case keeps its previous path resolution (including errors).
     #[cfg(not(target_arch = "wasm32"))]
-    let replay_path = if is_playing_back {
+    let replay_path = if is_playing_back || browser_mp_client {
         None
     } else {
         match args.config.cli.record.clone() {
@@ -195,7 +215,7 @@ pub(super) fn init_recording(
         }
     };
     #[cfg(target_arch = "wasm32")]
-    let replay_path = if is_playing_back {
+    let replay_path = if is_playing_back || browser_mp_client {
         None
     } else {
         match crate::replay_archive::browser_recording_directory() {
@@ -217,78 +237,75 @@ pub(super) fn init_recording(
     // One-shot mission-map rendering exits before the first simulation
     // frame, so producing an empty replay (and its debug log) would only be
     // an unrelated filesystem side effect of the capture tool.
-    let mut recorder =
-        if !should_record_local_replay(is_playing_back, args.config.capture.map_output.is_some()) {
-            None
-        } else {
-            let path = replay_path.as_deref().expect("live recording path");
-            let archive = crate::replay_archive::MissionArchive::create(std::path::Path::new(path));
-            let (primary, archive) = archive
-                .and_then(|archive| Ok((archive.writer()?, archive)))
-                .map_err(|error| {
-                    MissionError::replay(format!("Failed to create mission recording: {error:#}"))
-                })?;
+    let mut recorder = if !wants_recording {
+        None
+    } else {
+        let path = replay_path.as_deref().expect("live recording path");
+        let archive = crate::replay_archive::MissionArchive::create(std::path::Path::new(path));
+        let (primary, archive) = archive
+            .and_then(|archive| Ok((archive.writer()?, archive)))
+            .map_err(|error| {
+                MissionError::replay(format!("Failed to create mission recording: {error:#}"))
+            })?;
 
-            // `mission_id` (e.g. `"Dem_Lei_MP"`, `"Sherwood"`) is the
-            // `.rhm` filename — stamped into the header so a later
-            // `--replay` picks the right mission without threading the
-            // campaign index through. `replay_campaign` is the exact clone made
-            // immediately before Engine construction; the engine-owned campaign
-            // may already have been changed by level initialization (Sherwood
-            // clears its mission team after using it to spawn PCs).
-            {
-                let writer: Box<dyn std::io::Write + Send> = Box::new(TeeWriter {
-                    primary,
-                    mirror: rpc_spool,
-                    skip_mirror_header: false,
-                });
-                let spellforge_package = assets
-                    .attachments
-                    .spellforge_runtime
-                    .as_ref()
-                    .map(|runtime| runtime.package().clone());
-                match ReplayRecorder::with_writer_and_mission_catalog(
-                    writer,
-                    mission_id.to_string(),
-                    mission_assets.clone(),
-                    engine_rng_seed,
-                    engine_sim_config,
-                    replay_campaign,
-                    spellforge_package,
-                    Some(assets.profile_manager.missions.clone()),
-                ) {
-                    Ok(rec) => {
-                        #[cfg(not(target_arch = "wasm32"))]
+        // `mission_id` (e.g. `"Dem_Lei_MP"`, `"Sherwood"`) is the
+        // `.rhm` filename — stamped into the header so a later
+        // `--replay` picks the right mission without threading the
+        // campaign index through. `replay_campaign` is the exact clone made
+        // immediately before Engine construction; the engine-owned campaign
+        // may already have been changed by level initialization (Sherwood
+        // clears its mission team after using it to spawn PCs).
+        {
+            let writer: Box<dyn std::io::Write + Send> = Box::new(TeeWriter {
+                primary,
+                mirror: rpc_spool,
+                skip_mirror_header: false,
+            });
+            let spellforge_package = assets
+                .attachments
+                .spellforge_runtime
+                .as_ref()
+                .map(|runtime| runtime.package().clone());
+            match ReplayRecorder::with_writer_and_mission_catalog(
+                writer,
+                mission_id.to_string(),
+                mission_assets.clone(),
+                engine_rng_seed,
+                engine_sim_config,
+                replay_campaign,
+                spellforge_package,
+                Some(assets.profile_manager.missions.clone()),
+            ) {
+                Ok(rec) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        crate::bug_report::set_replay(archive.directory());
+                        args.config
+                            .global_options
+                            .recording_index()
+                            .recording_started(&archive.directory().join(archive.current_chunk()));
+                        if let Err(error) =
+                            crate::set_replay_log_file(archive.directory().join("replay.debug.log"))
                         {
-                            crate::bug_report::set_replay(archive.directory());
-                            args.config
-                                .global_options
-                                .recording_index()
-                                .recording_started(
-                                    &archive.directory().join(archive.current_chunk()),
-                                );
-                            if let Err(error) = crate::set_replay_log_file(
-                                archive.directory().join("replay.debug.log"),
-                            ) {
-                                tracing::warn!("Failed to create replay log: {error}");
-                            }
+                            tracing::warn!("Failed to create replay log: {error}");
                         }
-                        tracing::info!(
-                            "Recording mission replay → {}",
-                            archive.directory().display()
-                        );
-                        Some(crate::replay_recording::SharedReplayRecorder::archived(
-                            rec, archive,
-                        ))
                     }
-                    Err(error) => {
-                        return Err(MissionError::replay(format!(
-                            "Failed to initialize replay recorder: {error}"
-                        )));
-                    }
+                    tracing::info!(
+                        "Recording mission replay → {}",
+                        archive.directory().display()
+                    );
+                    Some(crate::replay_recording::SharedReplayRecorder::archived(
+                        rec, archive,
+                    ))
+                }
+                Err(error) => {
+                    return Err(MissionError::replay(format!(
+                        "Failed to initialize replay recorder: {error}"
+                    )));
                 }
             }
-        };
+        }
+    };
 
     if let Some(recorder) = recorder.as_mut() {
         for kind in mission_start_input_taints(
@@ -357,6 +374,17 @@ fn should_record_local_replay(is_playing_back: bool, mission_start_map: bool) ->
     !is_playing_back && !mission_start_map
 }
 
+/// Platform/multiplayer recording policy (D-c), as a pure predicate so the
+/// wasm branch can be pinned from native tests: a browser build in a
+/// multiplayer session whose local seat is not the host records nothing.
+/// Browsers cannot host today, so the wasm+multiplayer+host cell is
+/// record-allowed by policy but unreachable in production. Native builds are
+/// unaffected in every cell (native clients keep diagnostic recordings), and
+/// browser single-player is unaffected.
+fn browser_recording_allowed(is_wasm: bool, is_multiplayer: bool, is_host: bool) -> bool {
+    !(is_wasm && is_multiplayer && !is_host)
+}
+
 /// Wire up replay recording / playback, the runtime rollback checker,
 /// and the hold-to-rewind snapshot buffer.
 ///
@@ -375,6 +403,7 @@ pub(super) fn init_replay_and_rollback(
     args: &crate::main_entry::MissionRequest,
     mission: ReplayMissionIdentity<'_>,
     is_multiplayer: bool,
+    local_is_host: bool,
     prepared_recorder: Option<crate::replay_recording::SharedReplayRecorder>,
 ) -> Result<ReplayAndRollback, super::MissionError> {
     let ReplayMissionIdentity {
@@ -411,6 +440,8 @@ pub(super) fn init_replay_and_rollback(
             mission_assets.clone(),
             engine_rng_seed,
             engine_sim_config,
+            is_multiplayer,
+            local_is_host,
         )?
     };
     let player = if let Some(data) = args.replay_data.clone() {
@@ -537,6 +568,8 @@ mod tests {
             .unwrap(),
             0,
             Default::default(),
+            false,
+            true,
         )
         .err()
         .expect("recording creation failure must reject setup");
@@ -595,6 +628,7 @@ mod tests {
                 sim_config: Default::default(),
             },
             false,
+            true,
             None,
         )
         .expect("raw replay rejection must precede fallible recording setup");
@@ -771,6 +805,23 @@ mod tests {
         assert!(should_record_local_replay(false, false));
         assert!(!should_record_local_replay(true, false));
         assert!(!should_record_local_replay(false, true));
+    }
+
+    #[test]
+    fn browser_mp_client_does_not_record() {
+        // The gated cell: wasm + multiplayer + joining client (seat not HOST).
+        assert!(!browser_recording_allowed(true, true, false));
+        // Wasm multiplayer host is record-allowed by policy (browsers cannot
+        // host today, so this cell is unreachable in production).
+        assert!(browser_recording_allowed(true, true, true));
+        // Browser single-player still records.
+        assert!(browser_recording_allowed(true, false, true));
+        assert!(browser_recording_allowed(true, false, false));
+        // Native everything is unaffected, including the native multiplayer
+        // client's diagnostic recording.
+        assert!(browser_recording_allowed(false, true, false));
+        assert!(browser_recording_allowed(false, true, true));
+        assert!(browser_recording_allowed(false, false, false));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
