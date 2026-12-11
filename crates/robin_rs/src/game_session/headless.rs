@@ -520,11 +520,20 @@ impl HeadlessMission {
             if let Some(net) = host.transport.net()
                 && host.transport.local_seat() == robin_engine::player_command::PlayerId::HOST
             {
-                net.set_initial_snapshot(next_frame, &manager.engine);
+                // Lazy: record the frame only; encode on this tick only
+                // when a handshake is waiting for a snapshot.
+                net.mark_initial_snapshot_dirty(next_frame, &manager.engine);
             }
         }
         frame.commit_timeline_after(timeline.current_frame());
         if !timeline_advances {
+            if let Some(net) = host.transport.net()
+                && host.transport.local_seat() == robin_engine::player_command::PlayerId::HOST
+            {
+                // Service a pending join request even while paused (the
+                // slot is reused when already at this frame).
+                net.mark_initial_snapshot_dirty(timeline.frame_number(), &manager.engine);
+            }
             timeline.commit_paused_history(frame);
         }
     }

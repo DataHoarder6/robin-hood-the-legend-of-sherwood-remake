@@ -644,6 +644,10 @@ pub(super) struct ServerContext {
     pub(super) speech_timing_locale: Option<String>,
     pub(super) frame_cursor: FrameCursor,
     pub(super) initial_snapshot: InitialSnapshot,
+    /// Lazy-encode request channel for `initial_snapshot`: handshakes bump
+    /// it, the host game loop encodes on its next tick. See
+    /// `robin_engine::multiplayer::InitialSnapshotSignal`.
+    pub(super) initial_snapshot_signal: Arc<robin_engine::multiplayer::InitialSnapshotSignal>,
     /// The game loop's seat mask: this session's simulation, published on every
     /// change so a shared page never awaits a seat that is not in it.
     pub(super) session_seats: robin_engine::multiplayer::SessionSeats,
@@ -711,6 +715,8 @@ pub struct ServerChannels {
     pub frame_cursor: FrameCursor,
     /// Latest full snapshot handed to joining peers.
     pub initial_snapshot: InitialSnapshot,
+    /// Lazy-encode signal for `initial_snapshot`, shared with the game loop.
+    pub initial_snapshot_signal: Arc<robin_engine::multiplayer::InitialSnapshotSignal>,
     /// The seats in the game loop's simulation, which a shared page may await.
     pub session_seats: robin_engine::multiplayer::SessionSeats,
 }
@@ -721,6 +727,7 @@ impl crate::multiplayer::NetChannels {
     pub fn new_server() -> (Self, ServerChannels) {
         let (channels, incoming_tx, outgoing_rx, frame_cursor, initial_snapshot) = Self::new();
         let session_seats = channels.session_seats().clone();
+        let initial_snapshot_signal = channels.initial_snapshot_signal();
         (
             channels,
             ServerChannels {
@@ -728,6 +735,7 @@ impl crate::multiplayer::NetChannels {
                 outgoing_rx,
                 frame_cursor,
                 initial_snapshot,
+                initial_snapshot_signal,
                 session_seats,
             },
         )
@@ -773,6 +781,7 @@ pub(super) fn start_server_inner(
         outgoing_rx,
         frame_cursor,
         initial_snapshot,
+        initial_snapshot_signal,
         session_seats,
     } = channels;
     let campaign_lease = campaign.reserve_server()?;
@@ -901,6 +910,7 @@ pub(super) fn start_server_inner(
         speech_timing_locale,
         frame_cursor,
         initial_snapshot,
+        initial_snapshot_signal,
         session_seats,
         content,
         cancellation: Arc::clone(&cancellation),
@@ -1335,6 +1345,60 @@ pub(super) async fn handle_incoming_peer(
     result
 }
 
+/// How long a handshake waits for the host game loop to encode a fresh
+/// snapshot after [`wait_for_initial_snapshot`] requests one. The loop
+/// services requests on its next tick (40 ms at 25 Hz) plus one encode;
+/// the bound only fires when the loop is not ticking (long modal block,
+/// shutdown), in which case the last encoded pair is sent instead.
+const INITIAL_SNAPSHOT_REQUEST_TIMEOUT: Duration = Duration::from_millis(2_000);
+
+/// Request a freshly encoded host snapshot for a handshaking peer and wait
+/// (bounded, polling) until the game loop satisfies the request. The game
+/// loop owns the engine and encodes on its own thread outside the snapshot
+/// mutex, so this never blocks on — or performs — an encode itself; it
+/// only holds the snapshot mutex briefly per poll. On timeout or shutdown
+/// the latest encoded pair (if any) is returned unchanged, preserving the
+/// previous behaviour for peers that arrive before the first publish.
+pub(super) fn wait_for_initial_snapshot(context: &ServerContext) -> Option<(u32, Vec<u8>)> {
+    let generation = context.initial_snapshot_signal.request_encode();
+    let deadline = std::time::Instant::now() + INITIAL_SNAPSHOT_REQUEST_TIMEOUT;
+    loop {
+        let encoded_frame = context
+            .initial_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(frame, _)| *frame);
+        if context
+            .initial_snapshot_signal
+            .snapshot_ready(generation, encoded_frame)
+        {
+            break;
+        }
+        if context.cancellation.load(Ordering::Acquire) {
+            tracing::debug!("initial snapshot wait abandoned on transport shutdown");
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            tracing::warn!(
+                encoded_frame,
+                dirty_frame = ?context.initial_snapshot_signal.dirty_frame(),
+                "timed out waiting for the game loop to encode a fresh initial \
+                 snapshot; sending the latest encoded pair"
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Recover the slot if a prior holder panicked instead of silently
+    // skipping the snapshot send.
+    context
+        .initial_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// Claim, opening queue publication and admission are one authority operation.
 /// All network I/O happens later in the peer task's writer.
 pub(super) fn prepare_peer_session(
@@ -1402,6 +1466,11 @@ pub(super) fn prepare_peer_session(
     // instead of trying to reproduce engine init from seed alone.
     let writer_closed = |message: &'static str| MultiplayerError::ChannelClosed(message.into());
     let opening_result = (|| -> Result<(), MultiplayerError> {
+        // Request the fresh encode before taking the peers lock: the game
+        // loop satisfies it on its next tick without needing either server
+        // lock, and the peers lock stays uncontended while waiting. The
+        // writer queue still sees Welcome queued before the snapshot.
+        let snapshot = wait_for_initial_snapshot(context);
         let p = context.peers.lock();
         {
             let sender = p.sessions.sender(&assigned_seat_u8).ok_or_else(|| {
@@ -1420,16 +1489,10 @@ pub(super) fn prepare_peer_session(
                     host_nickname: context.host_nickname.clone(),
                 })
                 .map_err(|_| writer_closed("writer queue closed before Welcome"))?;
-            // `InitialSnapshot` is a plain std mutex shared with the
-            // game loop; the snapshot value is only ever replaced
-            // wholesale, so recover it if a prior holder panicked
-            // instead of silently skipping the snapshot send.
-            let snapshot_frame = if let Some((frame, bytes)) = context
-                .initial_snapshot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-            {
+            // The snapshot was requested and awaited above; the pair is
+            // replaced wholesale by the game loop, so frame and bytes are
+            // one consistent encode.
+            let snapshot_frame = if let Some((frame, bytes)) = snapshot {
                 tracing::info!(
                     seat = assigned_seat_u8,
                     frame,

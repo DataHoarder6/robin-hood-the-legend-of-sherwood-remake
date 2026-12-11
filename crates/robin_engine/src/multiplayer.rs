@@ -40,9 +40,106 @@ pub type FrameCursor = Arc<AtomicU32>;
 
 /// Shared encoded initial-state snapshot offered by the host to joining peers.
 ///
-/// Encoding once at publication time guarantees that every peer admitted at
-/// this boundary receives byte-identical authoritative state.
+/// The slot holds only the last actually-encoded `(frame, bytes)` pair, so a
+/// reader always gets a consistent pair and an encode is never performed
+/// while this mutex is held. Per-tick freshness is tracked separately by
+/// [`InitialSnapshotSignal`]; see [`NetChannels::mark_initial_snapshot_dirty`].
 pub type InitialSnapshot = Arc<Mutex<Option<(u32, Vec<u8>)>>>;
+
+/// Lazy-encode signal shared between the host game loop (the only engine
+/// owner, hence the only writer) and transport handshake threads (readers).
+///
+/// Ownership trace: the game loop calls
+/// [`NetChannels::mark_initial_snapshot_dirty`] once per advancing tick with
+/// its live `&Engine`; a handshake reader therefore cannot encode on demand
+/// itself without an engine clone per tick. Instead the reader bumps
+/// `requested_generation`, the game loop encodes exactly once on its next
+/// mark (outside the snapshot mutex), and the reader polls
+/// [`Self::snapshot_ready`]. No reader ever waits on the engine, and no tick
+/// encodes unless a join or reconnect actually asked for a snapshot.
+#[derive(Debug)]
+pub struct InitialSnapshotSignal {
+    /// Latest frame marked by the game loop but not necessarily encoded.
+    /// `u32::MAX` means no writer has marked yet (pre-startup or a
+    /// transport-only test context with no game loop attached).
+    dirty_frame: AtomicU32,
+    /// Bumped by every handshake that wants a freshly encoded snapshot.
+    requested_generation: AtomicU64,
+    /// Highest generation an encode (or an eager publish) has satisfied.
+    satisfied_generation: AtomicU64,
+    /// Diagnostic counter: real encodes performed through `NetChannels`.
+    encode_count: AtomicU64,
+}
+
+impl Default for InitialSnapshotSignal {
+    fn default() -> Self {
+        Self {
+            dirty_frame: AtomicU32::new(u32::MAX),
+            requested_generation: AtomicU64::new(0),
+            satisfied_generation: AtomicU64::new(0),
+            encode_count: AtomicU64::new(0),
+        }
+    }
+}
+
+impl InitialSnapshotSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Handshake side: ask the game loop for a snapshot encoded at its next
+    /// mark. Returns the generation the caller should wait on.
+    pub fn request_encode(&self) -> u64 {
+        self.requested_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Whether the encoded slot identified by `encoded_frame` may be sent to
+    /// a handshake waiting on `generation` without waiting any longer.
+    pub fn snapshot_ready(&self, generation: u64, encoded_frame: Option<u32>) -> bool {
+        if self.satisfied_generation.load(Ordering::Acquire) >= generation {
+            return true;
+        }
+        match (self.dirty_frame(), encoded_frame) {
+            // No writer has ever marked: there is no game loop to encode
+            // (legacy/test contexts), so never block the handshake on one.
+            (None, _) => true,
+            // Encoded pair already matches the latest marked game state
+            // (e.g. the host is paused at that frame): sending it is exact.
+            (Some(dirty), Some(encoded)) => encoded == dirty,
+            (Some(_), None) => false,
+        }
+    }
+
+    pub fn dirty_frame(&self) -> Option<u32> {
+        let frame = self.dirty_frame.load(Ordering::Acquire);
+        (frame != u32::MAX).then_some(frame)
+    }
+
+    pub fn encode_count(&self) -> u64 {
+        self.encode_count.load(Ordering::Relaxed)
+    }
+
+    fn note_encode(&self) {
+        self.encode_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn mark_dirty(&self, frame: u32) {
+        self.dirty_frame.store(frame, Ordering::Release);
+    }
+
+    /// True while an unsatisfied handshake request is outstanding.
+    fn encode_requested(&self) -> bool {
+        self.requested_generation.load(Ordering::Acquire)
+            > self.satisfied_generation.load(Ordering::Acquire)
+    }
+
+    fn satisfy_requests(&self) {
+        self.satisfied_generation.store(
+            self.requested_generation.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+    }
+}
 
 /// Make a new [`FrameCursor`] starting at frame 0.
 pub fn new_frame_cursor() -> FrameCursor {
@@ -886,12 +983,17 @@ pub struct NetChannels {
     pub incoming: Receiver<NetEvent>,
     pub deferred_events: Arc<Mutex<std::collections::VecDeque<NetEvent>>>,
     pub frame_cursor: FrameCursor,
-    /// Latest authoritative engine snapshot the host wants to share
-    /// with newly-handshaking peers.  Set once after mission init via
-    /// [`Self::set_initial_snapshot`]; the server's handshake handler
-    /// reads it and sends `NetMsg::InitialSnapshot` to each new peer
-    /// immediately after `Welcome`.
+    /// Latest encoded authoritative engine snapshot shared with
+    /// newly-handshaking peers. Published eagerly at startup via
+    /// [`Self::publish_startup_snapshot`], then refreshed lazily: the game
+    /// loop marks frames via [`Self::mark_initial_snapshot_dirty`] and the
+    /// server's handshake handler requests an encode, waits for it, and
+    /// sends `NetMsg::InitialSnapshot` to each new peer after `Welcome`.
     pub initial_snapshot: InitialSnapshot,
+    /// Lazy-encode coordination for `initial_snapshot`, shared with the
+    /// transport so a handshake can request a fresh encode (see
+    /// [`InitialSnapshotSignal`]).
+    snapshot_signal: Arc<InitialSnapshotSignal>,
     /// Seats in this session's simulation, published by the host transport.
     session_seats: SessionSeats,
     modal_sync: Arc<Mutex<ModalSyncState>>,
@@ -926,6 +1028,7 @@ impl NetChannels {
                 deferred_events,
                 frame_cursor: Arc::clone(&cursor),
                 initial_snapshot: Arc::clone(&snapshot),
+                snapshot_signal: Arc::new(InitialSnapshotSignal::default()),
                 session_seats: session_seats.clone(),
                 modal_sync: Arc::new(Mutex::new(ModalSyncState::new(session_seats))),
                 coop_pause_barrier: Arc::new(Mutex::new(CoopPauseBarrier::new())),
@@ -984,14 +1087,79 @@ impl NetChannels {
             .clear();
     }
 
-    /// Cache an initial-state snapshot the host will offer to every
-    /// new peer that handshakes.
-    pub fn set_initial_snapshot(&self, frame: u32, engine: &Engine) {
+    /// The lazy-encode signal shared with the host transport. Handshake
+    /// readers call [`InitialSnapshotSignal::request_encode`] on it; the
+    /// game loop satisfies the request from
+    /// [`Self::mark_initial_snapshot_dirty`] or an eager publish below.
+    pub fn initial_snapshot_signal(&self) -> Arc<InitialSnapshotSignal> {
+        Arc::clone(&self.snapshot_signal)
+    }
+
+    /// How many times this channel bundle has actually encoded a snapshot.
+    /// Diagnostic seam for the lazy-publish tests and join-path logging.
+    pub fn initial_snapshot_encode_count(&self) -> u64 {
+        self.snapshot_signal.encode_count()
+    }
+
+    /// Encode outside the snapshot mutex (a handshake reader may be polling
+    /// the slot), count the encode, then swap the pair in under a brief lock.
+    fn encode_counted(&self, engine: &Engine) -> Vec<u8> {
+        let started = std::time::Instant::now();
+        let engine_bytes = engine.encode_native_snapshot();
+        self.snapshot_signal.note_encode();
+        tracing::debug!(
+            bytes = engine_bytes.len(),
+            encode_us = started.elapsed().as_micros() as u64,
+            "multiplayer initial snapshot encoded"
+        );
+        engine_bytes
+    }
+
+    fn store_encoded_snapshot(&self, frame: u32, engine_bytes: Vec<u8>) {
         *self
             .initial_snapshot
             .lock()
-            .expect("multiplayer initial snapshot lock poisoned") =
-            Some((frame, engine.encode_native_snapshot()));
+            .expect("multiplayer initial snapshot lock poisoned") = Some((frame, engine_bytes));
+        self.snapshot_signal.mark_dirty(frame);
+        self.snapshot_signal.satisfy_requests();
+    }
+
+    /// Eagerly cache an initial-state snapshot the host will offer to every
+    /// new peer that handshakes. Reserved for startup, manual-step and
+    /// rollback-recovery boundaries that must hold the exact bytes
+    /// immediately; the advancing-tick paths use
+    /// [`Self::mark_initial_snapshot_dirty`] instead.
+    pub fn set_initial_snapshot(&self, frame: u32, engine: &Engine) {
+        let engine_bytes = self.encode_counted(engine);
+        self.store_encoded_snapshot(frame, engine_bytes);
+    }
+
+    /// Cheap per-tick successor to [`Self::set_initial_snapshot`]: record the
+    /// frame (one atomic store) and encode only when a handshake has
+    /// requested a snapshot ([`InitialSnapshotSignal::encode_requested`])
+    /// and the slot is not already at `frame`. The encode runs on this
+    /// (game-loop) thread outside the snapshot mutex, so the frame/bytes
+    /// pair a reader clones is always the state at `frame`. Calling this on
+    /// paused frames with the unchanged frame services a join during pause
+    /// without re-encoding an already-current slot.
+    pub fn mark_initial_snapshot_dirty(&self, frame: u32, engine: &Engine) {
+        self.snapshot_signal.mark_dirty(frame);
+        if !self.snapshot_signal.encode_requested() {
+            return;
+        }
+        let already_current = {
+            let slot = self
+                .initial_snapshot
+                .lock()
+                .expect("multiplayer initial snapshot lock poisoned");
+            matches!(&*slot, Some((encoded_frame, _)) if *encoded_frame == frame)
+        };
+        if already_current {
+            self.snapshot_signal.satisfy_requests();
+            return;
+        }
+        let engine_bytes = self.encode_counted(engine);
+        self.store_encoded_snapshot(frame, engine_bytes);
     }
 
     /// Required commands must reach the worker. A closed worker is not an idle
@@ -1006,8 +1174,10 @@ impl NetChannels {
     /// Cache an authoritative host snapshot and push it to peers
     /// that already handshook before the cache was populated.
     pub fn publish_initial_snapshot(&self, frame: u32, engine: &Engine) -> Result<(), String> {
-        self.set_initial_snapshot(frame, engine);
-        let engine_bytes = engine.encode_native_snapshot();
+        // One encode, reused for both the handshake slot and the outbound
+        // message so every recipient gets byte-identical state.
+        let engine_bytes = self.encode_counted(engine);
+        self.store_encoded_snapshot(frame, engine_bytes.clone());
         self.send_required(NetOutbound::InitialSnapshot {
             frame,
             engine_bytes,
@@ -2228,5 +2398,184 @@ mod tests {
             crate::fast_find_grid::SectorIndex::new(0)
         );
         assert_eq!(decoded_route, route);
+    }
+
+    #[test]
+    fn per_tick_dirty_marks_encode_only_when_a_handshake_requests() {
+        let (engine, _assets) = crate::test_support::fresh_engine();
+        let (net, _incoming, _outgoing, _cursor, snapshot) = NetChannels::new();
+        let signal = net.initial_snapshot_signal();
+
+        net.set_initial_snapshot(0, &engine);
+        assert_eq!(net.initial_snapshot_encode_count(), 1);
+
+        for frame in 1..=10 {
+            net.mark_initial_snapshot_dirty(frame, &engine);
+        }
+        assert_eq!(
+            net.initial_snapshot_encode_count(),
+            1,
+            "advancing ticks without a reader must not encode"
+        );
+        assert_eq!(signal.dirty_frame(), Some(10));
+        {
+            let slot = snapshot.lock().expect("initial snapshot lock");
+            let (frame, bytes) = slot.as_ref().expect("startup snapshot retained");
+            assert_eq!(*frame, 0, "slot still holds the last encoded pair");
+            assert!(!bytes.is_empty());
+        }
+
+        let generation = signal.request_encode();
+        net.mark_initial_snapshot_dirty(11, &engine);
+        assert_eq!(
+            net.initial_snapshot_encode_count(),
+            2,
+            "the requesting mark encodes exactly once"
+        );
+        assert!(signal.snapshot_ready(generation, Some(11)));
+        {
+            let slot = snapshot.lock().expect("initial snapshot lock");
+            let (frame, bytes) = slot.as_ref().expect("encoded snapshot");
+            assert_eq!(*frame, 11);
+            let decoded = Engine::decode_native_snapshot(bytes).expect("slot bytes decode");
+            assert_eq!(
+                decoded.encode_native_snapshot().as_slice(),
+                bytes.as_slice()
+            );
+        }
+
+        // A fresh request at the already-encoded frame reuses the pair.
+        let generation = signal.request_encode();
+        net.mark_initial_snapshot_dirty(11, &engine);
+        assert_eq!(net.initial_snapshot_encode_count(), 2);
+        assert!(signal.snapshot_ready(generation, Some(11)));
+    }
+
+    #[test]
+    fn publish_initial_snapshot_encodes_once_and_reuses_bytes() {
+        let (engine, _assets) = crate::test_support::fresh_engine();
+        let (net, _incoming, outgoing, _cursor, snapshot) = NetChannels::new();
+
+        net.publish_initial_snapshot(7, &engine)
+            .expect("publish initial snapshot");
+        assert_eq!(
+            net.initial_snapshot_encode_count(),
+            1,
+            "publish must encode once, not once for the slot and once for the wire"
+        );
+        let sent_bytes = match outgoing.try_recv().expect("outbound snapshot") {
+            NetOutbound::InitialSnapshot {
+                frame,
+                engine_bytes,
+            } => {
+                assert_eq!(frame, 7);
+                engine_bytes
+            }
+            other => panic!("unexpected outbound message: {other:?}"),
+        };
+        let slot = snapshot.lock().expect("initial snapshot lock");
+        let (frame, slot_bytes) = slot.as_ref().expect("published snapshot");
+        assert_eq!(*frame, 7);
+        assert_eq!(
+            slot_bytes.as_slice(),
+            sent_bytes.as_slice(),
+            "slot and outbound message are byte-identical reuse of one encode"
+        );
+    }
+
+    #[test]
+    fn snapshot_reader_during_dirty_marks_gets_consistent_pairs() {
+        let (engine, _assets) = crate::test_support::fresh_engine();
+        let (net, _incoming, _outgoing, _cursor, snapshot) = NetChannels::new();
+        net.set_initial_snapshot(0, &engine);
+
+        let signal = net.initial_snapshot_signal();
+        let reader_snapshot = Arc::clone(&snapshot);
+        let reader_signal = Arc::clone(&signal);
+        let reader_done = Arc::new(AtomicBool::new(false));
+        let reader_finished = Arc::clone(&reader_done);
+        // Engine encode/decode is deep enough to need the large-stack
+        // thread the rollback-snapshot tests use.
+        let reader = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let mut frames = Vec::new();
+                for _ in 0..10 {
+                    let generation = reader_signal.request_encode();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    loop {
+                        let encoded_frame = reader_snapshot
+                            .lock()
+                            .expect("initial snapshot lock")
+                            .as_ref()
+                            .map(|(frame, _)| *frame);
+                        if reader_signal.snapshot_ready(generation, encoded_frame) {
+                            break;
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "handshake request was never satisfied by the game loop"
+                        );
+                        std::thread::yield_now();
+                    }
+                    let slot = reader_snapshot
+                        .lock()
+                        .expect("initial snapshot lock")
+                        .clone()
+                        .expect("satisfied request retains an encoded pair");
+                    Engine::decode_native_snapshot(&slot.1)
+                        .expect("reader pair decodes as one engine state");
+                    frames.push(slot.0);
+                }
+                reader_finished.store(true, Ordering::Release);
+                frames
+            })
+            .expect("spawn snapshot reader thread");
+
+        // The writer races ahead of the reader (dirty marks are one atomic
+        // store; the reader spends its time decoding), so bound the loop by
+        // time, not frames: every reader request is satisfied by the next
+        // mark, and a genuinely stuck reader fails here instead of hanging.
+        let writer_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut frame = 0;
+        while !reader_done.load(Ordering::Acquire) {
+            frame += 1;
+            net.mark_initial_snapshot_dirty(frame, &engine);
+            assert!(
+                std::time::Instant::now() < writer_deadline,
+                "reader did not finish after {frame} writer frames"
+            );
+            std::thread::yield_now();
+        }
+        let frames = reader.join().expect("reader thread panicked");
+        assert_eq!(frames.len(), 10);
+        assert!(
+            frames.windows(2).all(|pair| pair[0] <= pair[1]),
+            "reader observed non-monotonic snapshot frames: {frames:?}"
+        );
+        assert!(
+            net.initial_snapshot_encode_count() >= 2,
+            "reader requests caused real encodes beyond startup"
+        );
+    }
+
+    /// Measurement print for the lazy-publish change: one real encode's byte
+    /// length and wall time on the test engine. The pre-change code paid
+    /// this on every advancing tick (plus twice per publish); the counter
+    /// assertions above pin the post-change counts. Run with `--nocapture`
+    /// to read the numbers; the assertions only require a decodable encode.
+    #[test]
+    fn initial_snapshot_encode_cost_measurement() {
+        let (engine, _assets) = crate::test_support::fresh_engine();
+        let started = std::time::Instant::now();
+        let bytes = engine.encode_native_snapshot();
+        let elapsed_us = started.elapsed().as_micros();
+        println!(
+            "initial snapshot encode: {} bytes in {} us (test engine)",
+            bytes.len(),
+            elapsed_us
+        );
+        assert!(!bytes.is_empty());
+        assert!(Engine::decode_native_snapshot(&bytes).is_ok());
     }
 }
