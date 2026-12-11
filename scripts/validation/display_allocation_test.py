@@ -45,7 +45,8 @@ class DisplayAllocationTests(unittest.TestCase):
             def start(index):
                 run = Path(tmp) / f"run{index}"
                 run.mkdir()
-                results.append(multiplayer_e2e.start_display(run, f"scenario-{index}")[1])
+                results.append(multiplayer_e2e.start_display(
+                    run, f"scenario-{index}", budget_s=60)[1])
 
             with patch.object(multiplayer_e2e, "X_SOCKET_DIR", sockets), \
                     patch.object(multiplayer_e2e, "display_lock_path", return_value=lock), \
