@@ -355,10 +355,17 @@ class AssertionTest(unittest.TestCase):
 
     def test_only_a_page_that_is_gone_makes_a_step_an_answer(self):
         self.assertTrue(suite.dismissal_has_no_page({"error": suite.TERMINAL_PAGE_ABSENT}))
+        # The peer's session retiring mid-press is the same gone page: the
+        # shared decision closed it and the mission transitioned under the
+        # request (H39 release-gate evidence).
+        self.assertTrue(suite.dismissal_has_no_page(
+            {"error": suite.TERMINAL_SESSION_RETIRED}))
         # Any other refusal is the row's own mistake and must fail it: a wrong
         # kind, a seat that may not answer, a page the flow still holds.
         self.assertFalse(suite.dismissal_has_no_page(
             {"error": "blocked by modal FinalDebriefing; retry with auto_dismiss=true"}))
+        self.assertFalse(suite.dismissal_has_no_page(
+            {"error": "HTTP transport stopped"}))
         self.assertFalse(suite.dismissal_has_no_page(
             {"direction": "terminal-modal-dismissal", "queued": True}))
         self.assertFalse(suite.dismissal_has_no_page("not a reply"))

@@ -1513,10 +1513,17 @@ def request(port, path, body=None, timeout=5):
 TERMINAL_PAGE_ABSENT = (
     "blocked by mission-end leaderboard; dismiss it in the game before stepping")
 
+# `SessionIngress::drop` answers a queued step with this refusal when the
+# peer's mission session retired before the press landed: the shared
+# decision already closed this seat's page, and the retirement is the
+# mission transition itself, not a refusal to answer.
+TERMINAL_SESSION_RETIRED = "mission ended before RPC request completed"
+
 
 def dismissal_has_no_page(reply):
     """Whether a step was refused because the seat has no terminal page left."""
-    return isinstance(reply, dict) and reply.get("error") == TERMINAL_PAGE_ABSENT
+    return isinstance(reply, dict) and reply.get("error") in (
+        TERMINAL_PAGE_ABSENT, TERMINAL_SESSION_RETIRED)
 
 
 class Transcript:
