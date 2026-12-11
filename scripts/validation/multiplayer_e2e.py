@@ -3348,6 +3348,11 @@ class ScenarioRun:
                 sample = self.answer(host, "/state", None,
                                      "Pseudo blazon settle state")
             except RuntimeError:
+                # A refused read from a dead host will never recover:
+                # fail fast naming the seat instead of burning the
+                # whole settle window (the alive-but-stuck case keeps
+                # its deadline).
+                self.require_live("Pseudo blazon settle state")
                 sample = None
             frame = sample.get("frame") if isinstance(sample, dict) else None
             if settle_frame is None and isinstance(frame, int):
@@ -3444,6 +3449,7 @@ class ScenarioRun:
                         host, "/state", None,
                         "Pseudo mission-team admission state")
                 except RuntimeError:
+                    self.require_live("Pseudo mission-team admission")
                     sample = None
                 frame = sample.get("frame") if isinstance(sample, dict) else None
                 admission = ((sample or {}).get("multiplayer") or {}).get(
@@ -3561,6 +3567,11 @@ class ScenarioRun:
                 sample = self.answer(host, "/state", None,
                                      "Pseudo resolution readback")
             except RuntimeError:
+                # The host died after the conversion (D36 shape): a
+                # dead peer publishes no further sample, so fail fast
+                # naming it instead of burning the full deadline. A
+                # refused read from an alive host keeps the loop.
+                self.require_live("Pseudo resolution readback")
                 time.sleep(0.1)
                 continue
             posted = sample.get("campaign") or {}

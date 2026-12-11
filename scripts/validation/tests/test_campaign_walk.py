@@ -396,6 +396,69 @@ class PseudoBlazonGateTest(unittest.TestCase):
         self.assertIn("hq_pseudo_team_admitted", names)
         self.assertIn("hq_pseudo_resolved", names)
 
+    def test_pseudo_readback_fails_fast_when_the_host_dies(self):
+        # Evidence @ 5f9aea6fe018: the conversion fired, the host then
+        # panicked (D36), and the Pseudo readback loop swallowed every
+        # refused `/state` read for the full BARRIER_DEADLINE_S (90s)
+        # before failing — twice per corpus run at jobs=2. A dead peer
+        # publishes no further sample, so the loop must fail fast naming
+        # the seat (require_live), never mask a stuck-but-alive host.
+        run, host = self.bare_run()
+        deployment = self.pseudo_deployment()
+        answer, track_post = self.tracking_answer(run, deployment,
+                                                  resolved=True)
+        state_box = {"dead": False, "refused_reads": 0}
+
+        def flaky_answer(peer, path, body, description):
+            if state_box["dead"]:
+                state_box["refused_reads"] += 1
+                raise RuntimeError("connection refused")
+            return answer(peer, path, body, description)
+
+        run.answer = mock.Mock(side_effect=flaky_answer)
+        posts = []
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body))
+            return track_post(peer, name, path, body, description)
+
+        run.post = mock.Mock(side_effect=post)
+        facts = campaign_facts(current_mission=0, awaiting_choice=True,
+                               suggested_choice=2,
+                               accessible_mission_indices=[2])
+        sample = state(facts, map="sherwood")
+        step = suite.campaign_walk_step(sample, "won")
+
+        def converted_key(display, name, evidence):
+            for cell in answer.__closure__ or ():
+                try:
+                    value = cell.cell_contents
+                except ValueError:
+                    continue
+                if isinstance(value, dict) and "converted" in value:
+                    value["converted"] = True
+
+        def killing_key(display, name, evidence):
+            converted_key(display, name, evidence)
+            # The host dies the moment the confirmation Return lands
+            # (the D36 panic shape): every later read is refused.
+            state_box["dead"] = True
+
+        host.alive = lambda: not state_box["dead"]
+        host.exit_status = lambda: 101
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite.input_worker, "client_xtest_click",
+                                  lambda display, x, y, evidence, button=1:
+                                  None), \
+                mock.patch.object(suite.input_worker, "client_key",
+                                  killing_key):
+            with self.assertRaises(suite.ScenarioDeadline) as caught:
+                run.commit_choice(sample, step, host)
+        self.assertIn("exited with status", str(caught.exception))
+        # Fail-fast: the first refused read ends the loop, never the
+        # full 90s/0.1s poll (900 iterations) the swallow loop burned.
+        self.assertLess(state_box["refused_reads"], 50)
+
     def test_pseudo_selection_eaten_by_transition_is_reposted_and_proven(self):
         # H39 at 92e2d80cb: the 30 selects were posted while the previous
         # mission's snapshot transition was still in flight. The host
