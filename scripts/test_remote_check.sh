@@ -153,6 +153,10 @@ fi
 SUITE
     cat >"$dir/scripts/gate-copy-name.sh" <<'NAME'
 #!/usr/bin/env bash
+if [[ ${1:-} == --keep-names ]]; then
+    printf 'gate-shared\ne2e\n'
+    exit 0
+fi
 printf '%s' "${FIXTURE_COPY_NAME:-fixture-copy}"
 NAME
     printf '#!/usr/bin/env bash\nshift 2\nexec "$@"\n' >"$dir/scripts/build-slot.sh"

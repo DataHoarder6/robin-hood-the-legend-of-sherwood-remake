@@ -64,7 +64,11 @@ remote_root=build/robin
 # its own root: every prune scans $remote_root only, so no agent's prune can
 # delete a gate's cwd mid-build (observed 2026-11-20 with gate-shared).
 gate_root=build/robin-gate
-gate_copy_name=gate-shared
+# Single source: gate-copy-name.sh defines the prune keep-names
+# (gate-shared, e2e). The gate copy is the first keeper; derive it from
+# that list so no second literal can drift from the timer's keep set.
+mapfile -t prune_keep_names < <(bash "$repository/scripts/gate-copy-name.sh" --keep-names)
+gate_copy_name=${prune_keep_names[0]}
 copy_root=$remote_root
 slots=${ROBIN_BUILD_SLOTS:-2}
 slot_dir="~/$remote_root/.slots"
@@ -395,7 +399,9 @@ case "${1:-}" in
         ;;
     --prune-stale)
         require_host
-        keep=$(copy_name "")
+        # The current copy plus every keeper name (gate-copy-name.sh):
+        # a stale prune must never age out the gate or e2e copy.
+        keep="$(copy_name "") ${prune_keep_names[*]}"
         days=${2:-$gate_ttl}
         case $days in
             '' | *[!0-9]*)
@@ -429,10 +435,11 @@ remove_copy() {
 }
 for d in */; do
     d=\${d%/}
-    [ "\$d" = '$keep' ] && continue
-    # The shared gate copy is infrastructure, not an abandoned worktree cache.
-    # Deleting it mid-gate leaves the scope with a vanished cwd and a failed gate.
-    [ "\$d" = gate-shared ] && continue
+    # $keep is space-separated (current copy + gate-copy-name.sh keepers:
+    # gate-shared, e2e). The shared gate copy is infrastructure, not an
+    # abandoned worktree cache: deleting it mid-gate leaves the scope
+    # with a vanished cwd and a failed gate.
+    case " $keep " in *" \$d "*) continue ;; esac
     [ -f "\$d/Cargo.toml" ] || continue
     [ -n "\$(find "\$d" -maxdepth 0 -mtime +$days)" ] || continue
     if remove_copy "\$d"; then
@@ -457,9 +464,13 @@ EOF
         # copy that still has an owner — the live worktrees, plus this run's
         # copy — and delete the rest. Age is the wrong test: a copy can be a
         # week old and still be the only build cache its worktree has.
+        # Keep set: live worktrees, this run's copy, the pool slots, and
+        # the keeper names gate-copy-name.sh defines (gate-shared, e2e) —
+        # the single source the hourly timer's keep list derives from.
         keep=$(bash "$repository/scripts/live-worktrees.sh" |
-            { cat; [ -z "${2:-}" ] || printf '%s\n' "$2"; seq -f 'pool-%g' "$slots"; printf 'gate-shared\n'; } | sort -u |
+            { cat; [ -z "${2:-}" ] || printf '%s\n' "$2"; seq -f 'pool-%g' "$slots"; printf '%s\n' "${prune_keep_names[@]}"; } | sort -u |
             sed 's/.*/"&"/' | paste -sd' ' -)
+        printf 'remote-check: prune keep-names: %s\n' "${prune_keep_names[*]}" >&2
         # Only real copies: the root is shared, and a cache or scratch directory
         # someone keeps beside the copies is not this script's to delete.
         # The script lives in the checkout that invoked us, not in the build
