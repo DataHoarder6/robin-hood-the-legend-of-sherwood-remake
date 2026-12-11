@@ -65,6 +65,19 @@ pub struct LevelAssets {
     /// dynamic PC's serialized state is read.
     pub character_sprite_prototypes:
         std::collections::HashMap<crate::profiles::CharacterProfileIdx, crate::sprite::Sprite>,
+    /// Authored off-map reinforcement limits from the mission tactic data,
+    /// retained so a restored snapshot whose budget was never serialized
+    /// (a pre-feature save) can re-derive it at restore. `None` when the
+    /// mission carries no tactic budget. Process-local: never serialized
+    /// into a snapshot and never hashed (assets sit outside the state
+    /// graph); the host re-attaches them after decode.
+    pub reinforcement_budget: Option<crate::level_data::RawReinforcementBudget>,
+    /// Authored non-gate off-map entry points, installed into
+    /// `ai.global.offmap_entries` at level load and retained here so the
+    /// same restore re-derivation can reinstall them. Empty when the
+    /// mission authors none. Stateless: each entry is a fixed point, so
+    /// reinstalling the template reproduces the load-time install.
+    pub offmap_entry_template: Vec<crate::ai::OffmapEntry>,
 }
 
 /// Immutable navigation geometry and exact authored topology. Runtime active bits remain in the engine.
@@ -574,6 +587,8 @@ impl LevelAssets {
             fixed_vip_names: std::collections::BTreeMap::new(),
             accessory_sprite_prototypes: std::collections::HashMap::new(),
             character_sprite_prototypes: std::collections::HashMap::new(),
+            reinforcement_budget: None,
+            offmap_entry_template: Vec::new(),
         }
     }
 

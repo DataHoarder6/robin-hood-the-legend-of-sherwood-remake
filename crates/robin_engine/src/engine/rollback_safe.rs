@@ -1999,6 +1999,31 @@ impl Engine {
         // Attachment preflight above covers every static lookup, so this phase
         // cannot partially fail. The candidate is still detached from `self`.
         inner.attach_preflighted_level_assets(&assets);
+        // Re-derive the off-map reinforcement budget (and authored non-gate
+        // entries) for a snapshot whose save format predates the serialized
+        // fields: such a snapshot decodes with an all-zero budget and no
+        // entries, so off-map summoning would stay disabled for the whole
+        // session. The condition is exact. A current-version save always
+        // carries its derived budget, and a network snapshot comes from the
+        // same build, so `adopt_authoritative_snapshot` never meets a zero
+        // total beside a nonzero authored budget: a host running a
+        // zero-budget mission retains an authored total of zero too, which
+        // keeps the condition false there. Authored entries are stateless
+        // points, so reinstalling them reproduces the level-load install.
+        if inner.ai.global.offmap_budget.total == 0
+            && let Some(authored) = assets.reinforcement_budget
+            && authored.total > 0
+        {
+            inner
+                .ai
+                .global
+                .offmap_budget
+                .rederive_from_authored(&authored);
+            if inner.ai.global.offmap_entries.is_empty() && !assets.offmap_entry_template.is_empty()
+            {
+                inner.ai.global.offmap_entries = assets.offmap_entry_template.clone();
+            }
+        }
         // The sequence index is serialized simulation state. Save loading may
         // repair it, but network adoption must preserve the host's exact state.
         Ok(inner)

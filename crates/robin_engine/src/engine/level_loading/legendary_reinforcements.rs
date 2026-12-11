@@ -805,7 +805,7 @@ mod tests {
 
         // finish.rs installs that authored budget into the live AI state.
         let mut engine = EngineInner::new();
-        engine.install_reinforcement_doors_stage(&LevelAssets::new(), &loaded);
+        engine.install_reinforcement_doors_stage(&mut LevelAssets::new(), &loaded);
         let live = engine.ai.global.offmap_budget;
         assert_eq!(live.total, 2);
         assert_eq!(live.remaining, 2);
@@ -867,7 +867,7 @@ mod tests {
         let mut loaded = crate::level_data::LoadedLevel::empty();
         let mut additions = vec![raw_soldier(); patch.additions.len()];
         install_pilot_content(patch, &mut additions, &mut loaded);
-        engine.install_reinforcement_doors_stage(&LevelAssets::new(), &loaded);
+        engine.install_reinforcement_doors_stage(&mut LevelAssets::new(), &loaded);
 
         (engine, bodies)
     }

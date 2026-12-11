@@ -363,6 +363,23 @@ pub struct OffmapReinforcementBudget {
 }
 
 impl OffmapReinforcementBudget {
+    /// Rebuild this budget from the authored limits, keeping the restored
+    /// live count, remaining book-keeping and next-allowed frame. Used only
+    /// when a restored snapshot carries an all-zero budget because its save
+    /// format predates the serialized budget: the authored `remaining`
+    /// starts at `total` and any bodies counted live in the restored world
+    /// have already spent their lifetime slots, so `remaining` is clamped
+    /// at `total - live`.
+    pub fn rederive_from_authored(&mut self, authored: &crate::level_data::RawReinforcementBudget) {
+        let saved = *self;
+        self.total = authored.total;
+        self.concurrent = authored.concurrent;
+        self.cooldown_ticks = authored.cooldown_ticks;
+        self.remaining = authored.total.saturating_sub(saved.live);
+        self.live = saved.live;
+        self.next_allowed_frame = saved.next_allowed_frame;
+    }
+
     /// Reserve a concurrency slot if the mission still has budget, the
     /// concurrency cap allows it and the cooldown has elapsed. The lifetime
     /// slot is not spent until `commit`, so a failed summon can be retried.

@@ -1,0 +1,1014 @@
+{
+  "header": {
+    "magic": "RHSG",
+    "version": 96,
+    "mission_id": 17,
+    "mission_assets": {
+      "mission_basename": "Mission_17",
+      "proto_level_filename": "Map_17",
+      "map_filename": "Map_17",
+      "source": "BuiltIn"
+    },
+    "timestamp_unix": 1796941929,
+    "display_text": "RH028 genuine v96 capture",
+    "multiplayer_diagnostic": false,
+    "provenance": {
+      "mission_name": "Mission 17",
+      "player_profile_id": 0,
+      "player_name": "RH028 capture"
+    },
+    "replay": null
+  },
+  "engine": {
+    "mission_domain": {
+      "state": {
+        "mission_won": false,
+        "mission_won_first_time": false,
+        "quit_won": false,
+        "quit_lost": false,
+        "quit_interrupted": false,
+        "map_name": "",
+        "victory_defeat_id": 0,
+        "runtime_features": {
+          "active_elapsed_ticks": 0,
+          "timed_mission": null,
+          "ambience_schedule": null
+        }
+      },
+      "cheat_used_flags": 0,
+      "short_briefings": {
+        "primaries": [],
+        "secondaries": []
+      },
+      "mission_stat": {
+        "collected_money": 0,
+        "bonus_money": 0,
+        "soldier_money": 0,
+        "living_soldier_count": 0,
+        "total_soldier_count": 0,
+        "new_peasant_count": 0,
+        "killed_peasant_count": 0,
+        "killed_allied_count": 0,
+        "added_score": 0,
+        "pc_names": [],
+        "factions": {}
+      },
+      "achievements": {
+        "tracking_provenance": 0,
+        "verifiable": 33554423,
+        "live_evaluations": [
+          3,
+          3,
+          1,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          3,
+          3,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          3
+        ],
+        "baseline_frame": 0,
+        "baseline_living_npcs": [],
+        "baseline_dead_npcs": [],
+        "encountered_hostiles": [],
+        "rich_civilians": [],
+        "rich_knockouts": [],
+        "beggars": [],
+        "exhausted_beggars": [],
+        "paid_beggars": [],
+        "pending_charity": [],
+        "dead_hostiles": [],
+        "processed_deaths": [],
+        "player_caused_deaths": [],
+        "npc_caused_deaths": [],
+        "hostile_observers": [],
+        "observed_player_characters": [],
+        "observation_pairs": [],
+        "npc_baselines": {},
+        "harmed_npc": false,
+        "contributors": [],
+        "party_health": {},
+        "party_hurt": false,
+        "knockouts": [],
+        "scarlet_knockouts": [],
+        "beer_by_tuck": [],
+        "beer_drinkers": [],
+        "wasp_targets": {},
+        "escape_pursuers": [],
+        "escape_earned": false,
+        "pending_stings": {},
+        "replaying_qa": false,
+        "named_party_participated": false,
+        "qa_execution": 0,
+        "qa_actors": {},
+        "qa_successes": {},
+        "metrics": {
+          "duration_frames": 0,
+          "baseline_living_npcs": 0,
+          "baseline_dead_npcs": 0,
+          "encountered_hostiles": 0,
+          "player_caused_deaths": 0,
+          "npc_caused_deaths": 0,
+          "unique_hostile_observers": 0,
+          "unique_observed_player_characters": 0,
+          "max_bodies_in_one_building": 0,
+          "dead_enemies": 0,
+          "rich_civilians": 0,
+          "rich_civilians_knocked_out": 0,
+          "beggars": 0,
+          "beggars_exhausted": 0,
+          "charitable_payments": 0,
+          "banners_purchased": 0,
+          "purchasable_banners": 0
+        },
+        "pile_o_bones_earned": false,
+        "history_promotion_attempted": false,
+        "finalized": null
+      },
+      "dead_pc": null,
+      "diplomacy": {
+        "enabled": true,
+        "npc_faction_wars": true,
+        "player_coalition": [
+          0
+        ],
+        "relationships": [],
+        "revision": 0
+      },
+      "campaign": {
+        "values": {
+          "Amulets": 0,
+          "Ransom": 100,
+          "Score": 0,
+          "Blazon": 0,
+          "LivingSoldiers": 0,
+          "DeadSoldiers": 0,
+          "MissionLength": 0,
+          "Custom1": 0,
+          "Custom2": 0,
+          "Custom3": 0,
+          "Custom4": 0,
+          "Custom5": 0,
+          "Custom6": 0,
+          "Custom7": 0,
+          "Custom8": 0,
+          "Custom9": 0,
+          "Custom10": 0,
+          "Custom11": 0,
+          "Custom12": 0,
+          "Custom13": 0,
+          "Custom14": 0,
+          "Custom15": 0,
+          "Custom16": 0,
+          "Custom17": 0,
+          "Custom18": 0,
+          "Custom19": 0,
+          "Custom20": 0
+        },
+        "deeds": {
+          "complete_evidence": true,
+          "lost_members": [],
+          "companion_victories": [],
+          "contributing_veterans": [],
+          "workers": [],
+          "purchased_banners": {}
+        },
+        "ares": -1,
+        "missions": [
+          {
+            "age": 0,
+            "blazon_price": 0,
+            "status": "Available",
+            "profile_idx": 0,
+            "ares_state_override": null,
+            "attempt_history": {
+              "schema_version": 3,
+              "attempts": []
+            }
+          },
+          {
+            "age": 0,
+            "blazon_price": 0,
+            "status": "Available",
+            "profile_idx": 1,
+            "ares_state_override": null,
+            "attempt_history": {
+              "schema_version": 3,
+              "attempts": []
+            }
+          },
+          {
+            "age": 0,
+            "blazon_price": 0,
+            "status": "Available",
+            "profile_idx": 2,
+            "ares_state_override": null,
+            "attempt_history": {
+              "schema_version": 3,
+              "attempts": []
+            }
+          }
+        ],
+        "accessible_mission_indices": [],
+        "pending_accessible_mission_indices": [],
+        "last_mission_idx": null,
+        "current_mission_idx": 0,
+        "next_mission_idx": null,
+        "blazon_mission_idx": null,
+        "last_pseudo_mission_status": "Available",
+        "last_pseudo_mission_id": 0,
+        "mission_attempt_sequence": 0,
+        "campaign_history_run_id": null,
+        "history_replay_mission_idx": null,
+        "practice_return_snapshot": null,
+        "characters": [],
+        "gang_indices": [],
+        "reservist_indices": [],
+        "mission_team_indices": [],
+        "peasant_names": [],
+        "reservists_are_back": false,
+        "collected_relics": [],
+        "production_sectors": [
+          {
+            "prod_type": "MakeArrow",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          },
+          {
+            "prod_type": "MakePurse",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          },
+          {
+            "prod_type": "MakeStone",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          },
+          {
+            "prod_type": "MakeApple",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          },
+          {
+            "prod_type": "MakeAle",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          },
+          {
+            "prod_type": "MakeLamblegg",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          },
+          {
+            "prod_type": "MakePlant",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          },
+          {
+            "prod_type": "MakeNet",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          },
+          {
+            "prod_type": "MakeWaspNest",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          },
+          {
+            "prod_type": "TrainBow",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          },
+          {
+            "prod_type": "TrainHandToHand",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          },
+          {
+            "prod_type": "Heal",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          },
+          {
+            "prod_type": "Relic",
+            "script_zone": null,
+            "speed": 0,
+            "production_points": [],
+            "occupants": [],
+            "amount": 0,
+            "produced_amount": 0,
+            "max_amount_reached": false
+          }
+        ],
+        "pre_mission_snapshot": null,
+        "pre_mission_rng_seed": null,
+        "pre_mission_sim_config": null,
+        "pre_mission_was_preselected": false
+      }
+    },
+    "control": {
+      "frame_counter": 0,
+      "simulation_gates": {
+        "lock_engine": false,
+        "freeze_all": false,
+        "fade_freeze_frames_remaining": 0
+      },
+      "speed": 1.0,
+      "speed_int": 0,
+      "chorus_timer": 0,
+      "rng": 0,
+      "sim_config": {
+        "coop": {
+          "players": 1,
+          "control": "Shared",
+          "duplicate_choices": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "assignments": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "enemy_health_per_duplicate": 25
+        },
+        "difficulty": "Medium",
+        "fix_hard_reaction_times": true,
+        "enable_unbinding": true,
+        "clean_hands_npc_kills_invalidate": false,
+        "reusable_cloaks": true,
+        "reversible_background_patches": false,
+        "item_gameplay": {
+          "apple_combat_interrupt": false,
+          "wasp_reliable_acquisition": false,
+          "stone_ground_distraction": false,
+          "stone_longer_range": false,
+          "net_selective_immunity": false,
+          "ale_reliable_distraction": false
+        },
+        "noise_distraction_feedback": true,
+        "diplomacy": true,
+        "npc_faction_wars": true,
+        "more_combat_gestures": true,
+        "gesture_quality_damage": true,
+        "fog_of_war": false,
+        "script_enabled": false,
+        "highlander": false,
+        "highlander2": false,
+        "golden_eye": false,
+        "ignore_default_loose": false,
+        "amount_of_speaking": 5,
+        "synchronous_pathfinding": false,
+        "sherwood_trading": true,
+        "enable_timed_missions": true,
+        "enable_dynamic_ambience": true
+      },
+      "mission_start_rng_seed": 0,
+      "mission_start_sim_config": {
+        "coop": {
+          "players": 1,
+          "control": "Shared",
+          "duplicate_choices": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "assignments": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "enemy_health_per_duplicate": 25
+        },
+        "difficulty": "Medium",
+        "fix_hard_reaction_times": true,
+        "enable_unbinding": true,
+        "clean_hands_npc_kills_invalidate": false,
+        "reusable_cloaks": true,
+        "reversible_background_patches": false,
+        "item_gameplay": {
+          "apple_combat_interrupt": false,
+          "wasp_reliable_acquisition": false,
+          "stone_ground_distraction": false,
+          "stone_longer_range": false,
+          "net_selective_immunity": false,
+          "ale_reliable_distraction": false
+        },
+        "noise_distraction_feedback": true,
+        "diplomacy": true,
+        "npc_faction_wars": true,
+        "more_combat_gestures": true,
+        "gesture_quality_damage": true,
+        "fog_of_war": false,
+        "script_enabled": false,
+        "highlander": false,
+        "highlander2": false,
+        "golden_eye": false,
+        "ignore_default_loose": false,
+        "amount_of_speaking": 5,
+        "synchronous_pathfinding": false,
+        "sherwood_trading": true,
+        "enable_timed_missions": true,
+        "enable_dynamic_ambience": true
+      },
+      "fast_forward": false,
+      "arrow_refresh_pending": false,
+      "popup_scroll_last_display_frame": null
+    },
+    "ai": {
+      "global": {
+        "green_alert_soldiers": 0,
+        "yellow_alert_soldiers": 0,
+        "red_alert_soldiers": 0,
+        "soldier_camps": [],
+        "stupid_soldiers_cheat": false,
+        "freeze": false,
+        "overall_alert_status": "Green",
+        "overall_villain_alert_status": "Green",
+        "ambush_points": [],
+        "seek_points": [],
+        "archery_sectors": [],
+        "saved_random_seed": 0,
+        "remarks_forbidden_till_frame": [],
+        "forbidden_remarks": [],
+        "screen_remarks": [],
+        "attribute_display": false,
+        "speech_display": false,
+        "golden_eye_mode": false,
+        "ezekiel_2517": false,
+        "current_speech_variant": 0,
+        "repulsive_points": [],
+        "next_repulsive_point_id": 1,
+        "door_seek_infos": [],
+        "reinforcement_doors": [],
+        "houses": [],
+        "door_rally_points": []
+      },
+      "standard_view_polygon_radius": 400,
+      "view_radius_cache": {
+        "ground": null,
+        "obstacles": []
+      }
+    },
+    "world": {
+      "entities": [],
+      "soldier_registry": {
+        "all": [],
+        "camps": {}
+      },
+      "npc_registry_ids": [],
+      "actor_registry_ids": [],
+      "fighter_registry_ids": [],
+      "pc_ids": [],
+      "original_pc_registry_ids": [],
+      "fast_grid": {
+        "line_active": [],
+        "sector_active": [],
+        "mask_active": [],
+        "lift_state": {},
+        "sector_type_overlay": {}
+      },
+      "pathfinder": {
+        "number_of_attempts": 1,
+        "states": [],
+        "partition": {
+          "layers": [],
+          "alternative_layers": [],
+          "links": [],
+          "alternative_links": [],
+          "motion": [],
+          "alternative_motion": []
+        }
+      },
+      "weather": {
+        "night_color": 10596,
+        "is_forest_level": false,
+        "ambiance": "Day"
+      },
+      "shield": {
+        "is_protected": false,
+        "protected_pc": null,
+        "danger_point": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0
+        },
+        "danger_point_layer": 0
+      },
+      "dynamic_sight_obstacles": [],
+      "static_sight_obstacle_active": [],
+      "mobile_elements": [],
+      "original_creation_order_by_entity": [],
+      "next_original_creation_order": 31,
+      "original_repulsive_point_counter": 0
+    },
+    "script_domains": {
+      "buildings": {
+        "occupants": [],
+        "arrow_reserves": [],
+        "actor_building": {},
+        "active": [],
+        "gates": []
+      },
+      "interactables": {
+        "doors": [],
+        "patches": []
+      },
+      "mission_ui": {
+        "outline_display": false,
+        "force_check": false,
+        "men_to_blazon_conversion_mode": false,
+        "campaign_map": false,
+        "campaign_map_displayed": false,
+        "game_post_initialized": false,
+        "start_mission_disabled_temp": false,
+        "quit_mission_disabled_temp": false,
+        "start_mission_enabled": false,
+        "quit_mission_enabled": false,
+        "blinking_blazons": 0,
+        "blink_expire_frame": 4294967295
+      },
+      "scrolls": {
+        "status": {},
+        "attachments": {},
+        "attachment_dirty": []
+      },
+      "zones": {
+        "scripts": []
+      }
+    },
+    "orders": {
+      "next_order_id": 1,
+      "pending_path_requests": {
+        "waiting": [],
+        "in_flight": null,
+        "ignore_next_path": false
+      },
+      "failed_path_requests": [],
+      "timer_elements": [],
+      "sequence_manager": {
+        "sequences": {},
+        "actor_live": {},
+        "elements_to_go": [],
+        "next_sequence_id": 1,
+        "next_element_id": 1,
+        "halt_pending": false
+      }
+    },
+    "scripts": {
+      "globals": [],
+      "mission": null,
+      "spellforge": {
+        "contract_version": 0,
+        "package": null,
+        "events": [],
+        "failure": null
+      }
+    },
+    "players": {
+      "seats": [
+        {
+          "assigned_character": null,
+          "connected": false,
+          "nickname": "",
+          "selection": [],
+          "selected_action": "NoAction",
+          "planned_action": "NoAction",
+          "planned_shield_target": null,
+          "action_before_control": "NoAction",
+          "quick_select_groups": [
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+            []
+          ],
+          "locker_active": false,
+          "follow_element": null,
+          "is_lock_alt": false
+        }
+      ],
+      "macro_store": {
+        "entries": []
+      },
+      "auto_queues": {
+        "entries": []
+      },
+      "user_locked": false,
+      "view_locked": false,
+      "selection_before_user_lock": [],
+      "qa_recording_for": [],
+      "qa_recording_slot": 0,
+      "action_before_recording_macro": "NoAction",
+      "auto_queue_active": [],
+      "allied": {
+        "seats": [
+          {
+            "selection": [],
+            "pinned_groups": [],
+            "first_visible_portrait": 0
+          }
+        ],
+        "orders": {},
+        "next_group_id": 1
+      },
+      "fog_of_war": {
+        "level_size": {
+          "x": 0.0,
+          "y": 0.0
+        },
+        "explored": {
+          "polygons": []
+        },
+        "visible": {
+          "polygons": []
+        },
+        "explored_projection": {
+          "polygons": []
+        },
+        "visible_projection": {
+          "polygons": []
+        },
+        "intelligence": [],
+        "generation": 0
+      }
+    },
+    "feedback": {
+      "sound_sim": {
+        "sources": {
+          "sources": []
+        },
+        "finished_exclamations": [],
+        "playing_exclamations": [],
+        "pending_exclamations": [],
+        "resolved_exclamations": [],
+        "replay_injected_resolved_exclamations": false,
+        "playing_sources": [],
+        "suspended_active_sources": []
+      },
+      "ground_mark": {
+        "marks": [],
+        "sprite_half_diagonal": null,
+        "frame_sizes": [],
+        "per_frame_offsets": []
+      },
+      "titbit_manager": {
+        "titbits": [],
+        "current_id": 0,
+        "blink_counter": 15,
+        "dotted_start": 0.0,
+        "current_index": 0,
+        "row_frame_counts": []
+      },
+      "cutscene_camera": {
+        "view_position": {
+          "x": 0.0,
+          "y": 0.0
+        },
+        "camera_slide": {
+          "x": -1.0,
+          "y": -1.0
+        },
+        "camera_wanted": {
+          "x": 0.0,
+          "y": 0.0
+        },
+        "fixed_camera_speed": 0,
+        "zoom_factor": 1.0,
+        "desired_zoom_factor": 1.0,
+        "zoom_init_done": false,
+        "mechanized_zoom": false,
+        "level_size": {
+          "x": 0.0,
+          "y": 0.0
+        },
+        "displacement": {
+          "x": 0.0,
+          "y": 0.0
+        },
+        "displacement_counter": 0,
+        "position_saved": {
+          "x": 0.0,
+          "y": 0.0
+        },
+        "sequence_element": null,
+        "external_completion_replay": false,
+        "display": {
+          "background_transform": {
+            "scroll_to_left": false,
+            "scroll_to_up": false,
+            "current_x_scrolling_level": 0,
+            "current_y_scrolling_level": 0,
+            "zoom_to_up": false,
+            "zoom_to_down": false,
+            "required_zoom_up": false,
+            "required_zoom_down": false,
+            "zoom_count": 0,
+            "number_of_zoom_steps": 0,
+            "x_scrolling_values": [
+              0.0,
+              6.0,
+              6.0,
+              6.0,
+              6.0,
+              8.0,
+              8.0,
+              10.0,
+              10.0,
+              12.0,
+              12.0,
+              14.0,
+              16.0,
+              16.0,
+              18.0,
+              20.0,
+              22.0,
+              24.0,
+              26.0,
+              28.0,
+              30.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0
+            ],
+            "y_scrolling_values": [
+              0.0,
+              6.0,
+              6.0,
+              6.0,
+              6.0,
+              8.0,
+              8.0,
+              10.0,
+              10.0,
+              12.0,
+              12.0,
+              14.0,
+              16.0,
+              16.0,
+              18.0,
+              20.0,
+              22.0,
+              24.0,
+              26.0,
+              28.0,
+              30.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0,
+              32.0
+            ],
+            "current_zoom_level": 1,
+            "zoom_values": [
+              0.5,
+              1.0,
+              2.0
+            ],
+            "center_zoom": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "clipped_zoom": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "scrolling_vector": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "zoom_from": 1.0,
+            "zoom_to": 1.0,
+            "view_from": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "view_to": {
+              "x": 0.0,
+              "y": 0.0
+            }
+          },
+          "display_op": "Redraw",
+          "frame_scrolled": [
+            false,
+            false,
+            false,
+            false
+          ]
+        },
+        "pending_zoom_mouse_screen": null
+      },
+      "pending_side_effects": {
+        "code": "LevelInProgress",
+        "sounds": [],
+        "displayed_noises": [],
+        "host_events": [],
+        "overlay": null,
+        "fade_to_black": null,
+        "set_draw_hidden": null,
+        "skip_render": false,
+        "modals": [],
+        "signals": [],
+        "trade_receipts": [],
+        "background_blits": [],
+        "pending_mark_pc_ids": [],
+        "pending_minimap_display_maps": []
+      }
+    }
+  },
+  "sound": {
+    "sound_cache": {
+      "fx_cache": {
+        "entries": [],
+        "groups": {},
+        "stats": {
+          "hits": 0,
+          "misses": 0,
+          "data_size": 0
+        }
+      },
+      "combat_fx_cache": {
+        "entries": {},
+        "stats": {
+          "hits": 0,
+          "misses": 0,
+          "data_size": 0
+        }
+      },
+      "source_cache": {
+        "entries": {},
+        "stats": {
+          "hits": 0,
+          "misses": 0,
+          "data_size": 0
+        }
+      },
+      "speech_cache": {
+        "entries": [],
+        "groups": {},
+        "stats": {
+          "hits": 0,
+          "misses": 0,
+          "data_size": 0
+        }
+      },
+      "menu_cache": {
+        "entries": {},
+        "stats": {
+          "hits": 0,
+          "misses": 0,
+          "data_size": 0
+        }
+      },
+      "quiet_music_pool": [],
+      "alert_music_pool": [],
+      "fight_music_pool": [],
+      "use_3d_sound": false,
+      "data_check_succeeded": true
+    },
+    "geometry_engine": {
+      "listen_point": {
+        "x": 0.0,
+        "y": 0.0
+      },
+      "zoom_factor": 0.0,
+      "exclamation_volume": 0.0,
+      "fx_volume": 0.0,
+      "music_volume": 0.0,
+      "jingle_volume": 0.0,
+      "dialogue_volume": 0.0,
+      "fx_outer_distance": 0.0,
+      "fx_inner_distance": 0.0,
+      "ex_outer_distance": 0.0,
+      "ex_inner_distance": 0.0
+    },
+    "sound_enabled": true,
+    "music_directory": "",
+    "sound_system_ready": false,
+    "active": false,
+    "sound_mode": "Suspended",
+    "use_3d_sound": false,
+    "forest_level": false,
+    "num_channels": 0,
+    "music_mode": "Quiet",
+    "loop_index": 0,
+    "quiet_mode_weight": 0,
+    "alert_mode_weight": 0,
+    "fight_mode_weight": 0,
+    "load_music": false,
+    "start_music": false,
+    "dialog_mode": false
+  },
+  "game_persistent": {
+    "campaign_map_active": false,
+    "campaign_map_displayed": false,
+    "men_to_blazon_conversion": false,
+    "start_mission_enabled": false,
+    "quit_mission_enabled": false,
+    "start_mission_disabled_temp": false,
+    "quit_mission_disabled_temp": false,
+    "draw_hidden": false
+  }
+}

@@ -237,11 +237,15 @@ impl EngineInner {
 
     pub(super) fn install_reinforcement_doors_stage(
         &mut self,
-        assets: &LevelAssets,
+        assets: &mut LevelAssets,
         loaded: &crate::level_data::LoadedLevel,
     ) {
         if let Some(ref tactic) = loaded.mission.tactic_data {
-            let authored = &tactic.reinforcement_budget;
+            let authored = tactic.reinforcement_budget;
+            // Retain the authored limits on the assets so a snapshot whose
+            // budget was never serialized (a pre-feature save) can
+            // re-derive it on restore; see `prepare_snapshot`.
+            assets.reinforcement_budget = Some(authored);
             self.ai.global.offmap_budget = crate::ai::OffmapReinforcementBudget {
                 total: authored.total,
                 concurrent: authored.concurrent,
@@ -357,7 +361,7 @@ impl EngineInner {
                         .target
                         .map(|(x, y)| MapPoint::new(x as f32, y as f32))
                         .unwrap_or(inside);
-                    self.ai.global.offmap_entries.push(crate::ai::OffmapEntry {
+                    let entry = crate::ai::OffmapEntry {
                         kind: raw.kind,
                         point_out: outside,
                         point_in: inside,
@@ -365,7 +369,12 @@ impl EngineInner {
                         layer: raw.layer,
                         sector: crate::position_interface::SectorHandle::new(u16::from(sector_in)),
                         direction: raw.direction as i16,
-                    });
+                    };
+                    // Retain the authored entry on the assets (stateless
+                    // points) so a pre-feature snapshot can reinstall them
+                    // on restore; see `prepare_snapshot`.
+                    assets.offmap_entry_template.push(entry.clone());
+                    self.ai.global.offmap_entries.push(entry);
                     continue;
                 }
                 let (sector_out_of_map, sector_out_index) =

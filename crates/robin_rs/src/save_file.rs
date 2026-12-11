@@ -1142,6 +1142,27 @@ fn migrate_96_to_97(document: &serde_json::Value, save: &mut GameSaveFile) -> Re
     if save.header.cooperative_campaign.is_some() {
         bail!("version 96 save decoded a cooperative campaign header");
     }
+
+    // D30/RH-028: the offmap budget/entries and the coop-pause triple were
+    // added after v96 (additive `#[serde(default)]` fields, no_required at
+    // decode). A v96 document must not carry them: a nonzero or present
+    // value there means the document is mislabelled — it is a newer
+    // document wearing the v96 label, and its budget would silently
+    // replace the re-derivation from authored mission data that the
+    // restore path performs for genuine v96 saves (see `prepare_snapshot`).
+    for pointer in [
+        "/engine/ai/global/offmap_entries",
+        "/engine/ai/global/offmap_budget",
+        "/engine/control/simulation_gates/coop_pause_active",
+        "/engine/control/simulation_gates/coop_pause_frame",
+        "/engine/control/simulation_gates/coop_pause_decision_id",
+    ] {
+        if let Some(value) = document.pointer(pointer)
+            && !value.is_null()
+        {
+            bail!("version 96 save carries a post-v96 field at {pointer}; mislabelled document");
+        }
+    }
     Ok(())
 }
 
@@ -2444,6 +2465,70 @@ mod tests {
         assert_eq!(
             loaded.engine.sim_config().coop.team,
             [0; robin_engine::coop::MAX_PLAYERS]
+        );
+    }
+
+    /// D30/RH-028: a genuine v96 capture (c64, empty-session snapshot)
+    /// decodes through its migration with an all-zero offmap budget, and
+    /// applying it against assets carrying the authored budget re-derives
+    /// the budget so summon authorization opens again.
+    #[test]
+    fn genuine_v96_capture_rederives_offmap_budget_on_apply() {
+        use robin_engine::level_data::RawReinforcementBudget;
+
+        let path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/save-v96-genuine.json"
+        ));
+        let save = GameSaveFile::read_from(path)
+            .expect("genuine v96 capture decodes through its migration");
+        assert_eq!(save.header.version, 96);
+        assert_eq!(save.engine.ai_global().offmap_budget.total, 0);
+        assert!(save.engine.ai_global().offmap_entries.is_empty());
+
+        let (mut restored, mut restored_assets) = fresh_engine();
+        restored_assets.reinforcement_budget = Some(RawReinforcementBudget {
+            total: 4,
+            concurrent: 2,
+            cooldown_ticks: 250,
+        });
+        let mut host = Host::scratch(800.0, 600.0);
+        save.apply_to(&mut restored, &mut host, &restored_assets)
+            .expect("migrated genuine v96 payload applies");
+
+        let budget = &restored.ai_global().offmap_budget;
+        assert_eq!(budget.total, 4);
+        assert_eq!(budget.remaining, 4);
+        assert_eq!(budget.live, 0);
+        let mut probe = restored.ai_global().offmap_budget.clone();
+        assert!(
+            probe.authorize(0),
+            "summon gate must open after re-derivation"
+        );
+    }
+
+    /// D30/RH-028: a v96-labelled document carrying a post-v96 offmap field
+    /// is mislabelled and must bail in migration rather than restore the
+    /// field.
+    #[test]
+    fn version_96_document_with_post_v96_offmap_field_is_rejected() {
+        let genuine = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/save-v96-genuine.json"
+        ))
+        .expect("genuine v96 fixture reads");
+        let mut document: serde_json::Value =
+            serde_json::from_str(&genuine).expect("genuine v96 fixture parses");
+        document["engine"]["ai"]["global"]["offmap_budget"] =
+            serde_json::json!({"total": 9, "concurrent": 1, "cooldown_ticks": 10});
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("mislabelled-offmap.json");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let error = GameSaveFile::read_from(&path)
+            .expect_err("a v96-labelled document carrying offmap_budget is rejected");
+        assert!(
+            format!("{error:#}").contains("post-v96 field at /engine/ai/global/offmap_budget"),
+            "{error:#}"
         );
     }
 

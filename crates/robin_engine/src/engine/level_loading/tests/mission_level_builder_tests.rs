@@ -345,7 +345,7 @@ fn reinforcement_install_resolves_sparse_slot_across_public_sector_collision() {
         archery_sectors: Vec::new(),
     });
 
-    engine.install_reinforcement_doors_stage(&assets, &loaded);
+    engine.install_reinforcement_doors_stage(&mut assets, &loaded);
 
     let door = &engine.script_domains.interactables.doors[0];
     let (computed_border, computed_outside) = crate::natives::compute_border_point_bbox(

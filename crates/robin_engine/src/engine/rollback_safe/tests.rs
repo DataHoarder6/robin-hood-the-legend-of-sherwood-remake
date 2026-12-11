@@ -3931,3 +3931,100 @@ fn two_seat_orientation_late_rewind_matches_at_frame_175() {
          (forward={forward_hash:016x}, replayed={replayed_hash:016x})"
     );
 }
+
+/// D30/RH-028: a snapshot whose budget was never serialized (pre-feature
+/// save) decodes with an all-zero budget and no authored entries. Restore
+/// must re-derive both from the retained authored assets, while a
+/// current-version snapshot (nonzero total) stays byte-identical.
+#[test]
+fn restore_rederives_offmap_budget_and_entries_from_authored_assets() {
+    use crate::coordinates::MapPoint;
+    use crate::level_data::{RawReinforcementBudget, ReinforcementEntryKind};
+
+    let authored = RawReinforcementBudget {
+        total: 4,
+        concurrent: 2,
+        cooldown_ticks: 250,
+    };
+    let template = crate::ai::OffmapEntry {
+        kind: ReinforcementEntryKind::Road,
+        point_out: MapPoint::new(-10.0, 5.0),
+        point_in: MapPoint::new(10.0, 5.0),
+        target: MapPoint::new(30.0, 5.0),
+        layer: 0,
+        sector: None,
+        direction: 1,
+    };
+
+    let mut assets = LevelAssets::new();
+    assets.reinforcement_budget = Some(authored);
+    assets.offmap_entry_template = vec![template.clone()];
+
+    // Pre-feature snapshot shape: zero budget, no entries.
+    let legacy = Engine {
+        inner: EngineInner::new(),
+        bootstrap_open: false,
+    };
+    let mut display = crate::engine::HostDisplayState::default();
+    let restored = Engine::restore_from_snapshot(&mut display, legacy, &assets)
+        .expect("restore pre-feature snapshot");
+    let budget = &restored.inner.ai.global.offmap_budget;
+    assert_eq!(budget.total, 4);
+    assert_eq!(budget.concurrent, 2);
+    assert_eq!(budget.cooldown_ticks, 250);
+    assert_eq!(budget.remaining, 4);
+    assert_eq!(budget.live, 0);
+    assert_eq!(restored.inner.ai.global.offmap_entries.len(), 1);
+    assert_eq!(
+        restored.inner.ai.global.offmap_entries[0].kind,
+        template.kind
+    );
+
+    // The re-derived budget authorizes a summon at frame 0.
+    let mut budget = restored.inner.ai.global.offmap_budget;
+    assert!(
+        budget.authorize(0),
+        "summon gate must open after re-derivation"
+    );
+
+    // Current-version snapshot: nonzero budget and its own entries are
+    // preserved exactly; authored assets do not overwrite them.
+    let mut current_inner = EngineInner::new();
+    current_inner.ai.global.offmap_budget = crate::ai::OffmapReinforcementBudget {
+        total: 3,
+        concurrent: 1,
+        cooldown_ticks: 100,
+        remaining: 2,
+        live: 1,
+        next_allowed_frame: 700,
+    };
+    let current = Engine {
+        inner: current_inner,
+        bootstrap_open: false,
+    };
+    let adopted =
+        Engine::adopt_authoritative_snapshot(current, &assets).expect("adopt current snapshot");
+    let budget = &adopted.inner.ai.global.offmap_budget;
+    assert_eq!(
+        (
+            budget.total,
+            budget.remaining,
+            budget.live,
+            budget.next_allowed_frame
+        ),
+        (3, 2, 1, 700)
+    );
+    assert!(adopted.inner.ai.global.offmap_entries.is_empty());
+
+    // Zero-budget mission: authored total is zero too, so nothing is
+    // derived (the network-adoption case stays untouched).
+    let mut zero_assets = LevelAssets::new();
+    zero_assets.reinforcement_budget = Some(RawReinforcementBudget::default());
+    let zero = Engine {
+        inner: EngineInner::new(),
+        bootstrap_open: false,
+    };
+    let adopted_zero = Engine::adopt_authoritative_snapshot(zero, &zero_assets)
+        .expect("adopt zero-budget snapshot");
+    assert_eq!(adopted_zero.inner.ai.global.offmap_budget.total, 0);
+}
