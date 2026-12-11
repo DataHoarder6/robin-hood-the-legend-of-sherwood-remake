@@ -4,6 +4,7 @@
 //! surface remains valid. Retain ground XY as the navigation coordinate and
 //! evaluate height forward; never recover progress by inverting screen Y.
 
+use robin_util::det_math;
 use serde::{Deserialize, Serialize};
 
 /// A planar floor in game-world units: `z = a*x + b*y + c`.
@@ -91,9 +92,10 @@ impl StairNavigationPlane {
     pub fn route_distance(&self, from: [f64; 2], to: [f64; 2]) -> Result<f64, &'static str> {
         let from = self.world_position(from)?;
         let to = self.world_position(to)?;
-        let distance = (to[0] - from[0])
-            .hypot(to[1] - from[1])
-            .hypot(to[2] - from[2]);
+        let distance = det_math::hypot_f64(
+            det_math::hypot_f64(to[0] - from[0], to[1] - from[1]),
+            to[2] - from[2],
+        );
         if !distance.is_finite() {
             return Err("stair route distance must be finite");
         }

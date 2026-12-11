@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::element::{ActionState, Camp, EntityId, HumanData, Posture};
 use crate::profiles::{HtHWeaponProfile, WeaponThrustDirection, WeaponThrustKind};
 use crate::weapons::{NUM_NORMAL_SWORD_STRIKES, SwordState, SwordStrike};
+use robin_util::det_math;
 
 use std::f32::consts::PI;
 
@@ -1080,8 +1081,8 @@ pub(crate) fn push_strike_basis(direction: i16) -> ((f32, f32), (f32, f32)) {
         base_y * ASPECT_RATIO * crate::position_interface::INVERSE_SWORDFIGHT_ASPECT_RATIO;
 
     let angle = (f64::from(PI) / 2.0) as f32;
-    let sine = f64::from(angle).sin();
-    let cosine = f64::from(angle).cos();
+    let sine = det_math::sin_f64(f64::from(angle));
+    let cosine = det_math::cos_f64(f64::from(angle));
     let side_x = (f64::from(forward_x) * cosine - f64::from(forward_y) * sine) as f32;
     let side_y = (f64::from(forward_x) * sine + f64::from(forward_y) * cosine) as f32;
 

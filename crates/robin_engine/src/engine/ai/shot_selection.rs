@@ -3,6 +3,7 @@
 use super::*;
 use crate::ai::{AiEntityHandle, AiState, Decision, Substate};
 use crate::engine::TickCtx;
+use robin_util::det_math;
 use std::ops::ControlFlow;
 
 fn vector_angle(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
@@ -11,7 +12,7 @@ fn vector_angle(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     if det == 0.0 {
         return if dot > 0.0 { 0.0 } else { std::f32::consts::PI };
     }
-    let angle = (det / dot).atan();
+    let angle = det_math::atan_f32(det / dot);
     if dot >= 0.0 {
         angle
     } else if det > 0.0 {

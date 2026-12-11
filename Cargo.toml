@@ -112,6 +112,10 @@ geo = "0.33"
 hex = "0.4"
 indexmap = "2"
 libc = "0.2"
+# Pure-Rust libm for deterministic simulation transcendentals
+# (robin_util::det_math). force-soft-floats overrides the `arch` feature
+# other consumers may enable (checked in libm 0.2.16 configure.rs).
+libm = { version = "0.2", default-features = false, features = ["force-soft-floats"] }
 mlua = { version = "0.12", features = ["luau", "send"] }
 rilua = { version = "=0.1.24", features = ["send"] }
 nonmax = "0.5"

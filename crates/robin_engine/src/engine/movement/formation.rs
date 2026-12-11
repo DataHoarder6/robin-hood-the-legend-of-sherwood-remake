@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::TickCtx;
+use robin_util::det_math;
 
 /// One actor's fully resolved movement quick action at click time.
 ///
@@ -1634,7 +1635,10 @@ impl EngineInner {
             let r = radius_step as f32 * 10.0;
             for dir in 0..16u32 {
                 let angle = dir as f32 * std::f32::consts::FRAC_PI_8;
-                let candidate = MapPoint::new(click.x + angle.sin() * r, click.y - angle.cos() * r);
+                let candidate = MapPoint::new(
+                    click.x + det_math::sin_f32(angle) * r,
+                    click.y - det_math::cos_f32(angle) * r,
+                );
                 if assets
                     .navigation
                     .pathfinder_graph

@@ -9,6 +9,7 @@ use crate::order::OrderType;
 use crate::position_interface::vector_to_sector_0_to_15;
 use crate::sequence::SequenceElementRef;
 use crate::sprite::{FrameProgression, MotionMethod, MotionOrderContext, MotionState};
+use robin_util::det_math;
 
 mod combat_motion;
 mod diagnostics;
@@ -2203,8 +2204,8 @@ pub(in crate::engine) fn circular_dispatch_offsets(n: usize) -> Vec<MapVec> {
             // observable. Rotation then uses double sin/cos and casts each
             // component back to f32.
             let angle = i as f32 * (std::f32::consts::TAU / n as f32);
-            let sine = f64::from(angle).sin();
-            let cosine = f64::from(angle).cos();
+            let sine = det_math::sin_f64(f64::from(angle));
+            let cosine = det_math::cos_f64(f64::from(angle));
             MapVec::new(
                 (sine * f64::from(CIRCULAR_DISPATCH_RADIUS)) as f32,
                 -(cosine * f64::from(CIRCULAR_DISPATCH_RADIUS)) as f32,

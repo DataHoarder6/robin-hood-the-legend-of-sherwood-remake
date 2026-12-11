@@ -15,6 +15,7 @@ serde = { workspace = true, features = ["derive", "rc"] }
 thiserror.workspace = true
 nonmax.workspace = true
 enum-map.workspace = true
+libm.workspace = true
 indexmap.workspace = true
 robin_display_text.workspace = true
 

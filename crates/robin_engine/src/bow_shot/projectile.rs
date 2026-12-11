@@ -1,6 +1,7 @@
 //! Projectile construction, per-frame flight, and impact resolution.
 
 use super::*;
+use robin_util::det_math;
 
 // ═══════════════════════════════════════════════════════════════════
 //  Arrow spawn
@@ -983,7 +984,8 @@ fn current_arrow_orientation(proj: &mut ElementProjectile) -> (u16, i16) {
     let nz = dz * inv_norm;
     let sector = crate::position_interface::vector_to_sector_0_to_15_iso(nx, ny) as u16 & 15;
     let ground_norm = (nx * nx + ny * ny).sqrt().min(1.0);
-    let mut azimuth = (ground_norm.acos() * 180.0 / std::f32::consts::PI).min(60.0) as i16;
+    let mut azimuth =
+        (det_math::acos_f32(ground_norm) * 180.0 / std::f32::consts::PI).min(60.0) as i16;
     if nz < 0.0 {
         azimuth = -azimuth;
     }

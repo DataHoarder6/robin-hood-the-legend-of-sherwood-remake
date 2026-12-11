@@ -4,6 +4,7 @@
 //! opponent-facing, and danger-facing without owning movement state.
 
 use super::OrderType;
+use robin_util::det_math;
 
 pub(super) fn is_sword_movement_nonanimation(order: OrderType) -> bool {
     matches!(
@@ -101,7 +102,7 @@ pub(super) fn combat_movement_angle(displacement: (f32, f32), facing: (f32, f32)
     } else {
         // The ratio is formed in single precision before the arc tangent,
         // so an overflow to infinity here still resolves to a quarter turn.
-        let raw = f64::from(det / dot).atan() as f32;
+        let raw = det_math::atan_f64(f64::from(det / dot)) as f32;
         if dot >= 0.0 {
             raw
         } else if det > 0.0 {
