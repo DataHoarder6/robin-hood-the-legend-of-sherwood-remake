@@ -194,7 +194,6 @@ impl OptionsModalState {
         let sounds_label = resources.menu_text.get(MT_BTN_SOUNDS);
         let shortcuts_label = resources.menu_text.get(MT_BTN_SHORTCUTS);
         let back_label = resources.menu_text.get(MT_BTN_BACK);
-        #[allow(unused_mut)]
         let mut entries: Vec<(u32, &str)> = vec![
             (BUTTON_GRAPHICS, &graphics_label),
             (BUTTON_SOUNDS, &sounds_label),

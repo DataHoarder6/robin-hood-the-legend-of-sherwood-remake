@@ -2713,7 +2713,10 @@ fn mission_choices(
     profiles: &engine_profiles::ProfileManager,
     application_context: &ApplicationContext,
 ) -> Vec<MissionChoice> {
-    #[allow(unused_mut)]
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(unused_mut, reason = "custom mission discovery is native-only")
+    )]
     let mut choices = campaign
         .missions
         .iter()

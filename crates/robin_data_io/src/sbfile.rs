@@ -1664,7 +1664,10 @@ impl SbFileSystem {
         let mut guard = self.mounts.lock().unwrap();
         let mounts = Arc::make_mut(&mut guard);
         mounts.ensure_mutable("add_overlay_zip_inner")?;
-        #[allow(unused_mut)]
+        #[cfg_attr(
+            target_arch = "wasm32",
+            allow(unused_mut, reason = "zip overlays are native-only")
+        )]
         let paths = &mut mounts.overlay_paths;
         if paths
             .iter()
