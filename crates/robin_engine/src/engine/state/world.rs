@@ -147,6 +147,25 @@ impl WorldState {
     }
 }
 
+thread_local! {
+    /// Monotonic count of production entity-removal calls on this thread.
+    ///
+    /// `EngineInner::remove_entity` is the only production path that takes
+    /// an entity out of `Entities`, and it calls `SoldierRegistry::remove`
+    /// unconditionally for every ID, which makes that call the single
+    /// removal funnel. The owner walk snapshots this epoch per slot: an
+    /// unchanged epoch proves no snapshot entity was removed during the
+    /// slot, so the per-slot retain (a compaction no-op in that case) can
+    /// be skipped. Over-counting duplicate removals only forces the
+    /// retain fallback. The epoch is never persisted or hashed; only its
+    /// change within one slot is read.
+    static ENTITY_REMOVAL_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn note_entity_removal() {
+    ENTITY_REMOVAL_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+}
+
 /// Ordered membership maintained at soldier publication and removal boundaries.
 #[derive(
     Debug,
@@ -189,6 +208,8 @@ impl SoldierRegistry {
     }
 
     pub(crate) fn remove(&mut self, id: EntityId) {
+        // Single production removal funnel; see `ENTITY_REMOVAL_EPOCH`.
+        note_entity_removal();
         if !matches!(id, EntityId::Soldier(_)) {
             return;
         }
@@ -434,6 +455,14 @@ impl WorldState {
                 )
             })
         });
+    }
+
+    /// Snapshot of the production entity-removal epoch; see
+    /// `ENTITY_REMOVAL_EPOCH`. Comparing snapshots taken before and after
+    /// one owner-walk slot detects any `remove_entity` call made while
+    /// that slot updated.
+    pub(crate) fn entity_removal_epoch() -> u64 {
+        ENTITY_REMOVAL_EPOCH.with(|epoch| epoch.get())
     }
 
     pub(crate) fn original_creation_order(&self, entity_id: EntityId) -> u32 {

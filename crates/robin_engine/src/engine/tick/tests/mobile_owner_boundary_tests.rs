@@ -314,6 +314,123 @@ fn production_walk_uses_saved_original_creation_order_not_rust_slots() {
     assert_eq!(*visited.borrow(), vec![second, third, first]);
 }
 
+fn plain_inactive_fx() -> Entity {
+    Entity::Fx(ElementFx {
+        element: {
+            let mut initial_element = ElementData::default();
+            initial_element.kind = ElementKind::Fx;
+            initial_element
+        },
+        fx: FxData::default(),
+    })
+}
+
+/// Six mobile FX owners whose creation orders walk in publication order,
+/// so hook-driven removals/spawns have deterministic slot positions.
+fn owner_walk_compaction_fixture() -> (EngineInner, [EntityId; 6], LevelAssets) {
+    let mut engine = EngineInner::new();
+    let mut ids = Vec::new();
+    for index in 0..6u16 {
+        let child = engine.add_test_entity(mobile_fx(
+            index,
+            MapPoint::new(10.0 * f32::from(index), 0.0),
+        ));
+        engine.world.mobile_elements.push(mobile(vec![child]));
+        ids.push(child);
+    }
+    engine.world.install_original_creation_orders(
+        ids.iter()
+            .zip([10, 20, 30, 40, 50, 60])
+            .map(|(&id, order)| (id, order))
+            .collect(),
+        61,
+    );
+    let assets = LevelAssets {
+        navigation: crate::engine::LevelNavigationAssets {
+            hiking_paths: std::sync::Arc::new(vec![path()]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    (engine, ids.try_into().expect("six fixture owners"), assets)
+}
+
+#[test]
+fn production_walk_removing_current_owner_skips_successor_and_visits_spawned_tail() {
+    let sim_context = crate::sim_rng::test_context();
+    let (mut engine, [a, b, c, d, e, f], assets) = owner_walk_compaction_fixture();
+    let visited = std::cell::RefCell::new(Vec::new());
+    let spawned_tail = std::cell::Cell::new(None);
+    let spawned_then_removed = std::cell::Cell::new(None);
+
+    engine.tick_actor_owner_envelopes_with_test_owner_hook(
+        TickCtx::new(&sim_context, &assets),
+        |engine, owner| {
+            visited.borrow_mut().push(owner);
+            if owner == a {
+                // Future removal: `c` must be passed over without
+                // consuming the successor skip below.
+                engine.remove_entity(c);
+                let tail = engine.add_test_entity(plain_inactive_fx());
+                spawned_tail.set(Some(tail));
+                // Spawned and removed before the spawn rescan: the
+                // rescan's liveness filter must keep it out of the walk.
+                let stillborn = engine.add_test_entity(plain_inactive_fx());
+                engine.remove_entity(stillborn);
+                spawned_then_removed.set(Some(stillborn));
+            }
+            if owner == b {
+                // The wasp self-kill shape: removing the current owner
+                // compacts the Original collection, so the incremented
+                // loop index skips its successor `d` for this tick.
+                engine.remove_entity(b);
+            }
+        },
+    );
+
+    assert_eq!(
+        *visited.borrow(),
+        vec![a, b, e, f, spawned_tail.get().unwrap()]
+    );
+    assert!(
+        !visited
+            .borrow()
+            .contains(&spawned_then_removed.get().unwrap()),
+        "an owner spawned and removed during the same slot must never be walked"
+    );
+    assert!(
+        !visited.borrow().contains(&d),
+        "the successor of the removed current owner is skipped this tick"
+    );
+}
+
+#[test]
+fn production_walk_removing_visited_owner_skips_its_successor() {
+    let sim_context = crate::sim_rng::test_context();
+    let (mut engine, [a, b, c, d, e, f], assets) = owner_walk_compaction_fixture();
+    let visited = std::cell::RefCell::new(Vec::new());
+
+    engine.tick_actor_owner_envelopes_with_test_owner_hook(
+        TickCtx::new(&sim_context, &assets),
+        |engine, owner| {
+            visited.borrow_mut().push(owner);
+            if owner == a {
+                engine.remove_entity(f);
+            }
+            if owner == c {
+                // Removing an already-visited owner compacts the
+                // collection underneath the loop index: the retained
+                // list is `[b, c, d, e]`, so the incremented index
+                // lands on `e` and `d` is not walked this tick.
+                engine.remove_entity(a);
+            }
+        },
+    );
+
+    assert_eq!(*visited.borrow(), vec![a, b, c, e]);
+    assert!(!visited.borrow().contains(&d));
+}
+
 #[test]
 fn reached_waypoint_uses_old_child_speed_then_new_speed_next_tick() {
     crate::sim_rng::with_seed(17, |sim| {
