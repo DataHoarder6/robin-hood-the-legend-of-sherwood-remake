@@ -1,6 +1,8 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index ce8b9f3..c0dffed 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -43,6 +43,11 @@
+@@ -43,6 +43,11 @@ default = []
  dynmod = []
  send = []
  
@@ -12,16 +14,20 @@
  [lib]
  name = "rilua"
  path = "src/lib.rs"
+diff --git a/docs/src/api.md b/docs/src/api.md
+index bf5b28e..e9bba9d 100644
 --- a/docs/src/api.md
 +++ b/docs/src/api.md
-@@ -558,4 +558,3 @@
+@@ -558,4 +558,3 @@ incremental GC:
  
  C closure upvalues and table entries both require write barriers when
  mutated through the API.
 -
+diff --git a/src/compiler/codegen.rs b/src/compiler/codegen.rs
+index d9c288b..5fb0d9b 100644
 --- a/src/compiler/codegen.rs
 +++ b/src/compiler/codegen.rs
-@@ -1407,9 +1407,9 @@
+@@ -1407,9 +1407,9 @@ impl Compiler {
                  if v2 == 0.0 {
                      return false;
                  }
@@ -33,9 +39,54 @@
              OpCode::Unm => -v1,
              _ => return false,
          };
+diff --git a/src/error.rs b/src/error.rs
+index a5c03a5..a916d53 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -54,6 +54,20 @@ pub enum LuaError {
+     /// (metamethods, pcall, etc.), so this variant only appears in the
+     /// resume path.
+     Yield(u32),
++
++    /// Instruction budget exceeded.
++    ///
++    /// Fatal, like `Yield`: raised by the execute loop when a thread's
++    /// cumulative instruction budget (see `HookState::instruction_budget`)
++    /// is exhausted. Must NOT be caught by `pcall`/`xpcall` or converted
++    /// to a `(false, message)` result by coroutine resume; those paths
++    /// re-raise it so a guest cannot loop on `pcall` to reset its budget.
++    /// Genuine guest `error()` values are unaffected.
++    ///
++    /// The display text is the canonical budget message Robin Hood's
++    /// Spellforge runtime also uses for its `Budget` error kind, so fatal
++    /// errors that degrade to strings at a boundary still read identically.
++    InstructionBudgetExceeded,
+ }
+ 
+ /// Syntax error with source location.
+@@ -138,6 +152,9 @@ impl fmt::Display for LuaError {
+             Self::ErrorHandler => write!(f, "error in error handling"),
+             Self::Io(e) => write!(f, "{e}"),
+             Self::Yield(_) => write!(f, "cannot yield"),
++            Self::InstructionBudgetExceeded => {
++                write!(f, "Spellforge execution budget exceeded")
++            }
+         }
+     }
+ }
+@@ -229,6 +246,7 @@ impl std::error::Error for LuaError {
+             | Self::Runtime(_)
+             | Self::Memory
+             | Self::ErrorHandler
++            | Self::InstructionBudgetExceeded
+             | Self::Yield(_) => None,
+         }
+     }
+diff --git a/src/platform.rs b/src/platform.rs
+index 6853090..3ddd922 100644
 --- a/src/platform.rs
 +++ b/src/platform.rs
-@@ -63,11 +63,6 @@
+@@ -63,11 +63,6 @@ unsafe extern "C" {
  
      pub(crate) fn strlen(s: *const u8) -> usize;
  
@@ -47,7 +98,7 @@
      // Time functions (clock, mktime, strftime, setlocale still need FFI;
      // time(NULL) replaced by current_time() using SystemTime)
      pub(crate) fn clock() -> ClockT;
-@@ -75,22 +70,124 @@
+@@ -75,21 +70,123 @@ unsafe extern "C" {
      pub(crate) fn strftime(s: *mut u8, max: usize, format: *const u8, tm: *const Tm) -> usize;
      pub(crate) fn setlocale(category: i32, locale: *const u8) -> *const u8;
  
@@ -66,7 +117,7 @@
 -    pub(crate) fn toupper(c: i32) -> i32;
  }
  
- // ---------------------------------------------------------------------------
++// ---------------------------------------------------------------------------
 +// Deterministic core VM platform functions -- identical on every target
 +// ---------------------------------------------------------------------------
 +
@@ -181,11 +232,10 @@
 +    strcoll, strtod, tolower, toupper,
 +};
 +
-+// ---------------------------------------------------------------------------
+ // ---------------------------------------------------------------------------
  // WASM stubs -- pure-Rust replacements for all C FFI
  // ---------------------------------------------------------------------------
- 
-@@ -195,97 +292,6 @@
+@@ -195,97 +292,6 @@ pub(crate) mod wasm_stubs {
          len
      }
  
@@ -283,7 +333,7 @@
  
      // -- Time / locale (return errors or zero) --
  
-@@ -310,73 +316,13 @@
+@@ -310,73 +316,13 @@ pub(crate) mod wasm_stubs {
          std::ptr::null()
      }
  
@@ -358,7 +408,7 @@
  };
  
  // ---------------------------------------------------------------------------
-@@ -440,7 +386,6 @@
+@@ -440,7 +386,6 @@ pub(crate) struct LConv {
  
  // SAFETY: LConv only contains a raw pointer to a static byte string.
  // The WASM static instance is immutable and lives for the program lifetime.
@@ -366,7 +416,7 @@
  #[allow(unsafe_code)]
  unsafe impl Sync for LConv {}
  
-@@ -547,7 +492,8 @@
+@@ -547,7 +492,8 @@ pub(crate) fn current_time() -> TimeT {
  // Standard streams (stdin, stdout, stderr)
  // ---------------------------------------------------------------------------
  
@@ -376,7 +426,7 @@
  #[allow(unsafe_code)]
  unsafe extern "C" {
      static stdin: *mut LibcFile;
-@@ -698,11 +644,11 @@
+@@ -698,11 +644,11 @@ unsafe extern "C" {
  #[link(name = "ucrt")]
  unsafe extern "C" {
      // Windows reverses parameter order and returns errno_t.
@@ -391,9 +441,61 @@
      fn gmtime_s(result: *mut Tm, timep: *const TimeT) -> i32;
  }
  
+diff --git a/src/stdlib/base.rs b/src/stdlib/base.rs
+index 9ab093e..6c1c7ce 100644
 --- a/src/stdlib/base.rs
 +++ b/src/stdlib/base.rs
-@@ -1696,6 +1696,6 @@
+@@ -444,6 +444,13 @@ pub fn lua_pcall(state: &mut LuaState) -> LuaResult<u32> {
+             // Close upvalues opened during the failed call.
+             state.close_upvalues(func_pos);
+ 
++            // A fatal budget error is not catchable: restore the saved
++            // state above and re-raise instead of returning (false, msg).
++            if matches!(err, LuaError::InstructionBudgetExceeded) {
++                state.error_object = None;
++                return Err(err);
++            }
++
+             // Get the error value. Prefer the stored error object (from error()),
+             // falling back to the error message string.
+             let error_val = state.error_object.take().unwrap_or_else(|| {
+@@ -511,6 +518,21 @@ pub fn lua_xpcall(state: &mut LuaState) -> LuaResult<u32> {
+             Ok((1 + n_results) as u32)
+         }
+         Err(err) => {
++            // A fatal budget error is not catchable: do not run the error
++            // handler; restore the saved state and re-raise instead.
++            if matches!(err, LuaError::InstructionBudgetExceeded) {
++                state.ci = saved_ci;
++                state.base = state.call_stack[state.ci].base;
++                state.n_ccalls = saved_n_ccalls;
++                state.call_depth = saved_call_depth;
++                if state.ci < crate::vm::state::MAXCALLS {
++                    state.ci_overflow = false;
++                }
++                state.close_upvalues(func_pos);
++                state.error_object = None;
++                return Err(err);
++            }
++
+             // Get the error value before modifying state.
+             let error_val = state.error_object.take().unwrap_or_else(|| {
+                 let r = state.gc.intern_string(err.to_string().as_bytes());
+@@ -820,6 +842,13 @@ pub fn lua_unpack(state: &mut LuaState) -> LuaResult<u32> {
+ 
+     #[allow(clippy::cast_sign_loss)]
+     let n_usize = n as usize;
++    // `ensure_stack` resizes the value stack to `n` slots; reject a
++    // guest-sized `j - i` range that exceeds the allocation limit before
++    // growing the stack by it.
++    let stack_bytes = n_usize
++        .checked_mul(std::mem::size_of::<Val>())
++        .unwrap_or(usize::MAX);
++    state.gc.check_alloc_limit_for(stack_bytes)?;
+     state.ensure_stack(state.top + n_usize);
+ 
+     for k in i..=j {
+@@ -1696,6 +1725,6 @@ pub fn lua_gcinfo(state: &mut LuaState) -> LuaResult<u32> {
      let bytes = state.gc.estimate_memory();
      let kb = bytes as f64 / 1024.0;
      #[allow(clippy::cast_possible_truncation)]
@@ -401,6 +503,148 @@
 +    state.push(Val::Num(f64::from(libm::floor(kb) as i32)));
      Ok(1)
  }
+diff --git a/src/stdlib/coroutine.rs b/src/stdlib/coroutine.rs
+index d2db1e7..2c1bd73 100644
+--- a/src/stdlib/coroutine.rs
++++ b/src/stdlib/coroutine.rs
+@@ -138,7 +138,7 @@ pub fn co_resume(state: &mut LuaState) -> LuaResult<u32> {
+             state.top = base + 1 + results.len();
+             Ok((1 + results.len()) as u32)
+         }
+-        Err(error_val) => {
++        Err(ResumeError::Value(error_val)) => {
+             // Error: push false + error value (preserved as-is).
+             // PUC-Rio: lua_pushboolean(L, 0); lua_insert(L, -2); return 2;
+             let base = state.base;
+@@ -147,6 +147,7 @@ pub fn co_resume(state: &mut LuaState) -> LuaResult<u32> {
+             state.top = base + 2;
+             Ok(2)
+         }
++        Err(ResumeError::Fatal(err)) => Err(err),
+     }
+ }
+ 
+@@ -180,19 +181,36 @@ fn close_thread_upvalues(state: &mut LuaState) -> Vec<(GcRef<Upvalue>, usize)> {
+     suspended
+ }
+ 
++/// How a resumed coroutine failed: an ordinary error value, preserved
++/// as a `Val` for `resume` to return as `(false, value)`, or a fatal
++/// error that must propagate instead of being converted.
++pub(crate) enum ResumeError {
++    /// Ordinary guest error value (`error()` object or VM message).
++    Value(Val),
++    /// Fatal error (instruction budget exhausted, or allocation limit
++    /// exceeded); never `(false, msg)` from resume itself. `pcall` and
++    /// `xpcall` inside the guest still catch allocation failures as
++    /// before; only the coroutine boundary preserves the variant so the
++    /// embedder can tell budget/memory failures from guest errors.
++    Fatal(LuaError),
++}
++
+ /// Core resume logic shared by `coroutine.resume` and `coroutine.wrap`.
+ ///
+-/// Returns `Ok(results)` on success/yield, `Err(error_val)` on error.
++/// Returns `Ok(results)` on success/yield, `Err` on error.
+ /// The error value is preserved as a `Val` to match PUC-Rio behavior
+ /// where non-string error objects (functions, tables, etc.) pass through
+-/// `resume`/`wrap` without stringification.
++/// `resume`/`wrap` without stringification. Fatal errors (budget
++/// exhaustion, allocation-limit failure) are the exception: they
++/// propagate as `ResumeError::Fatal` so neither `resume` nor `wrap`
++/// can swallow them into a catchable result.
+ ///
+ /// Reference: `auxresume` in `lbaselib.c`.
+ pub(crate) fn auxresume(
+     state: &mut LuaState,
+     co_ref: GcRef<LuaThread>,
+     args: &[Val],
+-) -> Result<Vec<Val>, Val> {
++) -> Result<Vec<Val>, ResumeError> {
+     // Check coroutine status.
+     let co_status = state
+         .gc
+@@ -203,13 +221,13 @@ pub(crate) fn auxresume(
+     match co_status {
+         ThreadStatus::Dead => {
+             let r = state.gc.intern_string(b"cannot resume dead coroutine");
+-            return Err(Val::Str(r));
++            return Err(ResumeError::Value(Val::Str(r)));
+         }
+         ThreadStatus::Running | ThreadStatus::Normal => {
+             let r = state
+                 .gc
+                 .intern_string(b"cannot resume non-suspended coroutine");
+-            return Err(Val::Str(r));
++            return Err(ResumeError::Value(Val::Str(r)));
+         }
+         ThreadStatus::Initial | ThreadStatus::Suspended => {
+             // OK to resume.
+@@ -337,7 +355,7 @@ pub(crate) fn auxresume(
+                 let r = state
+                     .gc
+                     .intern_string(b"internal error: missing resumer state");
+-                return Err(Val::Str(r));
++                return Err(ResumeError::Value(Val::Str(r)));
+             };
+             state.save_and_restore_by_ref(co_ref, ThreadStatus::Dead, resumer);
+             state.current_thread = saved_current_thread;
+@@ -358,12 +376,28 @@ pub(crate) fn auxresume(
+                 let r = state
+                     .gc
+                     .intern_string(b"internal error: missing resumer state");
+-                return Err(Val::Str(r));
++                return Err(ResumeError::Value(Val::Str(r)));
+             };
+             state.save_and_restore_by_ref(co_ref, ThreadStatus::Suspended, resumer);
+             state.current_thread = saved_current_thread;
+             Ok(results)
+         }
++        Err(err @ (LuaError::InstructionBudgetExceeded | LuaError::Memory)) => {
++            // Fatal errors are not `(false, message)` results: restore
++            // the resumer exactly like the error path, then propagate so
++            // `resume`/`wrap` cannot swallow them (budget exhaustion is
++            // uncatchable; allocation failure keeps its variant for the
++            // embedder instead of degrading to a message string).
++            let Some(resumer) = state.saved_threads.pop() else {
++                let r = state
++                    .gc
++                    .intern_string(b"internal error: missing resumer state");
++                return Err(ResumeError::Value(Val::Str(r)));
++            };
++            state.save_and_restore_by_ref(co_ref, ThreadStatus::Dead, resumer);
++            state.current_thread = saved_current_thread;
++            Err(ResumeError::Fatal(err))
++        }
+         Err(err) => {
+             // Coroutine errored. Preserve the error value as-is.
+             // PUC-Rio: lua_xmove(co, L, 1) moves the error value directly.
+@@ -378,11 +412,11 @@ pub(crate) fn auxresume(
+                 let r = state
+                     .gc
+                     .intern_string(b"internal error: missing resumer state");
+-                return Err(Val::Str(r));
++                return Err(ResumeError::Value(Val::Str(r)));
+             };
+             state.save_and_restore_by_ref(co_ref, ThreadStatus::Dead, resumer);
+             state.current_thread = saved_current_thread;
+-            Err(error_val)
++            Err(ResumeError::Value(error_val))
+         }
+     }
+ }
+@@ -511,7 +545,8 @@ fn wrap_aux(state: &mut LuaState) -> LuaResult<u32> {
+             state.top = base + results.len();
+             Ok(results.len() as u32)
+         }
+-        Err(error_val) => {
++        Err(ResumeError::Fatal(err)) => Err(err),
++        Err(ResumeError::Value(error_val)) => {
+             // Propagate error (unlike resume which returns false+error_val).
+             // PUC-Rio luaB_auxwrap: if error is a string, prepend location.
+             // Then lua_error(L) re-raises with the error value.
+diff --git a/src/stdlib/math.rs b/src/stdlib/math.rs
+index ae20885..eafe45a 100644
 --- a/src/stdlib/math.rs
 +++ b/src/stdlib/math.rs
 @@ -1,4 +1,4 @@
@@ -409,7 +653,7 @@
  //!
  //! Reference: `lmathlib.c` in PUC-Rio Lua 5.1.1.
  
-@@ -48,77 +48,77 @@
+@@ -48,77 +48,77 @@ pub fn math_abs(state: &mut LuaState) -> LuaResult<u32> {
  
  pub fn math_sin(state: &mut LuaState) -> LuaResult<u32> {
      let x = state.check_number(1)?;
@@ -502,7 +746,7 @@
  }
  
  // ---------------------------------------------------------------------------
-@@ -128,20 +128,19 @@
+@@ -128,20 +128,19 @@ pub fn math_log10(state: &mut LuaState) -> LuaResult<u32> {
  pub fn math_atan2(state: &mut LuaState) -> LuaResult<u32> {
      let y = state.check_number(1)?;
      let x = state.check_number(2)?;
@@ -526,7 +770,7 @@
  }
  
  pub fn math_ldexp(state: &mut LuaState) -> LuaResult<u32> {
-@@ -172,7 +171,7 @@
+@@ -172,7 +171,7 @@ pub fn math_rad(state: &mut LuaState) -> LuaResult<u32> {
  /// `math.modf(x)` -- returns integer part and fractional part.
  pub fn math_modf(state: &mut LuaState) -> LuaResult<u32> {
      let x = state.check_number(1)?;
@@ -535,7 +779,7 @@
      let fp = x - ip;
      state.ensure_stack(state.base + 2);
      state.stack_set(state.base, Val::Num(ip));
-@@ -270,7 +269,7 @@
+@@ -270,7 +269,7 @@ pub fn math_random(state: &mut LuaState) -> LuaResult<u32> {
                  return Err(state.arg_error(1, "interval is empty"));
              }
              #[allow(clippy::cast_precision_loss)]
@@ -544,7 +788,7 @@
              push_num(state, result)
          }
          2 => {
-@@ -281,7 +280,7 @@
+@@ -281,7 +280,7 @@ pub fn math_random(state: &mut LuaState) -> LuaResult<u32> {
                  return Err(state.arg_error(2, "interval is empty"));
              }
              #[allow(clippy::cast_precision_loss)]
@@ -553,9 +797,181 @@
              push_num(state, result)
          }
          _ => Err(LuaError::Runtime(RuntimeError {
+diff --git a/src/stdlib/string.rs b/src/stdlib/string.rs
+index 22b3cc9..c1c5afa 100644
 --- a/src/stdlib/string.rs
 +++ b/src/stdlib/string.rs
-@@ -726,7 +726,7 @@
+@@ -156,6 +156,9 @@ pub fn str_rep(state: &mut LuaState) -> LuaResult<u32> {
+                 traceback: vec![],
+             }));
+         }
++        // Reject an over-limit result before allocating its buffer; the
++        // size is known exactly from the arguments.
++        state.gc.check_alloc_limit_for(total)?;
+         let mut buf = Vec::with_capacity(total);
+         for _ in 0..n {
+             buf.extend_from_slice(&s);
+@@ -223,6 +226,58 @@ pub fn str_upper(state: &mut LuaState) -> LuaResult<u32> {
+ /// Maximum number of captures for pattern matching.
+ const LUA_MAXCAPTURES: usize = 32;
+ 
++/// Parses a decimal digit run, saturating instead of overflowing, so a
++/// huge width/precision in a format spec is recognized as huge rather
++/// than wrapping to a small (or unparsable) value.
++fn parse_decimal_saturating(digits: &[u8]) -> usize {
++    digits.iter().fold(0usize, |acc, &d| {
++        acc.saturating_mul(10).saturating_add(usize::from(d - b'0'))
++    })
++}
++
++/// Extracts `(width, precision)` from a format spec like `%-10.3f`,
++/// saturating on overflow.
++fn format_spec_bounds(spec: &[u8]) -> (usize, usize) {
++    let mut idx = 1; // Skip '%'.
++    while idx < spec.len() && b"-+ #0".contains(&spec[idx]) {
++        idx += 1;
++    }
++    let width_start = idx;
++    while idx < spec.len() && spec[idx].is_ascii_digit() {
++        idx += 1;
++    }
++    let width = parse_decimal_saturating(&spec[width_start..idx]);
++    let precision = if idx < spec.len() && spec[idx] == b'.' {
++        idx += 1;
++        let precision_start = idx;
++        while idx < spec.len() && spec[idx].is_ascii_digit() {
++            idx += 1;
++        }
++        parse_decimal_saturating(&spec[precision_start..idx])
++    } else {
++        0
++    };
++    (width, precision)
++}
++
++/// Rejects a formatted piece that would push the output being built past
++/// the allocation limit. `current` is the output length so far.
++fn check_output_piece(state: &LuaState, current: usize, piece: usize) -> LuaResult<()> {
++    state
++        .gc
++        .check_alloc_limit_for(current.saturating_add(piece))
++}
++
++/// Rejects a piece that would push a replacement being built past the
++/// `allowance` its caller computed from the allocation limit.
++fn check_piece_within(current: usize, piece: usize, allowance: usize) -> LuaResult<()> {
++    if current.saturating_add(piece) > allowance {
++        Err(LuaError::Memory)
++    } else {
++        Ok(())
++    }
++}
++
+ /// `string.format(formatstring, ...)` -- Formats values into a string.
+ ///
+ /// Supports: %d, %i, %u, %f, %e, %E, %g, %G, %o, %x, %X, %c, %s, %q, %%.
+@@ -284,6 +339,28 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
+         let spec = &fmt[spec_start..=i];
+         i += 1;
+ 
++        // Reject specs whose width/precision padding alone would exceed
++        // the allocation limit before formatting allocates it. Width is
++        // a minimum output size (and the padded allocation size) for the
++        // conversions below; float precision sizes the intermediate
++        // `format!` output for %f/%e/%g alike.
++        {
++            let (width, precision) = format_spec_bounds(spec);
++            let mut bound = 0usize;
++            if matches!(
++                spec_char,
++                b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'f' | b'e' | b'E' | b'g' | b'G' | b's'
++            ) {
++                bound = width;
++            }
++            if matches!(spec_char, b'f' | b'e' | b'E' | b'g' | b'G') {
++                bound = bound.max(precision);
++            }
++            if bound > 0 {
++                check_output_piece(state, result.len(), bound)?;
++            }
++        }
++
+         match spec_char {
+             b'd' | b'i' => {
+                 let val = arg(state, arg_idx);
+@@ -292,6 +369,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
+                 #[allow(clippy::cast_possible_truncation)]
+                 let int_val = n as i64;
+                 let formatted = format_with_spec(spec, &FormatArg::Int(int_val));
++                check_output_piece(state, result.len(), formatted.len())?;
+                 result.extend_from_slice(formatted.as_bytes());
+             }
+             b'u' => {
+@@ -301,6 +379,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
+                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                 let uint_val = n as u64;
+                 let formatted = format_with_spec(spec, &FormatArg::Uint(uint_val));
++                check_output_piece(state, result.len(), formatted.len())?;
+                 result.extend_from_slice(formatted.as_bytes());
+             }
+             b'o' => {
+@@ -310,6 +389,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
+                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                 let uint_val = n as u64;
+                 let formatted = format_with_spec(spec, &FormatArg::Oct(uint_val));
++                check_output_piece(state, result.len(), formatted.len())?;
+                 result.extend_from_slice(formatted.as_bytes());
+             }
+             b'x' | b'X' => {
+@@ -323,6 +403,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
+                 } else {
+                     format_with_spec(spec, &FormatArg::HexUpper(uint_val))
+                 };
++                check_output_piece(state, result.len(), formatted.len())?;
+                 result.extend_from_slice(formatted.as_bytes());
+             }
+             b'f' | b'e' | b'E' | b'g' | b'G' => {
+@@ -330,6 +411,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
+                 arg_idx += 1;
+                 let n = coerce_to_number_err(state, val, "string.format", arg_idx)?;
+                 let formatted = format_with_spec(spec, &FormatArg::Float(n));
++                check_output_piece(state, result.len(), formatted.len())?;
+                 result.extend_from_slice(formatted.as_bytes());
+             }
+             b'c' => {
+@@ -364,6 +446,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
+                     _ => format!("{val}").into_bytes(),
+                 };
+                 let formatted = format_string_with_spec_bytes(spec, &s_bytes);
++                check_output_piece(state, result.len(), formatted.len())?;
+                 result.extend_from_slice(&formatted);
+             }
+             b'q' => {
+@@ -379,6 +462,15 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
+                     .get(r)
+                     .map(|s| s.data().to_vec())
+                     .unwrap_or_default();
++                // Exact quoted length: escapes expand at most 4x (%\000).
++                let expanded = s.iter().fold(2usize, |acc, &byte| {
++                    acc.saturating_add(match byte {
++                        b'\\' | b'"' | b'\n' | b'\r' => 2,
++                        b'\0' => 4,
++                        _ => 1,
++                    })
++                });
++                check_output_piece(state, result.len(), expanded)?;
+                 result.push(b'"');
+                 for &byte in &s {
+                     match byte {
+@@ -407,6 +499,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
+         }
+     }
+ 
++    state.gc.check_alloc_limit_for(result.len())?;
+     let r = state.gc.intern_string(&result);
+     state.push(Val::Str(r));
+     Ok(1)
+@@ -726,7 +819,7 @@ fn format_g(n: f64, prec: usize, upper: bool) -> String {
      let exp = if n == 0.0 {
          0
      } else {
@@ -564,9 +980,203 @@
      };
  
      if exp < -4 || exp >= prec as i32 {
+@@ -1677,8 +1770,19 @@ pub fn str_gsub(state: &mut LuaState) -> LuaResult<u32> {
+         if let Some(end_pos) = match_result {
+             count += 1;
+ 
+-            // Get the replacement.
+-            let replacement = get_gsub_replacement(state, &ms, &s, pos, end_pos, repl_val)?;
++            // Get the replacement. Capture expansion (`%0` repeated) can
++            // synthesize a replacement far larger than any existing
++            // string, so bound it by the remaining allocation allowance
++            // before it is built, and bound the accumulated result too.
++            let allowance = state
++                .gc
++                .gc_state
++                .alloc_limit
++                .saturating_sub(state.gc.gc_state.total_bytes)
++                .saturating_sub(result.len());
++            let replacement =
++                get_gsub_replacement(state, &ms, &s, pos, end_pos, repl_val, allowance)?;
++            check_output_piece(state, result.len(), replacement.len())?;
+             result.extend_from_slice(&replacement);
+ 
+             // Advance past the match. For empty matches, advance by 1 char.
+@@ -1704,6 +1808,7 @@ pub fn str_gsub(state: &mut LuaState) -> LuaResult<u32> {
+ 
+     // Append remaining unmatched portion.
+     if pos <= s.len() {
++        check_output_piece(state, result.len(), s.len() - pos)?;
+         result.extend_from_slice(&s[pos..]);
+     }
+ 
+@@ -1722,6 +1827,7 @@ fn get_gsub_replacement(
+     match_start: usize,
+     match_end: usize,
+     repl: Val,
++    allowance: usize,
+ ) -> LuaResult<Vec<u8>> {
+     match repl {
+         Val::Str(r) => {
+@@ -1742,6 +1848,7 @@ fn get_gsub_replacement(
+                         let n = (next - b'0') as usize;
+                         if n == 0 {
+                             // %0 = whole match.
++                            check_piece_within(result.len(), match_end - match_start, allowance)?;
+                             result.extend_from_slice(&src[match_start..match_end]);
+                         } else {
+                             // PUC-Rio push_onecapture: index = n-1
+@@ -1750,6 +1857,11 @@ fn get_gsub_replacement(
+                                 // i >= level: if i == 0 (cap_idx == 0 && no captures),
+                                 // return whole match; otherwise error.
+                                 if cap_idx == 0 && ms.captures.is_empty() {
++                                    check_piece_within(
++                                        result.len(),
++                                        match_end - match_start,
++                                        allowance,
++                                    )?;
+                                     result.extend_from_slice(&src[match_start..match_end]);
+                                 } else {
+                                     return Err(LuaError::Runtime(RuntimeError {
+@@ -1762,10 +1874,12 @@ fn get_gsub_replacement(
+                                 let cap = ms.captures[cap_idx];
+                                 match cap.len {
+                                     CaptureLen::Finished(len) => {
++                                        check_piece_within(result.len(), len, allowance)?;
+                                         result.extend_from_slice(&src[cap.start..cap.start + len]);
+                                     }
+                                     CaptureLen::Position => {
+                                         let pos_str = format!("{}", cap.start + 1);
++                                        check_piece_within(result.len(), pos_str.len(), allowance)?;
+                                         result.extend_from_slice(pos_str.as_bytes());
+                                     }
+                                     CaptureLen::Unfinished => {
+@@ -1781,11 +1895,13 @@ fn get_gsub_replacement(
+                         i += 2;
+                         continue;
+                     } else if next == b'%' {
++                        check_piece_within(result.len(), 1, allowance)?;
+                         result.push(b'%');
+                         i += 2;
+                         continue;
+                     }
+                 }
++                check_piece_within(result.len(), 1, allowance)?;
+                 result.push(repl_bytes[i]);
+                 i += 1;
+             }
+diff --git a/src/stdlib/table.rs b/src/stdlib/table.rs
+index fcb5a55..9ea6334 100644
+--- a/src/stdlib/table.rs
++++ b/src/stdlib/table.rs
+@@ -192,7 +192,33 @@ pub fn tab_concat(state: &mut LuaState) -> LuaResult<u32> {
+         _ => return Err(bad_argument("concat", 4, "number expected")),
+     };
+ 
+-    let mut result: Vec<u8> = Vec::new();
++    // Compute the exact output size first (validating element types in
++    // the same pass) and reject an over-limit result before building it.
++    // Elements may repeat one interned string, so the output can dwarf
++    // everything currently counted against the allocation limit.
++    let mut total: usize = 0;
++    let mut scan = i;
++    while scan <= j {
++        if scan != i {
++            total = total
++                .checked_add(sep.len())
++                .ok_or(crate::error::LuaError::Memory)?;
++        }
++        let piece_len = match get_raw(state, tref, scan) {
++            Val::Str(r) => state.gc.string_arena.get(r).map_or(0, |s| s.data().len()),
++            Val::Num(n) => format!("{}", Val::Num(n)).len(),
++            _ => {
++                return Err(bad_argument("concat", 1, "table contains non-strings"));
++            }
++        };
++        total = total
++            .checked_add(piece_len)
++            .ok_or(crate::error::LuaError::Memory)?;
++        scan += 1;
++    }
++    state.gc.check_alloc_limit_for(total)?;
++
++    let mut result: Vec<u8> = Vec::with_capacity(total);
+     let mut idx = i;
+     while idx <= j {
+         if idx != i {
+diff --git a/src/stdlib/testlib.rs b/src/stdlib/testlib.rs
+index 3c13380..89b4054 100644
+--- a/src/stdlib/testlib.rs
++++ b/src/stdlib/testlib.rs
+@@ -1511,7 +1511,8 @@ pub fn t_doonnewstack(state: &mut LuaState) -> LuaResult<u32> {
+                 Ok(_) => {
+                     state.push(Val::Num(0.0));
+                 }
+-                Err(err) => {
++                Err(coroutine::ResumeError::Fatal(err)) => return Err(err),
++                Err(coroutine::ResumeError::Value(err)) => {
+                     state.push(Val::Num(1.0));
+                     state.push(err);
+                     return Ok(2);
+@@ -2220,7 +2221,8 @@ pub fn t_resume(state: &mut LuaState) -> LuaResult<u32> {
+             state.top = base + 1;
+             Ok(1)
+         }
+-        Err(error_val) => {
++        Err(coroutine::ResumeError::Fatal(err)) => Err(err),
++        Err(coroutine::ResumeError::Value(error_val)) => {
+             let base = state.base;
+             state.stack_set(base, Val::Bool(false));
+             state.stack_set(base + 1, error_val);
+diff --git a/src/vm/execute.rs b/src/vm/execute.rs
+index 3f7b674..97cd33e 100644
 --- a/src/vm/execute.rs
 +++ b/src/vm/execute.rs
-@@ -1422,7 +1422,7 @@
+@@ -577,6 +577,13 @@ impl LuaState {
+                 // Execute the Rust function.
+                 let n_results = func(self)?;
+ 
++                // Rust closures allocate and intern strings without passing
++                // an allocating opcode (`NewTable`/`Concat`/`Closure`) where
++                // `gc_check` normally runs, so enforce the allocation limit
++                // (and run a due GC step) promptly on return instead of
++                // letting post-call growth accumulate unchecked.
++                self.gc_check()?;
++
+                 // Move results into place.
+                 let first_result = self.top - n_results as usize;
+                 self.poscall(first_result);
+@@ -1044,6 +1051,8 @@ fn vm_concat(
+                 }
+                 tl += l;
+             }
++            // Reject an over-limit result before allocating its buffer.
++            state.gc.check_alloc_limit_for(tl)?;
+             // Collect all n values into a single buffer.
+             let mut buffer = Vec::with_capacity(tl);
+             for i in (0..n).rev() {
+@@ -1165,6 +1174,20 @@ pub fn execute(state: &mut LuaState) -> LuaResult<()> {
+                 return Err(runtime_error(&proto, pc, "interrupted!"));
+             }
+ 
++            // Cumulative instruction budget: counted in Rust on every
++            // instruction and never reset by hook firing, so a guest loop
++            // around `pcall` cannot buy more instructions by catching the
++            // error a count hook would raise. Exhaustion is fatal (see
++            // `LuaError::InstructionBudgetExceeded`).
++            if state.hook.instruction_budget > 0 {
++                state.hook.instructions_executed =
++                    state.hook.instructions_executed.saturating_add(1);
++                if state.hook.instructions_executed > state.hook.instruction_budget {
++                    state.call_stack[state.ci].saved_pc = pc - 1;
++                    return Err(LuaError::InstructionBudgetExceeded);
++                }
++            }
++
+             // Hook check: line and count hooks (PUC-Rio: lvm.c lines 388-396).
+             // The decrement runs every instruction when line or count hooks
+             // are set. traceexec fires when counter reaches zero OR line
+@@ -1422,7 +1445,7 @@ pub fn execute(state: &mut LuaState) -> LuaResult<()> {
                          coerce_to_number(c_val, &state.gc),
                      ) {
                          // Lua mod: a - floor(a/b)*b
@@ -575,7 +1185,7 @@
                      } else {
                          state.call_stack[state.ci].saved_pc = pc;
                          call_bin_tm(
-@@ -1447,7 +1447,7 @@
+@@ -1447,7 +1470,7 @@ pub fn execute(state: &mut LuaState) -> LuaResult<()> {
                          coerce_to_number(b_val, &state.gc),
                          coerce_to_number(c_val, &state.gc),
                      ) {
@@ -584,9 +1194,76 @@
                      } else {
                          state.call_stack[state.ci].saved_pc = pc;
                          call_bin_tm(
+diff --git a/src/vm/state.rs b/src/vm/state.rs
+index 4f33a5b..795725d 100644
+--- a/src/vm/state.rs
++++ b/src/vm/state.rs
+@@ -227,6 +227,26 @@ impl Gc {
+             Ok(())
+         }
+     }
++
++    /// Returns `Err(LuaError::Memory)` if allocating `additional` more
++    /// bytes would push `total_bytes` past `alloc_limit`.
++    ///
++    /// Callers that are about to build a guest-sized buffer (string
++    /// repetition, formatting, concatenation) must run this on the
++    /// computed output size *before* allocating, so an over-limit request
++    /// fails fast instead of allocating first and being caught later (or
++    /// never) by `gc_check`.
++    pub fn check_alloc_limit_for(&self, additional: usize) -> crate::LuaResult<()> {
++        let remaining = self
++            .gc_state
++            .alloc_limit
++            .saturating_sub(self.gc_state.total_bytes);
++        if additional > remaining {
++            Err(crate::LuaError::Memory)
++        } else {
++            Ok(())
++        }
++    }
+ }
+ 
+ impl Default for Gc {
+@@ -288,6 +308,14 @@ pub struct HookState {
+     /// instead of calling the hook function. Used by `T.setyhook` to test
+     /// yield-from-hook (PUC-Rio's `lua_yield` inside `lua_sethook` callback).
+     pub yield_on_hook: bool,
++    /// Cumulative instruction budget for this thread; `0` disables it.
++    /// Unlike the count hook, this counter is never reset by firing: the
++    /// execute loop increments it per instruction and raises the fatal
++    /// `LuaError::InstructionBudgetExceeded` once it passes the budget,
++    /// so catching errors in `pcall` cannot buy more instructions.
++    pub instruction_budget: u64,
++    /// Instructions executed since the budget was last (re)set.
++    pub instructions_executed: u64,
+ }
+ 
+ impl HookState {
+@@ -301,9 +329,18 @@ impl HookState {
+             base_hook_count: 0,
+             hook_count: 0,
+             yield_on_hook: false,
++            instruction_budget: 0,
++            instructions_executed: 0,
+         }
+     }
+ 
++    /// Sets the cumulative instruction budget and resets its counter.
++    /// A budget of `0` disables enforcement.
++    pub fn set_instruction_budget(&mut self, budget: u64) {
++        self.instruction_budget = budget;
++        self.instructions_executed = 0;
++    }
++
+     /// Returns true if any hook is active.
+     #[inline]
+     pub fn is_active(&self) -> bool {
+diff --git a/src/vm/value.rs b/src/vm/value.rs
+index ea52314..b31778b 100644
 --- a/src/vm/value.rs
 +++ b/src/vm/value.rs
-@@ -372,7 +372,7 @@
+@@ -372,7 +372,7 @@ fn fmt_lua_number(f: &mut fmt::Formatter<'_>, n: f64) -> fmt::Result {
  
      let abs = n.abs();
      // Number of digits before the decimal point (0-based exponent).

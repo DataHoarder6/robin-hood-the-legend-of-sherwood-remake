@@ -1,7 +1,7 @@
 
 local base = _G
 local private_coroutine = coroutine
-local private_sethook = debug.sethook
+local private_set_budget = __robin_set_instruction_budget
 local private_setfenv = setfenv
 local modules = __robin_modules
 local aliases = __robin_module_aliases
@@ -13,7 +13,6 @@ script._G = script
 local module_cache = {}
 local sequence_callbacks = { __next_id = 10000 }
 local activations = {}
-local budget_hook = function() error('Spellforge execution budget exceeded', 0) end
 
 local function private_require(name)
     if type(name) ~= 'string' then error('require expects a module name string', 2) end
@@ -106,7 +105,7 @@ local function begin(id, kind, class, event, message, ...)
     if handler == nil then error('Spellforge handler disappeared before dispatch', 0) end
     if problem ~= nil or type(handler) ~= 'function' then error('Spellforge handler is not a function', 0) end
     local co = private_coroutine.create(handler)
-    private_sethook(co, budget_hook, '', instruction_limit)
+    private_set_budget(co, instruction_limit)
     activations[id] = co
     return drive(id, co, ...)
 end
@@ -127,6 +126,7 @@ base.__robin_names = nil
 base.__robin_instruction_limit = nil
 base.__robin_pack_f32 = nil
 base.__robin_unpack_f32 = nil
+base.__robin_set_instruction_budget = nil
 base.coroutine = nil
 base.debug = nil
 base.io = nil
@@ -139,10 +139,13 @@ base.loadstring = nil
 base.getfenv = nil
 base.setfenv = nil
 base.collectgarbage = nil
+base.gcinfo = nil
+base.print = nil
+base.newproxy = nil
 base._G = nil
 
-private_sethook(budget_hook, '', instruction_limit)
+private_set_budget(instruction_limit)
 entry()
-private_sethook()
+private_set_budget(0)
 
 base.__robin_driver = { has_handler = has_handler, begin = begin, resume = resume }

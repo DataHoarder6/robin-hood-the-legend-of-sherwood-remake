@@ -227,6 +227,26 @@ impl Gc {
             Ok(())
         }
     }
+
+    /// Returns `Err(LuaError::Memory)` if allocating `additional` more
+    /// bytes would push `total_bytes` past `alloc_limit`.
+    ///
+    /// Callers that are about to build a guest-sized buffer (string
+    /// repetition, formatting, concatenation) must run this on the
+    /// computed output size *before* allocating, so an over-limit request
+    /// fails fast instead of allocating first and being caught later (or
+    /// never) by `gc_check`.
+    pub fn check_alloc_limit_for(&self, additional: usize) -> crate::LuaResult<()> {
+        let remaining = self
+            .gc_state
+            .alloc_limit
+            .saturating_sub(self.gc_state.total_bytes);
+        if additional > remaining {
+            Err(crate::LuaError::Memory)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Default for Gc {
@@ -288,6 +308,14 @@ pub struct HookState {
     /// instead of calling the hook function. Used by `T.setyhook` to test
     /// yield-from-hook (PUC-Rio's `lua_yield` inside `lua_sethook` callback).
     pub yield_on_hook: bool,
+    /// Cumulative instruction budget for this thread; `0` disables it.
+    /// Unlike the count hook, this counter is never reset by firing: the
+    /// execute loop increments it per instruction and raises the fatal
+    /// `LuaError::InstructionBudgetExceeded` once it passes the budget,
+    /// so catching errors in `pcall` cannot buy more instructions.
+    pub instruction_budget: u64,
+    /// Instructions executed since the budget was last (re)set.
+    pub instructions_executed: u64,
 }
 
 impl HookState {
@@ -301,7 +329,16 @@ impl HookState {
             base_hook_count: 0,
             hook_count: 0,
             yield_on_hook: false,
+            instruction_budget: 0,
+            instructions_executed: 0,
         }
+    }
+
+    /// Sets the cumulative instruction budget and resets its counter.
+    /// A budget of `0` disables enforcement.
+    pub fn set_instruction_budget(&mut self, budget: u64) {
+        self.instruction_budget = budget;
+        self.instructions_executed = 0;
     }
 
     /// Returns true if any hook is active.

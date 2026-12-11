@@ -12,13 +12,15 @@ use wasm_bindgen_test::wasm_bindgen_test;
 fn executable_abi_digest_is_stable() {
     // The pinned identity covers the vendored interpreter, this crate's runtime
     // sources and the engine contract sources, byte for byte. It last moved
-    // when hexadecimal literal parsing became independent of the host C runtime.
-    // Packages built against the earlier lexer are deliberately not admitted.
+    // when the instruction budget became a non-catchable Rust-side counter,
+    // allocation-limit pre-checks were added to the string/table stdlib, and
+    // gcinfo/print/newproxy were stripped from the guest surface. Packages
+    // built against the earlier runtime are deliberately not admitted.
     // Keep the conservative identity boundary: do not normalize source or admit
     // a previous ABI merely because some edits are behavior-preserving.
     assert_eq!(
         spellforge_vm_abi(),
-        "spellforge-v1-sha256:87c3b138a0f4d7f6cec45e8afd9dfa2050403dd363a5dd0dac609766d1670cb5"
+        "spellforge-v1-sha256:540d198971726040694e74fd7488d155c672527eb91ed73fa671266fdc8fd0d4"
     );
 }
 

@@ -54,6 +54,20 @@ pub enum LuaError {
     /// (metamethods, pcall, etc.), so this variant only appears in the
     /// resume path.
     Yield(u32),
+
+    /// Instruction budget exceeded.
+    ///
+    /// Fatal, like `Yield`: raised by the execute loop when a thread's
+    /// cumulative instruction budget (see `HookState::instruction_budget`)
+    /// is exhausted. Must NOT be caught by `pcall`/`xpcall` or converted
+    /// to a `(false, message)` result by coroutine resume; those paths
+    /// re-raise it so a guest cannot loop on `pcall` to reset its budget.
+    /// Genuine guest `error()` values are unaffected.
+    ///
+    /// The display text is the canonical budget message Robin Hood's
+    /// Spellforge runtime also uses for its `Budget` error kind, so fatal
+    /// errors that degrade to strings at a boundary still read identically.
+    InstructionBudgetExceeded,
 }
 
 /// Syntax error with source location.
@@ -138,6 +152,9 @@ impl fmt::Display for LuaError {
             Self::ErrorHandler => write!(f, "error in error handling"),
             Self::Io(e) => write!(f, "{e}"),
             Self::Yield(_) => write!(f, "cannot yield"),
+            Self::InstructionBudgetExceeded => {
+                write!(f, "Spellforge execution budget exceeded")
+            }
         }
     }
 }
@@ -229,6 +246,7 @@ impl std::error::Error for LuaError {
             | Self::Runtime(_)
             | Self::Memory
             | Self::ErrorHandler
+            | Self::InstructionBudgetExceeded
             | Self::Yield(_) => None,
         }
     }

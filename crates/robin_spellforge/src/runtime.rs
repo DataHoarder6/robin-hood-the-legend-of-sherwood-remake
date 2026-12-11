@@ -608,6 +608,8 @@ fn build_vm(
         .map_err(lua_error)?;
     lua.register_function("__robin_unpack_f32", unpack_f32)
         .map_err(lua_error)?;
+    lua.register_function("__robin_set_instruction_budget", set_instruction_budget)
+        .map_err(lua_error)?;
 
     let modules = lua.create_table();
     let aliases = lua.create_table();
@@ -908,6 +910,42 @@ fn parse_u32(value: Option<Val>, what: &str) -> SpellforgeResult<u32> {
     Ok(value as u32)
 }
 
+/// Sets a thread's cumulative Rust-side instruction budget. Called only
+/// by the private bootstrap driver (captured as a local and stripped
+/// from the guest global environment before mission code runs), with
+/// either `(limit)` for the current thread or `(thread, limit)` for a
+/// suspended coroutine. `0` disables enforcement.
+fn set_instruction_budget(state: &mut LuaState) -> rilua::LuaResult<u32> {
+    let first = state.stack_get(state.base);
+    let (limit_value, thread_ref) = match first {
+        Val::Thread(thread) => (state.stack_get(state.base + 1), Some(thread)),
+        value => (value, None),
+    };
+    let Val::Num(limit) = limit_value else {
+        return Err(runtime_error(format!(
+            "expected numeric instruction budget, got {}",
+            limit_value.type_name()
+        )));
+    };
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let budget = if limit <= 0.0 { 0 } else { limit as u64 };
+    match thread_ref {
+        Some(thread) if state.current_thread == Some(thread) => {
+            state.hook.set_instruction_budget(budget);
+        }
+        Some(thread) => {
+            let target = state
+                .gc
+                .threads
+                .get_mut(thread)
+                .ok_or_else(|| runtime_error("invalid thread for instruction budget".into()))?;
+            target.hook.set_instruction_budget(budget);
+        }
+        None => state.hook.set_instruction_budget(budget),
+    }
+    Ok(0)
+}
+
 fn pack_f32(state: &mut LuaState) -> rilua::LuaResult<u32> {
     let value = match state.stack_get(state.base) {
         Val::Num(value) => value,
@@ -991,6 +1029,9 @@ fn lua_error(error: LuaError) -> SpellforgeGuestError {
         },
         LuaError::Memory => {
             SpellforgeGuestError::new(SpellforgeGuestErrorKind::Memory, "not enough memory")
+        }
+        LuaError::InstructionBudgetExceeded => {
+            SpellforgeGuestError::new(SpellforgeGuestErrorKind::Budget, BUDGET_ERROR)
         }
         LuaError::ErrorHandler => SpellforgeGuestError::new(
             SpellforgeGuestErrorKind::Internal,

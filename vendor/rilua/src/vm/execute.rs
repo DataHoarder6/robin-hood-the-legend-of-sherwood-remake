@@ -577,6 +577,13 @@ impl LuaState {
                 // Execute the Rust function.
                 let n_results = func(self)?;
 
+                // Rust closures allocate and intern strings without passing
+                // an allocating opcode (`NewTable`/`Concat`/`Closure`) where
+                // `gc_check` normally runs, so enforce the allocation limit
+                // (and run a due GC step) promptly on return instead of
+                // letting post-call growth accumulate unchecked.
+                self.gc_check()?;
+
                 // Move results into place.
                 let first_result = self.top - n_results as usize;
                 self.poscall(first_result);
@@ -1044,6 +1051,8 @@ fn vm_concat(
                 }
                 tl += l;
             }
+            // Reject an over-limit result before allocating its buffer.
+            state.gc.check_alloc_limit_for(tl)?;
             // Collect all n values into a single buffer.
             let mut buffer = Vec::with_capacity(tl);
             for i in (0..n).rev() {
@@ -1163,6 +1172,20 @@ pub fn execute(state: &mut LuaState) -> LuaResult<()> {
             // Interrupt check: abort if the embedder's signal handler set the flag.
             if check_interrupted() {
                 return Err(runtime_error(&proto, pc, "interrupted!"));
+            }
+
+            // Cumulative instruction budget: counted in Rust on every
+            // instruction and never reset by hook firing, so a guest loop
+            // around `pcall` cannot buy more instructions by catching the
+            // error a count hook would raise. Exhaustion is fatal (see
+            // `LuaError::InstructionBudgetExceeded`).
+            if state.hook.instruction_budget > 0 {
+                state.hook.instructions_executed =
+                    state.hook.instructions_executed.saturating_add(1);
+                if state.hook.instructions_executed > state.hook.instruction_budget {
+                    state.call_stack[state.ci].saved_pc = pc - 1;
+                    return Err(LuaError::InstructionBudgetExceeded);
+                }
             }
 
             // Hook check: line and count hooks (PUC-Rio: lvm.c lines 388-396).

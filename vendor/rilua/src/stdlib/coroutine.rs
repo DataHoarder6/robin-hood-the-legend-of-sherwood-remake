@@ -138,7 +138,7 @@ pub fn co_resume(state: &mut LuaState) -> LuaResult<u32> {
             state.top = base + 1 + results.len();
             Ok((1 + results.len()) as u32)
         }
-        Err(error_val) => {
+        Err(ResumeError::Value(error_val)) => {
             // Error: push false + error value (preserved as-is).
             // PUC-Rio: lua_pushboolean(L, 0); lua_insert(L, -2); return 2;
             let base = state.base;
@@ -147,6 +147,7 @@ pub fn co_resume(state: &mut LuaState) -> LuaResult<u32> {
             state.top = base + 2;
             Ok(2)
         }
+        Err(ResumeError::Fatal(err)) => Err(err),
     }
 }
 
@@ -180,19 +181,36 @@ fn close_thread_upvalues(state: &mut LuaState) -> Vec<(GcRef<Upvalue>, usize)> {
     suspended
 }
 
+/// How a resumed coroutine failed: an ordinary error value, preserved
+/// as a `Val` for `resume` to return as `(false, value)`, or a fatal
+/// error that must propagate instead of being converted.
+pub(crate) enum ResumeError {
+    /// Ordinary guest error value (`error()` object or VM message).
+    Value(Val),
+    /// Fatal error (instruction budget exhausted, or allocation limit
+    /// exceeded); never `(false, msg)` from resume itself. `pcall` and
+    /// `xpcall` inside the guest still catch allocation failures as
+    /// before; only the coroutine boundary preserves the variant so the
+    /// embedder can tell budget/memory failures from guest errors.
+    Fatal(LuaError),
+}
+
 /// Core resume logic shared by `coroutine.resume` and `coroutine.wrap`.
 ///
-/// Returns `Ok(results)` on success/yield, `Err(error_val)` on error.
+/// Returns `Ok(results)` on success/yield, `Err` on error.
 /// The error value is preserved as a `Val` to match PUC-Rio behavior
 /// where non-string error objects (functions, tables, etc.) pass through
-/// `resume`/`wrap` without stringification.
+/// `resume`/`wrap` without stringification. Fatal errors (budget
+/// exhaustion, allocation-limit failure) are the exception: they
+/// propagate as `ResumeError::Fatal` so neither `resume` nor `wrap`
+/// can swallow them into a catchable result.
 ///
 /// Reference: `auxresume` in `lbaselib.c`.
 pub(crate) fn auxresume(
     state: &mut LuaState,
     co_ref: GcRef<LuaThread>,
     args: &[Val],
-) -> Result<Vec<Val>, Val> {
+) -> Result<Vec<Val>, ResumeError> {
     // Check coroutine status.
     let co_status = state
         .gc
@@ -203,13 +221,13 @@ pub(crate) fn auxresume(
     match co_status {
         ThreadStatus::Dead => {
             let r = state.gc.intern_string(b"cannot resume dead coroutine");
-            return Err(Val::Str(r));
+            return Err(ResumeError::Value(Val::Str(r)));
         }
         ThreadStatus::Running | ThreadStatus::Normal => {
             let r = state
                 .gc
                 .intern_string(b"cannot resume non-suspended coroutine");
-            return Err(Val::Str(r));
+            return Err(ResumeError::Value(Val::Str(r)));
         }
         ThreadStatus::Initial | ThreadStatus::Suspended => {
             // OK to resume.
@@ -337,7 +355,7 @@ pub(crate) fn auxresume(
                 let r = state
                     .gc
                     .intern_string(b"internal error: missing resumer state");
-                return Err(Val::Str(r));
+                return Err(ResumeError::Value(Val::Str(r)));
             };
             state.save_and_restore_by_ref(co_ref, ThreadStatus::Dead, resumer);
             state.current_thread = saved_current_thread;
@@ -358,11 +376,27 @@ pub(crate) fn auxresume(
                 let r = state
                     .gc
                     .intern_string(b"internal error: missing resumer state");
-                return Err(Val::Str(r));
+                return Err(ResumeError::Value(Val::Str(r)));
             };
             state.save_and_restore_by_ref(co_ref, ThreadStatus::Suspended, resumer);
             state.current_thread = saved_current_thread;
             Ok(results)
+        }
+        Err(err @ (LuaError::InstructionBudgetExceeded | LuaError::Memory)) => {
+            // Fatal errors are not `(false, message)` results: restore
+            // the resumer exactly like the error path, then propagate so
+            // `resume`/`wrap` cannot swallow them (budget exhaustion is
+            // uncatchable; allocation failure keeps its variant for the
+            // embedder instead of degrading to a message string).
+            let Some(resumer) = state.saved_threads.pop() else {
+                let r = state
+                    .gc
+                    .intern_string(b"internal error: missing resumer state");
+                return Err(ResumeError::Value(Val::Str(r)));
+            };
+            state.save_and_restore_by_ref(co_ref, ThreadStatus::Dead, resumer);
+            state.current_thread = saved_current_thread;
+            Err(ResumeError::Fatal(err))
         }
         Err(err) => {
             // Coroutine errored. Preserve the error value as-is.
@@ -378,11 +412,11 @@ pub(crate) fn auxresume(
                 let r = state
                     .gc
                     .intern_string(b"internal error: missing resumer state");
-                return Err(Val::Str(r));
+                return Err(ResumeError::Value(Val::Str(r)));
             };
             state.save_and_restore_by_ref(co_ref, ThreadStatus::Dead, resumer);
             state.current_thread = saved_current_thread;
-            Err(error_val)
+            Err(ResumeError::Value(error_val))
         }
     }
 }
@@ -511,7 +545,8 @@ fn wrap_aux(state: &mut LuaState) -> LuaResult<u32> {
             state.top = base + results.len();
             Ok(results.len() as u32)
         }
-        Err(error_val) => {
+        Err(ResumeError::Fatal(err)) => Err(err),
+        Err(ResumeError::Value(error_val)) => {
             // Propagate error (unlike resume which returns false+error_val).
             // PUC-Rio luaB_auxwrap: if error is a string, prepend location.
             // Then lua_error(L) re-raises with the error value.

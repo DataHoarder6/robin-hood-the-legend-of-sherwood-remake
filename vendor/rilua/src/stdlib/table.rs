@@ -192,7 +192,33 @@ pub fn tab_concat(state: &mut LuaState) -> LuaResult<u32> {
         _ => return Err(bad_argument("concat", 4, "number expected")),
     };
 
-    let mut result: Vec<u8> = Vec::new();
+    // Compute the exact output size first (validating element types in
+    // the same pass) and reject an over-limit result before building it.
+    // Elements may repeat one interned string, so the output can dwarf
+    // everything currently counted against the allocation limit.
+    let mut total: usize = 0;
+    let mut scan = i;
+    while scan <= j {
+        if scan != i {
+            total = total
+                .checked_add(sep.len())
+                .ok_or(crate::error::LuaError::Memory)?;
+        }
+        let piece_len = match get_raw(state, tref, scan) {
+            Val::Str(r) => state.gc.string_arena.get(r).map_or(0, |s| s.data().len()),
+            Val::Num(n) => format!("{}", Val::Num(n)).len(),
+            _ => {
+                return Err(bad_argument("concat", 1, "table contains non-strings"));
+            }
+        };
+        total = total
+            .checked_add(piece_len)
+            .ok_or(crate::error::LuaError::Memory)?;
+        scan += 1;
+    }
+    state.gc.check_alloc_limit_for(total)?;
+
+    let mut result: Vec<u8> = Vec::with_capacity(total);
     let mut idx = i;
     while idx <= j {
         if idx != i {
