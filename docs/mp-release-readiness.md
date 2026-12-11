@@ -443,6 +443,26 @@ build/release/CI audit; tick hotspot code audit.
   per-frame IndexedDB writes); native diagnostic recording stays (documented
   boundary replays). Docs corrected to match; pin with a test.
   (D-d) All subagents on this campaign run model `meta/muse-ember-1.1`.
+- **Decisions D-a/D-b/D-c implemented** (workers `mp-invite-ttl`
+  `f22ad85bc`, `mp-browser-recorder` `f98b319b2`; integrated `6f57bc9d8`,
+  `1de495187`, coordinator-verified: multiplayer suite 231 passed).
+  D-a: `ServerContext.invite_required` derived from `browser_join_enabled`
+  at the single construction site + inherited across campaign continuation;
+  fresh bare native Hello rejected (typed) when required, known-owner
+  reconnects unaffected; native ticket joins reuse `BrowserPeerAuth` (native
+  Ed25519 transport key signs the existing seat-proof message — no new wire
+  variant); `--join` CLI path wired end-to-end (real-iroh E2E test).
+  FOLLOW-UP: native menu/matchmaking joins carry no ticket — menu needs a
+  pasted-`rhmp3` affordance calling the ticket client, else menu joins to
+  invite-required hosts get the typed rejection (by design, documented).
+  D-b: parked seats timestamped, 15-min TTL swept on the 500ms barrier
+  watchdog + lazily at admission, seat numbers reused lowest-free,
+  generation guards intact, ages (not wall times) cross continuation.
+  D-c: pure predicate `browser_recording_allowed` gates `init_recording`
+  (wasm+MP+non-host → no recorder; spool generation still begun so
+  `get-replay` returns the empty-recording error); wasm target check passed;
+  docs corrected. One merge conflict resolved by coordinator
+  (`server_protocol.rs` constants, `replay_init.rs` recorder block).
 - **Determinism design (read-only worker, `meta/muse-ember-1.1`)**:
   Item A (LevelAssets digest): 16 un-hashed runtime tables inventoried
   (profiles, speech catalog/durations, mission programs, script names,
