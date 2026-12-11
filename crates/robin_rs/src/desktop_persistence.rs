@@ -4,9 +4,11 @@
 //! after replacement means the new archive is visible but durability is unknown.
 //! In either case callers must retain their desired snapshot and may retry it;
 //! this helper never marks application state clean or rolls back a published file.
-//! Unix synchronizes the containing directory. Other native platforms provide
-//! atomic replacement and file synchronization, without a directory durability
-//! guarantee. This is not a multi-file transaction or a concurrent-writer lock.
+//! Unix synchronizes the containing directory and, when publication creates
+//! missing ancestors, the owner of each new directory as it is created.
+//! Other native platforms provide atomic replacement and file synchronization,
+//! without a directory durability guarantee. This is not a multi-file
+//! transaction or a concurrent-writer lock.
 
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
@@ -55,6 +57,69 @@ fn failure(stage: PublicationStage, error: io::Error) -> io::Error {
             detail: error.to_string(),
         },
     )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Create `parent` and every missing ancestor, fsyncing the owner of each
+/// newly created directory in it, shallowest first, before descending
+/// through that entry — so the whole new chain is durable before anything
+/// is written through it. The chain is anchored at the deepest
+/// pre-existing ancestor: no directory above it is touched, and the
+/// deepest new directory's own entry is covered by the rename stage's
+/// directory sync. `sync` is the fsync operation; tests inject failures
+/// through it. Off Unix this is plain `create_dir_all`.
+#[cfg(not(target_arch = "wasm32"))]
+fn create_and_sync_ancestors(
+    parent: &Path,
+    sync: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut missing: Vec<&Path> = Vec::new();
+        let mut current = Some(parent);
+        while let Some(dir) = current {
+            match fs::metadata(dir) {
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    missing.push(dir);
+                    current = dir.parent().filter(|p| !p.as_os_str().is_empty());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // `missing` is deepest-first; create shallowest-first. A level a
+        // concurrent creator already made is not an error.
+        for dir in missing.iter().rev() {
+            if let Err(error) = fs::create_dir(dir) {
+                if error.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+            }
+            let owner = dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            sync(owner)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = &sync;
+        fs::create_dir_all(parent)
+    }
 }
 
 /// Atomically publish an already encoded archive using the same durability and
@@ -173,9 +238,10 @@ fn publish(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     before(Prepare).map_err(|error| failure(Prepare, error))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    create_and_sync_ancestors(parent, sync_directory).map_err(|error| failure(Prepare, error))?;
+    #[cfg(target_arch = "wasm32")]
     fs::create_dir_all(parent).map_err(|error| failure(Prepare, error))?;
-    // TODO: newly created ancestor directories are not individually fsynced;
-    // full power-loss durability assumes the selected storage directory exists.
     let mut temporary = tempfile::Builder::new()
         .prefix(options.staging_prefix)
         .suffix(options.staging_suffix)
@@ -204,9 +270,7 @@ fn publish(
     published.map_err(|error| failure(Replace, error.error))?;
     before(SyncDirectory).map_err(|error| failure(SyncDirectory, error))?;
     #[cfg(all(unix, not(target_arch = "wasm32")))]
-    fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| failure(SyncDirectory, error))?;
+    sync_directory(parent).map_err(|error| failure(SyncDirectory, error))?;
     Ok(())
 }
 

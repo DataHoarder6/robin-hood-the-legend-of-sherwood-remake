@@ -269,3 +269,103 @@ fn abandoned_staging_file_does_not_replace_live_archive_on_restart() {
         "new"
     );
 }
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn newly_created_ancestors_are_synced_shallowest_first_starting_at_anchor() {
+    use std::cell::RefCell;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a/b/c/archive.json");
+    let synced = RefCell::new(Vec::new());
+    // Record each synced directory, then really fsync it: a sync of a
+    // directory that does not exist yet would fail here.
+    let sync = |d: &Path| {
+        synced.borrow_mut().push(d.to_path_buf());
+        sync_directory(d)
+    };
+    create_and_sync_ancestors(path.parent().unwrap(), &sync).unwrap();
+    assert_eq!(
+        synced.borrow().as_slice(),
+        [
+            dir.path().to_path_buf(),
+            dir.path().join("a"),
+            dir.path().join("a/b")
+        ],
+        "the owner of every newly created entry is fsynced, shallowest          first, starting at the pre-existing anchor; the deepest new          directory is synced by the rename stage"
+    );
+    // Nothing is missing on a second pass: nothing is synced again.
+    create_and_sync_ancestors(path.parent().unwrap(), &sync).unwrap();
+    assert_eq!(synced.borrow().len(), 3);
+    write_json(&path, &"new").unwrap();
+    assert_eq!(
+        serde_json::from_slice::<String>(&fs::read(&path).unwrap()).unwrap(),
+        "new"
+    );
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn ancestor_sync_failure_stops_the_chain_before_deeper_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a/b/archive.json");
+    let error = create_and_sync_ancestors(path.parent().unwrap(), |d: &Path| {
+        if d == dir.path() {
+            Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected fsync failure",
+            ))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    let failed = failure(PublicationStage::Prepare, error);
+    let outcome = failed
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<PublicationFailure>()
+        .unwrap();
+    assert_eq!(outcome.stage, PublicationStage::Prepare);
+    assert!(!outcome.published());
+    assert!(
+        dir.path().join("a").is_dir(),
+        "level a was created before its owner sync failed"
+    );
+    assert!(
+        !dir.path().join("a/b").exists(),
+        "the chain stops at the failed level; nothing is published"
+    );
+}
+
+#[test]
+fn prepare_veto_into_missing_ancestors_creates_nothing_and_retry_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a/b/archive.json");
+    let error = publish(
+        &path,
+        PublicationOptions::default(),
+        |file| file.write_all(b"new"),
+        |stage| {
+            if stage == PublicationStage::Prepare {
+                Err(io::Error::other("injected prepare failure"))
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    let outcome = error
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<PublicationFailure>()
+        .unwrap();
+    assert_eq!(outcome.stage, PublicationStage::Prepare);
+    assert!(!outcome.published());
+    assert!(
+        !dir.path().join("a").exists(),
+        "the Prepare veto runs before any ancestor is created"
+    );
+    write_bytes(&path, b"retry").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"retry");
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+}
