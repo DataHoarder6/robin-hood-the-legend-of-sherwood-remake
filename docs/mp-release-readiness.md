@@ -507,3 +507,21 @@ build/release/CI audit; tick hotspot code audit.
   goldens re-pinned. Order: B1 gate evidence → B2 swap → A1 digest →
   combined A2+B3 release window. Actual 1-ulp divergence today remains
   UNCONFIRMED until B1 runs.
+- **A1 + LOS reroute integrated** (`dea05409b`, `9361e27b3`, `bbb2ac9cc`;
+  coordinator-verified level_assets 14, sight 16, vision 66, melee 245,
+  detection 143 green; pushed to fork):
+  A1: `LevelAssets::assets_digest(spellforge_package_sha256)` — 30-section
+  canonical SHA-256 (domain `robinhood/level-assets/v1`), StateHash streams
+  via private capture hasher, 9 exact derives added, ONE bitcode fallback
+  (`scripts.names`, outside derive scope), prototype maps manually sorted
+  (ObjectType not Ord) incl. sprite attachments beyond StateHash projection
+  (deliberate, flagged for A2), PathGraph static payload fed explicitly
+  (derive emits only a skip marker for StaticArc — the trap is test-pinned),
+  golden digest pinned. No wire change.
+  LOS reroute: 10 remaining prod callsites moved to the grid method
+  (input bow, wasp, melee evaluate/swordfight, detection ×2,
+  live_visibility, friend_check, owner_scheduling, ai/mod civilian panic);
+  2 left brute-force with reasons (`abilities::can_carry_on_shoulders` and
+  `ai_enemy::detects_360` carry no grid — signature changes out of scope);
+  fixture walls registered in grid in 2 test files (one was already broken
+  by the first LOS commit on the integrated tree).
