@@ -478,12 +478,21 @@ fn try_enqueue_native_replay_export(
 /// Hard local limits for the active JSONL recorder. The public replay service
 /// applies its own admission limits to the canonical compact artifact; these
 /// limits protect the in-process native/browser recording path before export.
-const MAX_ACTIVE_REPLAY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_ACTIVE_REPLAY_LINE_BYTES: usize = 16 * 1024 * 1024;
+///
+/// Both caps mirror the JSONL reader's bounds (`robin_engine::replay`) so the
+/// spool can mirror any replay the reader would accept: the total is the
+/// reader's 96 MiB header allowance plus its 64 MiB record lane, and the
+/// per-line bound is the reader's frame-line bound. There is deliberately no
+/// smaller whole-record cap: `write` chunk-commits every complete line, so
+/// staged bytes are only the current incomplete-line remainder, bounded by
+/// the same per-line limit that governs a whole stored line.
+const MAX_ACTIVE_REPLAY_BYTES: usize = engine_replay::REPLAY_JSONL_TOTAL_BYTE_LIMIT as usize;
+const MAX_ACTIVE_REPLAY_LINE_BYTES: usize =
+    engine_replay::REPLAY_FRAME_LINE_JSON_BYTE_LIMIT as usize;
 const REPLAY_SPOOL_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
-struct ReplaySpool {
+pub(crate) struct ReplaySpool {
     inner: Arc<Mutex<ReplaySpoolState>>,
     max_bytes: usize,
     max_pending_bytes: usize,
@@ -498,7 +507,7 @@ struct ReplaySpoolState {
 }
 
 impl ReplaySpool {
-    fn new(max_bytes: usize) -> Self {
+    pub(crate) fn new(max_bytes: usize) -> Self {
         assert!(max_bytes > 0, "replay spool limit must be positive");
         Self {
             inner: Arc::new(Mutex::new(ReplaySpoolState {
@@ -513,7 +522,7 @@ impl ReplaySpool {
         }
     }
 
-    fn begin(&self) -> ReplaySpoolWriter {
+    pub(crate) fn begin(&self) -> ReplaySpoolWriter {
         let mut state = lock(&self.inner);
         state.generation = state
             .generation
@@ -530,7 +539,7 @@ impl ReplaySpool {
         }
     }
 
-    fn snapshot(&self) -> Result<ReplaySnapshot, String> {
+    pub(crate) fn snapshot(&self) -> Result<ReplaySnapshot, String> {
         let state = lock(&self.inner);
         if let Some(error) = &state.failure {
             return Err(format!("active replay spool is unavailable: {error}"));
@@ -550,13 +559,35 @@ impl ReplaySpool {
     }
 }
 
-/// Recorder-owned staging writer. Bytes become visible to readers only after
-/// the recorder flushes a complete header/record, so export never observes a
-/// partial JSONL line.
+/// Recorder-owned staging writer. Complete JSONL lines are chunk-committed
+/// to the spool during `write`; only the incomplete-line remainder stays
+/// staged in `pending`, so export never observes a partial JSONL line and
+/// staging stays bounded by the longest line remainder, not whole records.
+/// `flush` additionally commits a remainder the caller chooses to publish
+/// without its terminating newline.
 pub struct ReplaySpoolWriter {
     spool: ReplaySpool,
     generation: u64,
     pending: Vec<u8>,
+}
+
+/// Append `source` to the spool's chunk tail, sealing full 64 KiB chunks.
+/// Keeps `sum(chunks) + tail.len() == committed_bytes` for callers to
+/// maintain alongside.
+fn commit_spool_bytes(state: &mut ReplaySpoolState, mut source: &[u8]) {
+    while !source.is_empty() {
+        let available = REPLAY_SPOOL_CHUNK_BYTES - state.tail.len();
+        let take = available.min(source.len());
+        state.tail.extend_from_slice(&source[..take]);
+        source = &source[take..];
+        if state.tail.len() == REPLAY_SPOOL_CHUNK_BYTES {
+            let full = std::mem::replace(
+                &mut state.tail,
+                Vec::with_capacity(REPLAY_SPOOL_CHUNK_BYTES),
+            );
+            state.chunks.push(Arc::from(full));
+        }
+    }
 }
 
 impl ReplaySpoolWriter {
@@ -564,6 +595,10 @@ impl ReplaySpoolWriter {
         std::io::Error::other(message.into())
     }
 
+    /// Generation/failure/total preflight. The per-line remainder bound is
+    /// enforced precisely in `write` (a buffer containing newlines commits
+    /// most of its bytes immediately), so this advisory check only applies
+    /// the total spool cap. Exceeding it poisons the spool generation.
     fn preflight(&self, additional: usize) -> std::io::Result<()> {
         let mut state = lock(&self.spool.inner);
         if state.generation != self.generation {
@@ -579,23 +614,10 @@ impl ReplaySpoolWriter {
             .checked_add(self.pending.len())
             .and_then(|value| value.checked_add(additional))
             .ok_or_else(|| Self::io_error("replay spool byte count overflow"))?;
-        let pending = self
-            .pending
-            .len()
-            .checked_add(additional)
-            .ok_or_else(|| Self::io_error("replay spool pending-line byte count overflow"))?;
         if observed > self.spool.max_bytes {
             let error = format!(
                 "replay recording reached {observed} bytes, bounded spool limit is {} bytes",
                 self.spool.max_bytes
-            );
-            state.failure = Some(error.clone());
-            return Err(Self::io_error(error));
-        }
-        if pending > self.spool.max_pending_bytes {
-            let error = format!(
-                "replay JSONL record reached {pending} bytes, local line limit is {} bytes",
-                self.spool.max_pending_bytes
             );
             state.failure = Some(error.clone());
             return Err(Self::io_error(error));
@@ -605,9 +627,20 @@ impl ReplaySpoolWriter {
 
     /// Reject known backpressure before a tee writer changes its durable
     /// primary. Primary short writes are mirrored by their exact returned
-    /// length and retried normally by `Write::write_all`.
+    /// length and retried normally by `Write::write_all`. A failure here only
+    /// marks the mirror unavailable; the tee writer continues with the
+    /// primary alone.
     pub fn preflight_write(&self, bytes: usize) -> std::io::Result<()> {
         self.preflight(bytes)
+    }
+
+    fn line_limit_error(&self, remainder: usize) -> std::io::Error {
+        let error = format!(
+            "replay JSONL record reached {remainder} bytes, local line limit is {} bytes",
+            self.spool.max_pending_bytes
+        );
+        self.poison(error.clone());
+        Self::io_error(error)
     }
 
     /// Permanently invalidate this mission's spool after the durable primary
@@ -623,7 +656,48 @@ impl ReplaySpoolWriter {
 impl std::io::Write for ReplaySpoolWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.preflight(buf.len())?;
+        // Invariant: `pending` holds only the incomplete-line remainder and
+        // therefore contains no newline, so only the newly appended segment
+        // needs scanning for the last newline. Scanning the whole staged
+        // remainder per chunk would be quadratic for a multi-megabyte line
+        // arriving in small writes (the header path).
+        let old_len = self.pending.len();
         self.pending.extend_from_slice(buf);
+        let Some(newline) = buf.iter().rposition(|byte| *byte == b'\n') else {
+            if self.pending.len() > self.spool.max_pending_bytes {
+                return Err(self.line_limit_error(self.pending.len()));
+            }
+            return Ok(buf.len());
+        };
+        let commit_len = old_len + newline + 1;
+        {
+            let mut state = lock(&self.spool.inner);
+            if state.generation != self.generation {
+                return Err(Self::io_error(
+                    "replay spool writer belongs to an earlier mission",
+                ));
+            }
+            if let Some(error) = &state.failure {
+                return Err(Self::io_error(error.clone()));
+            }
+            commit_spool_bytes(&mut state, &self.pending[..commit_len]);
+            state.committed_bytes = state
+                .committed_bytes
+                .checked_add(commit_len)
+                .expect("replay spool committed byte count overflow after preflight");
+        }
+        self.pending.drain(..commit_len);
+        if self.pending.len() > self.spool.max_pending_bytes {
+            return Err(self.line_limit_error(self.pending.len()));
+        }
+        // A single legal line can stage tens of mebibytes before its newline
+        // commits it; release that capacity instead of retaining it for the
+        // rest of the mission after the line has been chunk-committed.
+        if self.pending.capacity() > 4 * REPLAY_SPOOL_CHUNK_BYTES
+            && self.pending.capacity() > 4 * self.pending.len().max(1)
+        {
+            self.pending.shrink_to_fit();
+        }
         Ok(buf.len())
     }
 
@@ -638,20 +712,7 @@ impl std::io::Write for ReplaySpoolWriter {
             return Err(Self::io_error(error.clone()));
         }
         let pending_len = self.pending.len();
-        let mut source = self.pending.as_slice();
-        while !source.is_empty() {
-            let available = REPLAY_SPOOL_CHUNK_BYTES - state.tail.len();
-            let take = available.min(source.len());
-            state.tail.extend_from_slice(&source[..take]);
-            source = &source[take..];
-            if state.tail.len() == REPLAY_SPOOL_CHUNK_BYTES {
-                let full = std::mem::replace(
-                    &mut state.tail,
-                    Vec::with_capacity(REPLAY_SPOOL_CHUNK_BYTES),
-                );
-                state.chunks.push(Arc::from(full));
-            }
-        }
+        commit_spool_bytes(&mut state, &self.pending);
         state.committed_bytes = state
             .committed_bytes
             .checked_add(pending_len)
@@ -1123,24 +1184,35 @@ mod tests {
         assert!(serde_json::from_value::<ReplayService>(diagnostic).is_err());
     }
     #[test]
-    fn replay_spool_publishes_only_complete_flush_boundaries() {
+    fn replay_spool_publishes_complete_lines_and_holds_partial_remainders() {
         let spool = ReplaySpool::new(1024);
         let mut writer = spool.begin();
         writer.write_all(b"header\n").unwrap();
-        let before_flush = spool.snapshot().unwrap();
-        assert_eq!(before_flush.generation, 1);
-        assert_eq!(before_flush.byte_length, 0);
-        assert!(before_flush.to_vec().is_empty());
+        // Complete lines chunk-commit during write; no flush is required for
+        // a reader to observe them, and a partial line is never published.
+        let committed = spool.snapshot().unwrap();
+        assert_eq!(committed.generation, 1);
+        assert_eq!(committed.to_vec(), b"header\n");
 
-        writer.flush().unwrap();
         writer.write_all(b"partial record").unwrap();
         assert_eq!(spool.snapshot().unwrap().to_vec(), b"header\n");
 
         writer.write_all(b" end\n").unwrap();
-        writer.flush().unwrap();
         assert_eq!(
             spool.snapshot().unwrap().to_vec(),
             b"header\npartial record end\n"
+        );
+
+        // Flush still publishes an unterminated remainder on request.
+        writer.write_all(b"tail").unwrap();
+        assert_eq!(
+            spool.snapshot().unwrap().to_vec(),
+            b"header\npartial record end\n"
+        );
+        writer.flush().unwrap();
+        assert_eq!(
+            spool.snapshot().unwrap().to_vec(),
+            b"header\npartial record end\ntail"
         );
     }
 
@@ -1178,8 +1250,16 @@ mod tests {
 
     #[test]
     fn replay_spool_enforces_the_independent_record_ceiling() {
-        assert_eq!(MAX_ACTIVE_REPLAY_BYTES, 64 * 1024 * 1024);
-        assert_eq!(MAX_ACTIVE_REPLAY_LINE_BYTES, 16 * 1024 * 1024);
+        // Caps mirror the JSONL reader: total = 96 MiB header + 64 MiB record
+        // lane, remainder = the reader's per-line bound.
+        assert_eq!(
+            MAX_ACTIVE_REPLAY_BYTES,
+            engine_replay::REPLAY_JSONL_TOTAL_BYTE_LIMIT as usize
+        );
+        assert_eq!(
+            MAX_ACTIVE_REPLAY_LINE_BYTES,
+            engine_replay::REPLAY_FRAME_LINE_JSON_BYTE_LIMIT as usize
+        );
         assert_eq!(REPLAY_SPOOL_CHUNK_BYTES, 64 * 1024);
 
         let mut spool = ReplaySpool::new(64);
@@ -1234,6 +1314,50 @@ mod tests {
     }
 
     #[test]
+    fn network_snapshot_line_over_16mib_records() {
+        // A network snapshot payload is a binary byte array; JSON expands it
+        // roughly fourfold, so a ~5 MiB payload legitimately produces a
+        // single frame line well over the old 16 MiB pending-line cap. The
+        // spool must chunk-commit the complete line instead of poisoning
+        // recording.
+        let service = ReplayService::default();
+        let mut recorder = engine_replay::ReplayRecorder::with_writer(
+            Box::new(service.begin_recording()),
+            "big-network-snapshot".to_owned(),
+            robin_engine::mission_assets::MissionAssetDescriptor::built_in(
+                "big-network-snapshot",
+                "big-network-snapshot",
+                "big-network-snapshot",
+            )
+            .unwrap(),
+            17,
+            robin_engine::engine::SimConfig::default(),
+            &robin_engine::campaign::Campaign::default(),
+        )
+        .unwrap();
+        let payload = vec![255u8; 5 * 1024 * 1024];
+        recorder.write_network_snapshot(payload.clone(), 0, 99);
+        recorder
+            .flush()
+            .expect("oversized network snapshot line must record");
+        let snapshot = service.snapshot().expect("spool must retain the line");
+        assert!(
+            snapshot.byte_length > 16 * 1024 * 1024,
+            "{}",
+            snapshot.byte_length
+        );
+        let data = snapshot.parse_sync().expect("spool snapshot must parse");
+        let load_back = data
+            .load_back_for_frame(0)
+            .expect("network snapshot record");
+        assert_eq!(
+            load_back.snapshot.as_ref().unwrap().payload,
+            payload,
+            "network snapshot payload must round-trip intact"
+        );
+    }
+
+    #[test]
     fn replay_spool_long_run_uses_fixed_chunks_and_bounded_staging() {
         let limit = 8 * 1024 * 1024;
         let spool = ReplaySpool::new(limit);
@@ -1245,7 +1369,13 @@ mod tests {
             writer.write_all(b"\n").unwrap();
             writer.flush().unwrap();
             expected_len += record.len() + 1;
-            assert!(writer.pending.capacity() <= MAX_ACTIVE_REPLAY_LINE_BYTES);
+            // Staging holds only the incomplete-line remainder; complete
+            // records are chunk-committed during write, not retained whole.
+            assert!(
+                writer.pending.capacity() <= REPLAY_SPOOL_CHUNK_BYTES,
+                "pending staging grew to {} bytes",
+                writer.pending.capacity()
+            );
         }
         let snapshot = spool.snapshot().unwrap();
         assert_eq!(snapshot.byte_length, expected_len);
