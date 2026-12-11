@@ -2001,6 +2001,72 @@ mod tests {
     }
 
     #[test]
+    fn give_blazon_console_cheat_consumes_the_armed_pseudo() {
+        use crate::mission::MissionStatus;
+        use crate::profiles::{MissionProfile, MissionType, ProfileManager};
+
+        let sim = crate::sim_rng::test_context();
+        let mut assets = assets();
+        let mut pm = ProfileManager::new();
+        pm.missions.push(MissionProfile {
+            id: 1,
+            mission_name: "Sherwood".into(),
+            mission_type: MissionType::Hq,
+            ..Default::default()
+        });
+        pm.missions.push(MissionProfile {
+            id: 2,
+            mission_name: "Real Mission".into(),
+            mission_filename: "S01_Not_VL".into(),
+            mission_type: MissionType::Historical,
+            priority: 2,
+            ..Default::default()
+        });
+        pm.missions.push(MissionProfile {
+            id: 3,
+            mission_name: "Campaign Event".into(),
+            mission_filename: "Impossible_mission".into(),
+            mission_type: MissionType::Pseudo,
+            priority: 1,
+            number_of_blazons_to_win: 3,
+            peasant_to_blazon_quotation: 3,
+            number_of_beam_mes: 0,
+            ..Default::default()
+        });
+        assets.profile_manager = std::sync::Arc::new(pm);
+
+        let mut engine = EngineInner::new();
+        let campaign = &mut engine.mission_domain.campaign;
+        campaign.missions = (0..3)
+            .map(|index| crate::mission::Mission {
+                profile_idx: Some(index as u32),
+                ..crate::mission::Mission::new()
+            })
+            .collect();
+        campaign.current_mission_idx = Some(0);
+        campaign.blazon_mission_idx = Some(2);
+        campaign.accessible_mission_indices = vec![1, 2];
+
+        let mut selected = None;
+        let response = engine.dispatch_sim_console_command(
+            TickCtx::new(&sim, &assets),
+            &mut selected,
+            &ConsoleCommand::GiveBlazon { amount: 3 },
+        );
+
+        assert_eq!(response, ConsoleResponse::Ok("3 blazons added.".to_owned()));
+        let campaign = &engine.mission_domain.campaign;
+        assert_eq!(
+            campaign.missions[2].status,
+            MissionStatus::Won,
+            "a console credit reaching the requirement must consume the armed Pseudo"
+        );
+        assert!(!campaign.accessible_mission_indices.contains(&2));
+        assert_eq!(campaign.next_mission_idx, None);
+        assert_eq!(campaign.get_value(CampaignValue::Blazon), 0);
+    }
+
+    #[test]
     fn call_validates_actor_before_method_and_does_not_launch_work_on_error() {
         let sim = crate::sim_rng::test_context();
         let mut engine = EngineInner::new();
