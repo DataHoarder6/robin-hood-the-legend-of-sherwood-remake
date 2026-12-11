@@ -586,6 +586,8 @@ Tag summary: v0.10.0
 
 ### Source commits
 
+- `f944ac54b` fix(release): keep the e2e checkout alive for the whole evidence run
+- `7409dba8e` release: name the H39/H40 gate fixes in the v0.10.0 manifest
 - `5dfd89bcc` fix(H39): treat a retired mission session as a gone terminal page
 - `13d4c7fe8` fix(H40): mirror the replicated blazon mode into the Sherwood HUD gate
 - `96b5f1c32` build: retry raced prune rm and continue past a stuck copy
