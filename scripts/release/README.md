@@ -22,7 +22,7 @@ then publishes by release ID. It never replaces assets or modifies a published
 release. The creation response supplies the draft ID and upload URL, avoiding
 an immediate lookup through a releases list that may omit the new draft.
 
-The game crate keeps an explicit native release base version (`0.9.0`), separate
+The game crate keeps an explicit native release base version (`0.10.0`), separate
 from the unpublished workspace crates (`0.0.0`). Nightlies append the original
 workflow timestamp. Package versions must satisfy Velopack's `>= 0.0.1` floor
 and be strictly newer than every published Windows/Linux update-feed version;

@@ -1,5 +1,5 @@
 //! Frozen VQ shipping-codec contract (datadir v18 and later: v17 codec
-//! generation, currently carried by datadir v24 / mission v16).
+//! generation, currently carried by datadir v25 / mission v16).
 //!
 //! The converter (`convert_datadir`) writes one `sprite_codec` blob per RHS
 //! chunk; the runtime decodes it at mission install. This module pins the
