@@ -51,6 +51,39 @@ impl MultiplayerAdmission {
         &mut self,
         event: MultiplayerAdmissionEvent,
     ) -> Result<(), MultiplayerSessionError> {
+        // Callers that do not supply the timeline cursor cannot distinguish a
+        // stale duplicate `BeginSim` from a future barrier, so this entry
+        // point stays strict for `Running` (see `apply_with_current_frame`).
+        self.apply_at(event, None)
+    }
+
+    /// Frame-aware admission for callers that know the timeline cursor.
+    ///
+    /// Duplicate-barrier rule: in `Running`, a `BeginSim` whose frame is at
+    /// or behind the current frame names a barrier this generation has
+    /// already released — either an exact retransmission (same frame and
+    /// epoch) or the server's cached-begin recomputation for a reconnecting
+    /// seat (frame clamped up to the snapshot frame, which may exceed the
+    /// originally begun frame, with a freshly minted epoch). Either form is
+    /// a no-op. A `BeginSim` naming a future frame is not a duplicate: with
+    /// no resync behind it, it still fails as an ordering violation. A
+    /// genuinely new barrier never arrives in `Running` — resync and
+    /// reconnect first move admission to a waiting phase
+    /// (`HostWaitingForResyncBegin`, or `Disconnected` then snapshot and
+    /// `PeerWaitingForBegin`), and those transitions still apply below.
+    pub(in crate::game_session) fn apply_with_current_frame(
+        &mut self,
+        event: MultiplayerAdmissionEvent,
+        current_frame: u32,
+    ) -> Result<(), MultiplayerSessionError> {
+        self.apply_at(event, Some(current_frame))
+    }
+
+    fn apply_at(
+        &mut self,
+        event: MultiplayerAdmissionEvent,
+        current_frame: Option<u32>,
+    ) -> Result<(), MultiplayerSessionError> {
         // Debug, not Display: the trigger's own frames are the reason a phase
         // moved, and a session log without them cannot be replayed by hand.
         let trigger = format!("{event:?}");
@@ -66,6 +99,16 @@ impl MultiplayerAdmission {
                     start_epoch_ms,
                 },
             ) if frame == waiting_frame && start_epoch_ms == waiting_epoch => *self,
+
+            // Already-released barrier, delivered again to a running peer
+            // (see `apply_with_current_frame` for the full rule): only a
+            // frame at or behind the cursor qualifies, so a future-frame
+            // `BeginSim` with no resync behind it still errors below.
+            (MultiplayerAdmission::Running, MultiplayerAdmissionEvent::BeginSim { frame, .. })
+                if current_frame.is_some_and(|current| frame <= current) =>
+            {
+                *self
+            }
 
             (
                 MultiplayerAdmission::Running | MultiplayerAdmission::WaitingForStart { .. },
@@ -175,6 +218,99 @@ mod tests {
             assert!(state.apply(event).is_err());
             assert_eq!(state, waiting);
         }
+    }
+
+    /// A running peer that is handed the cached begin again — exact repeat,
+    /// or the server's recomputation (snapshot frame above the begun frame,
+    /// fresh epoch) — treats it as a no-op, at every cursor at or past the
+    /// named frame.
+    #[test]
+    fn running_peer_tolerates_duplicate_cached_begin_sim() {
+        let mut state = MultiplayerAdmission::HostWaitingForBegin;
+        state
+            .apply(MultiplayerAdmissionEvent::BeginSim {
+                frame: 10,
+                start_epoch_ms: 1_000,
+            })
+            .unwrap();
+        state
+            .apply(MultiplayerAdmissionEvent::StartGateOpened {
+                frame: 10,
+                start_epoch_ms: 1_000,
+            })
+            .unwrap();
+        assert_eq!(state, MultiplayerAdmission::Running);
+
+        for (frame, start_epoch_ms) in [(10, 1_000), (10, 2_000), (37, 3_000), (50, 4_000)] {
+            state
+                .apply_with_current_frame(
+                    MultiplayerAdmissionEvent::BeginSim {
+                        frame,
+                        start_epoch_ms,
+                    },
+                    50,
+                )
+                .unwrap_or_else(|error| panic!("duplicate BeginSim {frame} refused: {error}"));
+            assert_eq!(state, MultiplayerAdmission::Running);
+        }
+
+        // A future frame is not a duplicate of the released barrier.
+        assert!(
+            state
+                .apply_with_current_frame(
+                    MultiplayerAdmissionEvent::BeginSim {
+                        frame: 51,
+                        start_epoch_ms: 5_000,
+                    },
+                    50,
+                )
+                .is_err()
+        );
+        assert_eq!(state, MultiplayerAdmission::Running);
+        // Without a cursor the strict entry point cannot tell stale from
+        // future either, so it still refuses.
+        assert!(
+            state
+                .apply(MultiplayerAdmissionEvent::BeginSim {
+                    frame: 10,
+                    start_epoch_ms: 1_000,
+                })
+                .is_err()
+        );
+    }
+
+    /// Tolerance for repeats must not swallow a genuinely new barrier: a
+    /// resync first moves a running session into its waiting phase, and the
+    /// matching `BeginSim` then applies exactly as before.
+    #[test]
+    fn new_barrier_begin_sim_still_applies_after_resync() {
+        let mut state = MultiplayerAdmission::Running;
+        state
+            .apply_with_current_frame(
+                MultiplayerAdmissionEvent::HostResynchronizing { frame: 60 },
+                60,
+            )
+            .unwrap();
+        assert_eq!(
+            state,
+            MultiplayerAdmission::HostWaitingForResyncBegin { snapshot_frame: 60 }
+        );
+        state
+            .apply_with_current_frame(
+                MultiplayerAdmissionEvent::BeginSim {
+                    frame: 60,
+                    start_epoch_ms: 7_000,
+                },
+                60,
+            )
+            .unwrap();
+        assert_eq!(
+            state,
+            MultiplayerAdmission::WaitingForStart {
+                frame: 60,
+                start_epoch_ms: 7_000,
+            }
+        );
     }
 
     /// The start gate is a transition like any other: the same owner moves the

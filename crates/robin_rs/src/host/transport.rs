@@ -61,6 +61,12 @@ pub struct PendingSnapshotTransition {
     /// Reports an uncommitted drop. A field guard, not `Drop` on the payload
     /// itself, so `into_payload` can still move the payload out.
     abandonment: TransitionAbandonment,
+    /// Exact wire payload this prepare carried, retained only so a
+    /// retransmission on a still-live connection can be recognised as the
+    /// same prepare and re-acknowledged. `None` for payloads parked without
+    /// a wire copy (e.g. the host's own local prepare), where no duplicate
+    /// can be proven and the second-prepare refusal stands.
+    wire_payload: Option<robin_engine::multiplayer::SnapshotTransitionPayload>,
 }
 
 /// A prepared transition dropped without a commit leaves its participant in the
@@ -113,7 +119,19 @@ impl PendingSnapshotTransition {
                 id,
                 variant,
             },
+            wire_payload: None,
         }
+    }
+
+    /// Retain the exact wire payload for duplicate recognition. The
+    /// converted payload stays the authoritative one for commit; this copy
+    /// is only ever compared for equality, never consumed.
+    pub(crate) fn with_wire_payload(
+        mut self,
+        payload: robin_engine::multiplayer::SnapshotTransitionPayload,
+    ) -> Self {
+        self.wire_payload = Some(payload);
+        self
     }
 
     pub(crate) fn budget(&self) -> std::time::Duration {
@@ -272,6 +290,22 @@ impl HostTransport {
             return None;
         };
         Some((pending.id, pending.payload.kind()))
+    }
+
+    /// Whether `id`/`payload` are an exact retransmission of the prepare
+    /// already parked here: same transition id and a wire payload equal in
+    /// full to the one that was validated and acknowledged. Anything else —
+    /// a different id, the same id with a different payload, or a parked
+    /// prepare that kept no wire copy — is not a duplicate.
+    pub(crate) fn pending_prepare_is_duplicate(
+        &self,
+        id: robin_engine::multiplayer::SnapshotTransitionId,
+        payload: &robin_engine::multiplayer::SnapshotTransitionPayload,
+    ) -> bool {
+        let TransportSynchronization::Prepared(pending) = &self.synchronization else {
+            return false;
+        };
+        pending.id == id && pending.wire_payload.as_ref() == Some(payload)
     }
 
     /// Install one fully validated session before engine construction. Metadata
