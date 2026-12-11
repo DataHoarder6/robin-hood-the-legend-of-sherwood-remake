@@ -880,11 +880,11 @@ fn los_clear_for_detection(
     los_world: Option<(WorldPoint3D, WorldPoint3D)>,
 ) -> bool {
     if let Some((viewer_world, target_world)) = los_world {
-        return crate::sight_obstacle::is_reachable_3d(
-            sight_obstacles,
-            [viewer_world.x, viewer_world.y, viewer_world.z],
-            [target_world.x, target_world.y, target_world.z],
+        return fast_grid.is_reachable_3d(
+            viewer_world,
+            target_world,
             crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
+            sight_obstacles,
         );
     }
     los_clear_spatial(viewer, target, layer, sight_obstacles, fast_grid)
@@ -943,11 +943,11 @@ fn is_detecting_180_degrees(
         return false;
     }
 
-    crate::sight_obstacle::is_reachable_3d(
-        q.sight_obstacles,
-        [q.viewer_world.x, q.viewer_world.y, q.viewer_world.z],
-        [q.target_world.x, q.target_world.y, q.target_world.z],
+    q.fast_grid.is_reachable_3d(
+        q.viewer_world,
+        q.target_world,
         crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
+        q.sight_obstacles,
     )
 }
 
@@ -1211,11 +1211,11 @@ pub fn compute_view_radius(
         // using the precomputed 3D barycentre.  Using the 3D variant
         // ensures elevated shadow barycentres blocked by a ramp are
         // correctly rejected instead of passing a 2D-only test.
-        let los_ok = crate::sight_obstacle::is_reachable_3d(
-            sight_obstacles,
-            [eye_world.x, eye_world.y, eye_world.z],
-            bary_3d,
+        let los_ok = fast_grid.is_reachable_3d(
+            eye_world,
+            WorldPoint3D::new(bary_3d[0], bary_3d[1], bary_3d[2]),
             crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
+            sight_obstacles,
         );
         if !los_ok {
             continue;

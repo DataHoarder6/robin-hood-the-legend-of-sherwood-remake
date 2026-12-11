@@ -1376,6 +1376,84 @@ pub fn is_reachable_3d(
     true
 }
 
+/// Candidate-restricted variant of [`is_reachable_3d`].
+///
+/// Only the static obstacles named in `static_candidates` (flat indices
+/// into [`ObstacleList`]) are exact-tested, plus **every** dynamic
+/// obstacle. Dynamics are always tested because they are not registered
+/// in the fast-find grid the way statics are at level load (the same
+/// split `los_clear_spatial` makes for the legacy 2D check); the dynamic
+/// list is engine-owned and short, so scanning it wholesale is cheap.
+///
+/// The caller must supply a superset of the static obstacles that could
+/// block the ray; any omitted blocker makes the result differ from
+/// [`is_reachable_3d`]. Active/type filtering, the ground-crossing
+/// rejection, parity capture, and trace logging are identical to the
+/// brute-force scan — the boolean result is order-independent.
+///
+/// A candidate index outside the obstacle list panics: grid blocks are
+/// built from this same list at level load, so an out-of-range index is
+/// a broken registration invariant, not data to paper over.
+#[track_caller]
+pub(crate) fn is_reachable_3d_with_candidates(
+    obstacles: ObstacleList<'_>,
+    origin: [f32; 3],
+    destination: [f32; 3],
+    type_mask: u32,
+    static_candidates: &[usize],
+) -> bool {
+    let caller = std::panic::Location::caller();
+    // Reject rays that cross through the ground (mirrors `is_reachable_3d`).
+    if (origin[2] > 0.0 && destination[2] < 0.0) || (origin[2] < 0.0 && destination[2] > 0.0) {
+        record_parity_visibility_query(origin, destination, type_mask, false, caller);
+        return false;
+    }
+
+    for &idx in static_candidates {
+        let obs = obstacles
+            .get(idx)
+            .unwrap_or_else(|| panic!("grid candidate sight obstacle {idx} is out of range"));
+        if !obstacles.is_active(idx) || !obs.is_of_type(type_mask) {
+            continue;
+        }
+        if obs.is_blocking_ray_3d(origin, destination) {
+            tracing::trace!(
+                obstacle_index = idx,
+                obstacle_id = obs.id,
+                ?origin,
+                ?destination,
+                type_mask,
+                "3D sight ray blocked"
+            );
+            record_parity_visibility_query(origin, destination, type_mask, false, caller);
+            return false;
+        }
+    }
+
+    let static_len = obstacles.static_obstacles.len();
+    for (offset, obs) in obstacles.dynamic_obstacles.iter().enumerate() {
+        let idx = static_len + offset;
+        if !obstacles.is_active(idx) || !obs.is_of_type(type_mask) {
+            continue;
+        }
+        if obs.is_blocking_ray_3d(origin, destination) {
+            tracing::trace!(
+                obstacle_index = idx,
+                obstacle_id = obs.id,
+                ?origin,
+                ?destination,
+                type_mask,
+                "3D sight ray blocked"
+            );
+            record_parity_visibility_query(origin, destination, type_mask, false, caller);
+            return false;
+        }
+    }
+
+    record_parity_visibility_query(origin, destination, type_mask, true, caller);
+    true
+}
+
 // ═══════════════════════════════════════════════════════════════════
 //  3D ray → impact-point raycast
 // ═══════════════════════════════════════════════════════════════════
@@ -2442,6 +2520,130 @@ mod tests {
             [-5.0, 5.0, 10.0],
             [15.0, 5.0, 10.0],
             SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_OPAQUE
+        ));
+    }
+
+    #[test]
+    fn reachable_3d_with_candidates_honours_the_candidate_list() {
+        let obs = make_flat_obstacle();
+        let statics = [obs];
+        let list = ObstacleList::from_slice_all_active(&statics);
+        let origin = [-5.0, 5.0, 2.5];
+        let destination = [15.0, 5.0, 2.5];
+        let mask = SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_OPAQUE;
+
+        assert!(!is_reachable_3d(list, origin, destination, mask));
+        // The blocking static is a candidate: the culled scan still blocks.
+        assert!(!is_reachable_3d_with_candidates(
+            list,
+            origin,
+            destination,
+            mask,
+            &[0]
+        ));
+        // Omitting it clears the ray. This pins that the candidate list —
+        // not a hidden full scan — drives the culled helper, so an
+        // equivalence failure elsewhere cannot be masked by brute force.
+        assert!(is_reachable_3d_with_candidates(
+            list,
+            origin,
+            destination,
+            mask,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn reachable_3d_with_candidates_always_tests_dynamics() {
+        let dynamic = make_flat_obstacle();
+        let dynamics = [dynamic];
+        let list = ObstacleList {
+            static_obstacles: &[],
+            dynamic_obstacles: &dynamics,
+            static_active: &[],
+        };
+        let origin = [-5.0, 5.0, 2.5];
+        let destination = [15.0, 5.0, 2.5];
+        let mask = SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_OPAQUE;
+
+        // Dynamics are never grid-registered the way statics are, so an
+        // empty static candidate list must not skip them.
+        assert!(!is_reachable_3d_with_candidates(
+            list,
+            origin,
+            destination,
+            mask,
+            &[]
+        ));
+        assert!(!is_reachable_3d(list, origin, destination, mask));
+    }
+
+    #[test]
+    fn reachable_3d_with_candidates_filters_active_and_type_like_brute_force() {
+        let mut obs = make_flat_obstacle();
+        obs.obstacle_type = SIGHTOBSTACLE_SOLID;
+        let statics = [obs];
+        let origin = [-5.0, 5.0, 2.5];
+        let destination = [15.0, 5.0, 2.5];
+
+        let active = ObstacleList::from_slice_all_active(&statics);
+        // Type mismatch: a solid-only obstacle does not block an opaque query.
+        assert!(is_reachable_3d_with_candidates(
+            active,
+            origin,
+            destination,
+            SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_OPAQUE,
+            &[0]
+        ));
+        assert!(!is_reachable_3d_with_candidates(
+            active,
+            origin,
+            destination,
+            SIGHTOBSTACLE_SOLID,
+            &[0]
+        ));
+
+        let inactive = ObstacleList {
+            static_obstacles: &statics,
+            dynamic_obstacles: &[],
+            static_active: &[false],
+        };
+        assert!(is_reachable_3d_with_candidates(
+            inactive,
+            origin,
+            destination,
+            SIGHTOBSTACLE_SOLID,
+            &[0]
+        ));
+        assert!(is_reachable_3d(
+            inactive,
+            origin,
+            destination,
+            SIGHTOBSTACLE_SOLID,
+        ));
+    }
+
+    #[test]
+    fn reachable_3d_with_candidates_rejects_ground_crossing_like_brute_force() {
+        let obs = make_flat_obstacle();
+        let statics = [obs];
+        let list = ObstacleList::from_slice_all_active(&statics);
+        let mask = SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_OPAQUE;
+
+        // Ground-crossing rejection precedes any obstacle test, even with
+        // no candidates at all.
+        assert!(!is_reachable_3d_with_candidates(
+            list,
+            [-5.0, 5.0, 5.0],
+            [15.0, 5.0, -5.0],
+            mask,
+            &[]
+        ));
+        assert!(!is_reachable_3d(
+            list,
+            [-5.0, 5.0, 5.0],
+            [15.0, 5.0, -5.0],
+            mask,
         ));
     }
 
