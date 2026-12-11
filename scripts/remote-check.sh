@@ -409,6 +409,24 @@ case "${1:-}" in
         ssh "$host" bash -s <<EOF
 set -euo pipefail
 cd ~/$remote_root 2>/dev/null || exit 0
+# Same raced-rm guard as prune-copies.sh: a copy recreated while rm walks it
+# ("Directory not empty") must warn by name and not abort the loop. Exit 1
+# only when every candidate failed and nothing was pruned; \$((...)) and \$d
+# below are remote-side, so their dollars stay escaped for this heredoc.
+pruned_count=0
+failed_count=0
+remove_copy() {
+    local attempt
+    for attempt in 1 2 3; do
+        if rm -rf -- "\$1" "\$1.lock"; then
+            return 0
+        fi
+        if (( attempt < 3 )); then
+            sleep 2
+        fi
+    done
+    return 1
+}
 for d in */; do
     d=\${d%/}
     [ "\$d" = '$keep' ] && continue
@@ -417,9 +435,18 @@ for d in */; do
     [ "\$d" = gate-shared ] && continue
     [ -f "\$d/Cargo.toml" ] || continue
     [ -n "\$(find "\$d" -maxdepth 0 -mtime +$days)" ] || continue
-    printf 'pruned %s\n' "\$d" >&2
-    rm -rf -- "\$d" "\$d.lock"
+    if remove_copy "\$d"; then
+        printf 'pruned %s\n' "\$d" >&2
+        pruned_count=\$((pruned_count + 1))
+    else
+        printf 'warning: could not prune %s after 3 attempts; continuing\n' "\$d" >&2
+        failed_count=\$((failed_count + 1))
+    fi
 done
+if (( failed_count > 0 && pruned_count == 0 )); then
+    printf 'warning: prune failed for %s candidate(s); no copies pruned\n' "\$failed_count" >&2
+    exit 1
+fi
 du -sh ~/$remote_root 2>/dev/null || true
 EOF
         exit 0

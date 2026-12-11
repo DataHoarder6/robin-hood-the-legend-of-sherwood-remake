@@ -315,6 +315,59 @@ kill "$in_use_pid" 2>/dev/null || true
 wait "$in_use_pid" 2>/dev/null || true
 rm -rf -- "$work/prune-root/in-use"
 
+# --- prune retries a raced rm, warns, continues, and fails only if none pruned -
+# A copy recreated mid-rm makes rm die with "Directory not empty"; under
+# set -e that aborted the whole prune and failed the service until the next
+# hourly run. Stub rm to fail persistently for one named copy (and sleep, so
+# the retries are instant), leaving the other copies removable. This pins:
+# exactly 3 attempts, a warning naming the copy, later copies still pruned,
+# exit 0 when at least one copy was pruned, and exit 1 when every candidate
+# failed and nothing was pruned.
+real_rm=$(command -v rm)
+mkdir -p "$work/stub-bin"
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'printf "%%s\\n" "$*" >> %q\n' "$work/rm-stub.log"
+    printf 'for arg in "$@"; do if [ "$arg" = stuck-copy ]; then exit 1; fi; done\n'
+    printf 'exec %q "$@"\n' "$real_rm"
+} > "$work/stub-bin/rm"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$work/stub-bin/sleep"
+chmod +x "$work/stub-bin/rm" "$work/stub-bin/sleep"
+mkdir -p "$work/prune-retry-root/stuck-copy" "$work/prune-retry-root/orphan-copy"
+for d in stuck-copy orphan-copy; do : > "$work/prune-retry-root/$d/Cargo.toml"; done
+: > "$work/rm-stub.log"
+set +e
+PATH="$work/stub-bin:$PATH" bash "$source_root/scripts/prune-copies.sh" \
+    "$work/prune-retry-root" 7 >"$work/prune-retry.out" 2>&1
+retry_status=$?
+set -e
+if (( retry_status == 0 )) && [ -e "$work/prune-retry-root/stuck-copy" ] &&
+   [ ! -e "$work/prune-retry-root/orphan-copy" ] &&
+   grep -Fq 'warning: could not prune stuck-copy after 3 attempts' "$work/prune-retry.out" &&
+   grep -Fq 'pruned orphan-copy' "$work/prune-retry.out"; then
+    pass "prune warns on a raced copy, prunes the rest, and exits 0"
+else
+    fail "prune partial-failure handling wrong (status $retry_status): $(cat "$work/prune-retry.out")"
+fi
+attempts=$(grep -c 'stuck-copy' "$work/rm-stub.log" || true)
+if [ "$attempts" = 3 ]; then
+    pass "prune retries a failing rm exactly 3 times"
+else
+    fail "prune attempted rm $attempts times for the stuck copy, expected 3"
+fi
+: > "$work/rm-stub.log"
+set +e
+PATH="$work/stub-bin:$PATH" bash "$source_root/scripts/prune-copies.sh" \
+    "$work/prune-retry-root" 7 >"$work/prune-retry.out" 2>&1
+retry_status=$?
+set -e
+if (( retry_status != 0 )) && [ -e "$work/prune-retry-root/stuck-copy" ] &&
+   grep -Fq 'warning: could not prune stuck-copy after 3 attempts' "$work/prune-retry.out"; then
+    pass "prune exits nonzero when every candidate fails"
+else
+    fail "prune reported success with nothing pruned (status $retry_status): $(cat "$work/prune-retry.out")"
+fi
+
 # --- a fresh sync keeps a fresh mtime so prune cannot delete it mid-build -----
 if grep -Fq 'touch .' "$source_root/scripts/remote-check.sh"; then
     pass "sync refreshes the gate copy mtime"

@@ -15,6 +15,35 @@ shift 2
 keep=("$@")
 
 cd -- "$root" 2>/dev/null || exit 0
+
+# A copy can be recreated while rm is walking it (a sync or build starting
+# mid-delete lands a fresh file, and rm then dies with "Directory not
+# empty"). Under `set -e` that one raced copy used to abort the whole prune
+# and fail the service, leaving every later copy unpruned until the next
+# hourly run. Retry the removal a few times, then warn by name and move on
+# to the next copy instead of aborting the loop.
+#
+# Exit policy: a run that pruned at least one copy still exits 0 even if a
+# raced copy survived its retries — the next hourly run retries it, and
+# failing the service for a transient race hid real progress and made the
+# timer look broken. It exits 1 only when candidates existed, every one of
+# them failed, and nothing was pruned: then the prune made no progress at
+# all and the failure is persistent, not a race.
+pruned_count=0
+failed_count=0
+remove_copy() {
+    local attempt
+    for attempt in 1 2 3; do
+        if rm -rf -- "$1" "$1.lock"; then
+            return 0
+        fi
+        if (( attempt < 3 )); then
+            sleep 2
+        fi
+    done
+    return 1
+}
+
 for d in */; do
     d=${d%/}
     [[ -f $d/Cargo.toml ]] || continue
@@ -52,6 +81,16 @@ for d in */; do
         printf 'kept %s (in use)\n' "$d" >&2
         continue
     fi
-    printf 'pruned %s\n' "$d" >&2
-    rm -rf -- "$d" "$d.lock"
+    if remove_copy "$d"; then
+        printf 'pruned %s\n' "$d" >&2
+        pruned_count=$((pruned_count + 1))
+    else
+        printf 'warning: could not prune %s after 3 attempts; continuing\n' "$d" >&2
+        failed_count=$((failed_count + 1))
+    fi
 done
+
+if (( failed_count > 0 && pruned_count == 0 )); then
+    printf 'warning: prune failed for %s candidate(s); no copies pruned\n' "$failed_count" >&2
+    exit 1
+fi

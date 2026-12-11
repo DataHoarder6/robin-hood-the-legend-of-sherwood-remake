@@ -282,6 +282,70 @@ for shape in multi single; do
     done
 done
 
+# --prune-stale carries its own rm loop (it does not delegate to
+# prune-copies.sh), so it needs the same raced-rm guard: a copy recreated
+# mid-rm must warn by name and not abort the loop, exit 0 when another copy
+# was pruned, and propagate a failure only when every candidate failed.
+# Stub rm to fail persistently for one named copy and sleep away the retries.
+prune_stubs=$work/prune-stubs
+mkdir -p "$prune_stubs" \
+    "$HOME/build/robin/stale-stuck" "$HOME/build/robin/stale-orphan" \
+    "$HOME/build/robin/fixture-copy" "$HOME/build/robin/gate-shared"
+for d in stale-stuck stale-orphan fixture-copy gate-shared; do
+    : >"$HOME/build/robin/$d/Cargo.toml"
+    touch -d '30 days ago' "$HOME/build/robin/$d"
+done
+real_rm=$(command -v rm)
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'printf "%%s\\n" "$*" >> %q\n' "$work/prune-stale-rm.log"
+    printf 'for arg in "$@"; do if [ "$arg" = stale-stuck ]; then exit 1; fi; done\n'
+    printf 'exec %q "$@"\n' "$real_rm"
+} >"$prune_stubs/rm"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$prune_stubs/sleep"
+chmod +x "$prune_stubs/rm" "$prune_stubs/sleep"
+: >"$work/prune-stale-rm.log"
+set +e
+(cd "$work/repoA" && PATH="$prune_stubs:$PATH" \
+    bash scripts/remote-check.sh --prune-stale 7) >"$work/prune-stale.out" 2>&1
+prune_stale_status=$?
+set -e
+if (( prune_stale_status == 0 )) &&
+   [ -e "$HOME/build/robin/stale-stuck" ] &&
+   [ ! -e "$HOME/build/robin/stale-orphan" ] &&
+   [ -e "$HOME/build/robin/fixture-copy" ] &&
+   [ -e "$HOME/build/robin/gate-shared" ] &&
+   grep -Fq 'warning: could not prune stale-stuck after 3 attempts' "$work/prune-stale.out" &&
+   grep -Fq 'pruned stale-orphan' "$work/prune-stale.out"; then
+    printf 'ok   --prune-stale warns on a raced copy, prunes the rest, and exits 0\n'
+else
+    printf 'FAIL --prune-stale partial-failure handling wrong (status %s): %s\n' \
+        "$prune_stale_status" "$(cat "$work/prune-stale.out")"
+    failures=$((failures + 1))
+fi
+attempts=$(grep -c 'stale-stuck' "$work/prune-stale-rm.log" || true)
+if [ "$attempts" = 3 ]; then
+    printf 'ok   --prune-stale retries a failing rm exactly 3 times\n'
+else
+    printf 'FAIL --prune-stale attempted rm %s times for the stuck copy, expected 3\n' "$attempts"
+    failures=$((failures + 1))
+fi
+: >"$work/prune-stale-rm.log"
+set +e
+(cd "$work/repoA" && PATH="$prune_stubs:$PATH" \
+    bash scripts/remote-check.sh --prune-stale 7) >"$work/prune-stale.out" 2>&1
+prune_stale_status=$?
+set -e
+if (( prune_stale_status != 0 )) &&
+   [ -e "$HOME/build/robin/stale-stuck" ] &&
+   grep -Fq 'warning: could not prune stale-stuck after 3 attempts' "$work/prune-stale.out"; then
+    printf 'ok   --prune-stale exits nonzero when every candidate fails\n'
+else
+    printf 'FAIL --prune-stale reported success with nothing pruned (status %s): %s\n' \
+        "$prune_stale_status" "$(cat "$work/prune-stale.out")"
+    failures=$((failures + 1))
+fi
+
 # The copy root must have been touched after sync even though rsync copied
 # files with --no-times and left the directory with an old mtime.
 copy_dir="$HOME/build/robin/race-copy"
