@@ -1698,15 +1698,15 @@ pub fn find_path_into_door_with_sector_index(
     )
 }
 
+/// Return of [`find_path_to_door`]:
+/// `(gate_path, near_side_point, near_side_sector, near_side_layer)`.
+/// The near-side anchor is the side of the goal door the actor
+/// approaches from (not the far side).
+pub type FindPathToDoorResult = (Vec<GatePathStep>, (f32, f32), u16, u16);
+
 /// Walk-to-door variant: finds a path into `goal_door_index`, pops
-/// the goal door off the list, and returns `(gate_path,
-/// near_side_point, near_side_sector, near_side_layer)` — the
-/// "goal near-side" anchor used when appending a move-to-door step.
-///
-/// The returned anchor is the side of the goal door the actor
-/// approaches from (not the far side of the door): the goal position,
-/// sector, and layer are rewritten to the gate's near-side endpoint.
-#[allow(clippy::type_complexity)]
+/// the goal door off the list, and returns its goal near-side anchor
+/// used when appending a move-to-door step.
 pub fn find_path_to_door(
     doors: &[Door],
     source: (f32, f32),
@@ -1716,7 +1716,7 @@ pub fn find_path_to_door(
     allow_leave_map: bool,
     building_is_authorized: &impl Fn(SectorNumber) -> bool,
     sector_lift_type: &impl Fn(SectorNumber) -> Option<LiftType>,
-) -> Option<(Vec<GatePathStep>, (f32, f32), u16, u16)> {
+) -> Option<FindPathToDoorResult> {
     let full = find_path_into_door(
         doors,
         source,

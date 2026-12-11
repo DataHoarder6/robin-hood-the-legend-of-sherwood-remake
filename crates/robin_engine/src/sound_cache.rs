@@ -724,20 +724,22 @@ pub fn parse_menu_bank(data: &[u8]) -> Result<Vec<(u32, String)>, String> {
     Ok(results)
 }
 
+/// One exclamation action and its sample variant indices.
+pub type ExclamationEntry = (u32, Vec<u32>);
+/// An exclamation table: `(table_id, entries)`.
+pub type ExclamationTable = (u32, Vec<ExclamationEntry>);
+
 /// Parse an exclamation definition file.
 ///
 /// Format: `"NEUF"` magic, u32 version (must be 1), u32 table_id,
 /// u32 num_exclamations, then for each: u32 num_variants, then
 /// u32 variant_index for each variant.
 ///
-/// Returns `(table_id, [(action_id, variant_indices)])`.
+/// Returns an [`ExclamationTable`]: the table ID plus
+/// `(action_id, variant_indices)` entries.
 /// The `table_id` is the resource manager collection ID used to resolve
 /// variant indices to WAV file paths.
-#[allow(clippy::type_complexity)]
-pub fn parse_exclamation_file(
-    data: &[u8],
-    prefix_id: u32,
-) -> Result<(u32, Vec<(u32, Vec<u32>)>), String> {
+pub fn parse_exclamation_file(data: &[u8], prefix_id: u32) -> Result<ExclamationTable, String> {
     if data.len() < 16 {
         return Err("Exclamation file too short".into());
     }

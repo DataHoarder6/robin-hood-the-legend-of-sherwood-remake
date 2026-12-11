@@ -42,6 +42,11 @@ use crate::sequence::{
 use crate::sprite::MotionState;
 use serde::{Deserialize, Serialize};
 
+/// Refresh operands for one selected entity-target seek:
+/// `(sequence_id, element_index, target, action, flags, new_target_pos)`.
+pub(super) type SelectedSeekRefreshDecision =
+    (SequenceId, usize, EntityId, OrderType, MoveFlags, MapPoint);
+
 /// Identity and movement policy shared by initial entity-seek lowering and
 /// subsequent refreshes. This is data only: callers retain simulation/assets
 /// borrows, and dispatch still resolves the target at its live owner slot.
@@ -641,18 +646,10 @@ impl crate::engine::EngineInner {
     /// Split out of [`Self::tick_refresh_seek_for_owner`] so the sword- and
     /// shield-walking execution arms can run their pre-seeking facing
     /// prologue on exactly the frames that branch preempts the motion.
-    #[allow(clippy::type_complexity)]
     pub(super) fn selected_seek_refresh_decision(
         &self,
         owner: EntityId,
-    ) -> Option<(
-        crate::sequence::SequenceId,
-        usize,
-        EntityId,
-        crate::order::OrderType,
-        MoveFlags,
-        crate::coordinates::MapPoint,
-    )> {
+    ) -> Option<SelectedSeekRefreshDecision> {
         let entity = self.get_entity(owner)?;
         let actor = entity.actor_data()?;
         let selected = actor.selected_sequence_element?;
