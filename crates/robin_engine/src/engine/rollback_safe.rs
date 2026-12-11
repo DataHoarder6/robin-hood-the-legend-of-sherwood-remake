@@ -39,6 +39,7 @@ mod parity_replay_setup;
 
 use super::SimConfig;
 use super::commands::SelectionCommandBatchMode;
+use super::state::{AiRuntime, OrderRuntime, PlayerRuntime, SimulationControl, WorldState};
 use super::{
     ConsoleResponse, DevState, EngineError, EngineInner, ExternalAction, ExternalActionResult,
     ExternalFacts, FrameAdvanceError, FrameConsoleResponse, HostEffects, LevelAssets,
@@ -370,11 +371,46 @@ impl<'de> serde::Deserialize<'de> for PresentationEngine {
     }
 }
 
+// Test-only count of `PresentationEngine::new` constructions on this
+// thread. Sequential presentation refreshes must not increment it.
+#[cfg(any(test, feature = "test-helpers"))]
+thread_local! {
+    static PRESENTATION_ENGINE_NEW_COUNT: std::cell::Cell<u64> = std::cell::Cell::new(0);
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+fn note_presentation_engine_new() {
+    PRESENTATION_ENGINE_NEW_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+/// Test-only accessor for the per-thread [`PresentationEngine::new`] count.
+#[cfg(feature = "test-helpers")]
+#[doc(hidden)]
+pub fn presentation_engine_new_count_for_test() -> u64 {
+    PRESENTATION_ENGINE_NEW_COUNT.with(|count| count.get())
+}
+
 impl PresentationEngine {
     pub fn new(authoritative: &Engine) -> Self {
+        #[cfg(any(test, feature = "test-helpers"))]
+        note_presentation_engine_new();
         Self {
             presentation: authoritative.inner.clone_authoritative_state(),
         }
+    }
+
+    /// Refresh this presentation copy in place from the authoritative
+    /// engine, reusing the existing clone's container allocations instead
+    /// of dropping and re-cloning it.
+    ///
+    /// The result is identical to a fresh [`Self::new`] clone of the same
+    /// authoritative state: every domain field is overwritten from the
+    /// source (containers via `clone_from`, nested structs via their
+    /// `Clone` assignment). Only allocation reuse differs, never values,
+    /// so rendering and diagnostics observe exactly the fresh-clone state.
+    pub fn refresh_from(&mut self, authoritative: &Engine) {
+        self.presentation
+            .refresh_from_authoritative(&authoritative.inner);
     }
 
     pub fn view(&self) -> super::PresentationView<'_> {
@@ -437,6 +473,243 @@ impl PresentationEngine {
             element.set_position_map_preserving_3d(sampled.map_position);
         }
     }
+}
+
+impl EngineInner {
+    /// Overwrite this (presentation-owned) inner state from `other`,
+    /// reusing existing allocations. Every field ends value-identical to
+    /// a fresh [`Self::clone_authoritative_state`] of `other`; the
+    /// exhaustive destructuring in the per-domain helpers below makes a
+    /// missed field a compile error at the domain level. Nested structs
+    /// without an allocation-reusing `clone_from` fall back to their
+    /// `Clone` assignment, which is still value-identical.
+    pub(crate) fn refresh_from_authoritative(&mut self, other: &Self) {
+        debug_assert!(
+            !std::ptr::eq(self, other),
+            "a presentation clone never refreshes from itself"
+        );
+        // Domains whose fields are all nested structs/scalars (or carry a
+        // private field that blocks destructuring, as `ScriptRuntime`
+        // does) gain nothing from field-wise refresh; assign their clone.
+        self.mission_domain.clone_from(&other.mission_domain);
+        refresh_simulation_control(&mut self.control, &other.control);
+        refresh_ai_runtime(&mut self.ai, &other.ai);
+        refresh_world_state(&mut self.world, &other.world);
+        self.script_domains.clone_from(&other.script_domains);
+        refresh_order_runtime(&mut self.orders, &other.orders);
+        self.scripts.clone_from(&other.scripts);
+        refresh_player_runtime(&mut self.players, &other.players);
+        self.feedback.clone_from(&other.feedback);
+    }
+}
+
+fn refresh_simulation_control(dest: &mut SimulationControl, src: &SimulationControl) {
+    let SimulationControl {
+        frame_counter: dest_frame_counter,
+        simulation_gates: dest_gates,
+        speed: dest_speed,
+        speed_int: dest_speed_int,
+        chorus_timer: dest_chorus_timer,
+        rng: dest_rng,
+        sim_config: dest_sim_config,
+        mission_start_rng_seed: dest_seed,
+        mission_start_sim_config: dest_start_config,
+        fast_forward: dest_fast_forward,
+        arrow_refresh_pending: dest_arrow_pending,
+        popup_scroll_last_display_frame: dest_popup_frame,
+        original_impossible_action_done_deadlines: dest_deadlines,
+    } = dest;
+    let SimulationControl {
+        frame_counter: src_frame_counter,
+        simulation_gates: src_gates,
+        speed: src_speed,
+        speed_int: src_speed_int,
+        chorus_timer: src_chorus_timer,
+        rng: src_rng,
+        sim_config: src_sim_config,
+        mission_start_rng_seed: src_seed,
+        mission_start_sim_config: src_start_config,
+        fast_forward: src_fast_forward,
+        arrow_refresh_pending: src_arrow_pending,
+        popup_scroll_last_display_frame: src_popup_frame,
+        original_impossible_action_done_deadlines: src_deadlines,
+    } = src;
+    dest_frame_counter.clone_from(src_frame_counter);
+    dest_gates.clone_from(src_gates);
+    dest_speed.clone_from(src_speed);
+    dest_speed_int.clone_from(src_speed_int);
+    dest_chorus_timer.clone_from(src_chorus_timer);
+    dest_rng.clone_from(src_rng);
+    dest_sim_config.clone_from(src_sim_config);
+    dest_seed.clone_from(src_seed);
+    dest_start_config.clone_from(src_start_config);
+    dest_fast_forward.clone_from(src_fast_forward);
+    dest_arrow_pending.clone_from(src_arrow_pending);
+    dest_popup_frame.clone_from(src_popup_frame);
+    dest_deadlines.clone_from(src_deadlines);
+}
+
+fn refresh_ai_runtime(dest: &mut AiRuntime, src: &AiRuntime) {
+    let AiRuntime {
+        think_call_stack: dest_stack,
+        global: dest_global,
+        standard_view_polygon_radius: dest_radius,
+        view_radius_cache: dest_cache,
+    } = dest;
+    let AiRuntime {
+        think_call_stack: src_stack,
+        global: src_global,
+        standard_view_polygon_radius: src_radius,
+        view_radius_cache: src_cache,
+    } = src;
+    dest_stack.clone_from(src_stack);
+    dest_global.clone_from(src_global);
+    dest_radius.clone_from(src_radius);
+    dest_cache.clone_from(src_cache);
+}
+
+fn refresh_world_state(dest: &mut WorldState, src: &WorldState) {
+    let WorldState {
+        entities: dest_entities,
+        soldier_registry: dest_soldiers,
+        npc_registry_ids: dest_npc_ids,
+        actor_registry_ids: dest_actor_ids,
+        fighter_registry_ids: dest_fighter_ids,
+        pc_ids: dest_pc_ids,
+        original_pc_registry_ids: dest_original_pc_ids,
+        fast_grid: dest_fast_grid,
+        pathfinder: dest_pathfinder,
+        weather: dest_weather,
+        shield: dest_shield,
+        dynamic_sight_obstacles: dest_dynamic_obstacles,
+        static_sight_obstacle_active: dest_static_obstacles,
+        mobile_elements: dest_mobile,
+        original_creation_order_by_entity: dest_creation_order,
+        next_original_creation_order: dest_next_creation_order,
+        original_repulsive_point_counter: dest_repulsive_counter,
+    } = dest;
+    let WorldState {
+        entities: src_entities,
+        soldier_registry: src_soldiers,
+        npc_registry_ids: src_npc_ids,
+        actor_registry_ids: src_actor_ids,
+        fighter_registry_ids: src_fighter_ids,
+        pc_ids: src_pc_ids,
+        original_pc_registry_ids: src_original_pc_ids,
+        fast_grid: src_fast_grid,
+        pathfinder: src_pathfinder,
+        weather: src_weather,
+        shield: src_shield,
+        dynamic_sight_obstacles: src_dynamic_obstacles,
+        static_sight_obstacle_active: src_static_obstacles,
+        mobile_elements: src_mobile,
+        original_creation_order_by_entity: src_creation_order,
+        next_original_creation_order: src_next_creation_order,
+        original_repulsive_point_counter: src_repulsive_counter,
+    } = src;
+    refresh_entities(dest_entities, src_entities);
+    dest_soldiers.clone_from(src_soldiers);
+    dest_npc_ids.clone_from(src_npc_ids);
+    dest_actor_ids.clone_from(src_actor_ids);
+    dest_fighter_ids.clone_from(src_fighter_ids);
+    dest_pc_ids.clone_from(src_pc_ids);
+    dest_original_pc_ids.clone_from(src_original_pc_ids);
+    dest_fast_grid.clone_from(src_fast_grid);
+    dest_pathfinder.clone_from(src_pathfinder);
+    dest_weather.clone_from(src_weather);
+    dest_shield.clone_from(src_shield);
+    dest_dynamic_obstacles.clone_from(src_dynamic_obstacles);
+    dest_static_obstacles.clone_from(src_static_obstacles);
+    dest_mobile.clone_from(src_mobile);
+    dest_creation_order.clone_from(src_creation_order);
+    dest_next_creation_order.clone_from(src_next_creation_order);
+    dest_repulsive_counter.clone_from(src_repulsive_counter);
+}
+
+/// Refresh the entity table in place when both tables occupy exactly the
+/// same slots (the common sequential-tick case): the slot buffer is kept
+/// and each entity is overwritten with its source clone. Any spawn,
+/// despawn or slot-count change falls back to assigning a fresh clone of
+/// the table, which is value-identical either way.
+fn refresh_entities(dest: &mut crate::entities::Entities, src: &crate::entities::Entities) {
+    let reusable = dest.len() == src.len()
+        && dest.occupied().count() == src.occupied().count()
+        && dest
+            .occupied()
+            .zip(src.occupied())
+            .all(|((dest_id, _), (src_id, _))| dest_id == src_id);
+    if !reusable {
+        dest.clone_from(src);
+        return;
+    }
+    for ((_, dest_entity), (_, src_entity)) in dest.occupied_mut().zip(src.occupied()) {
+        dest_entity.clone_from(src_entity);
+    }
+}
+
+fn refresh_order_runtime(dest: &mut OrderRuntime, src: &OrderRuntime) {
+    let OrderRuntime {
+        next_order_id: dest_next_id,
+        pending_path_requests: dest_pending,
+        failed_path_requests: dest_failed,
+        timer_elements: dest_timers,
+        sequence_manager: dest_sequences,
+    } = dest;
+    let OrderRuntime {
+        next_order_id: src_next_id,
+        pending_path_requests: src_pending,
+        failed_path_requests: src_failed,
+        timer_elements: src_timers,
+        sequence_manager: src_sequences,
+    } = src;
+    dest_next_id.clone_from(src_next_id);
+    dest_pending.clone_from(src_pending);
+    dest_failed.clone_from(src_failed);
+    dest_timers.clone_from(src_timers);
+    dest_sequences.clone_from(src_sequences);
+}
+
+fn refresh_player_runtime(dest: &mut PlayerRuntime, src: &PlayerRuntime) {
+    let PlayerRuntime {
+        seats: dest_seats,
+        macro_store: dest_macros,
+        auto_queues: dest_auto_queues,
+        user_locked: dest_user_locked,
+        view_locked: dest_view_locked,
+        selection_before_user_lock: dest_lock_selection,
+        qa_recording_for: dest_qa_recording,
+        qa_recording_slot: dest_qa_slot,
+        action_before_recording_macro: dest_action,
+        auto_queue_active: dest_auto_active,
+        tactical: dest_tactical,
+        fog_of_war: dest_fog,
+    } = dest;
+    let PlayerRuntime {
+        seats: src_seats,
+        macro_store: src_macros,
+        auto_queues: src_auto_queues,
+        user_locked: src_user_locked,
+        view_locked: src_view_locked,
+        selection_before_user_lock: src_lock_selection,
+        qa_recording_for: src_qa_recording,
+        qa_recording_slot: src_qa_slot,
+        action_before_recording_macro: src_action,
+        auto_queue_active: src_auto_active,
+        tactical: src_tactical,
+        fog_of_war: src_fog,
+    } = src;
+    dest_seats.clone_from(src_seats);
+    dest_macros.clone_from(src_macros);
+    dest_auto_queues.clone_from(src_auto_queues);
+    dest_user_locked.clone_from(src_user_locked);
+    dest_view_locked.clone_from(src_view_locked);
+    dest_lock_selection.clone_from(src_lock_selection);
+    dest_qa_recording.clone_from(src_qa_recording);
+    dest_qa_slot.clone_from(src_qa_slot);
+    dest_action.clone_from(src_action);
+    dest_auto_active.clone_from(src_auto_active);
+    dest_tactical.clone_from(src_tactical);
+    dest_fog.clone_from(src_fog);
 }
 
 impl Engine {
@@ -2062,6 +2335,135 @@ impl Deref for Engine {
 // from defaults.  Tests that want a blank engine should construct
 // `EngineInner` directly (it stays `pub(crate)` for that use), or
 // fabricate a test-fixture level and go through `Engine::new`.
+
+#[cfg(test)]
+mod presentation_refresh_tests {
+    use super::*;
+
+    fn fixture_engine(frame: u32) -> (Engine, EntityId) {
+        let mut engine = Engine {
+            inner: EngineInner::new(),
+            bootstrap_open: false,
+        };
+        engine.inner.control.frame_counter = frame;
+        let mut pc_element = crate::element::ElementData::default();
+        pc_element.kind = crate::element::ElementKind::ActorPc;
+        pc_element.active = true;
+        let pc =
+            engine
+                .inner
+                .add_test_entity(crate::element::Entity::Pc(crate::element::ActorPc {
+                    element: pc_element,
+                    actor: Default::default(),
+                    human: Default::default(),
+                    pc: crate::element::PcData {
+                        life_points: 100,
+                        ..Default::default()
+                    },
+                }));
+        (engine, pc)
+    }
+
+    fn hash(inner: &EngineInner) -> u64 {
+        crate::replay::state_hash(inner)
+    }
+
+    fn fx_entity() -> crate::element::Entity {
+        let mut element = crate::element::ElementData::default();
+        element.kind = crate::element::ElementKind::Fx;
+        crate::element::Entity::Fx(crate::element::ElementFx {
+            element,
+            fx: Default::default(),
+        })
+    }
+
+    #[test]
+    fn presentation_refresh_matches_fresh_clone_and_samples_identically() {
+        let (mut previous, pc_id) = fixture_engine(10);
+        previous
+            .inner
+            .place(pc_id, crate::coordinates::WorldPoint3D::ZERO);
+        let mut moved = previous.clone();
+        moved.inner.control.frame_counter = 11;
+        moved
+            .inner
+            .ent_mut(pc_id)
+            .element_data_mut()
+            .set_position(crate::coordinates::WorldPoint3D::new(40.0, 60.0, 10.0));
+
+        // Dirty the reused clone with a sample so refresh must also reset
+        // interpolated poses, exactly like a fresh clone would.
+        let previous_spatial = previous.spatial_presentation_snapshot();
+        let moved_spatial = moved.spatial_presentation_snapshot();
+        let mut refreshed = PresentationEngine::new(&previous);
+        refreshed.apply_spatial_presentation(&previous_spatial, &moved_spatial, 0.25);
+
+        refreshed.refresh_from(&moved);
+        let fresh = PresentationEngine::new(&moved);
+        assert_eq!(hash(&refreshed.presentation), hash(&fresh.presentation));
+        assert_eq!(hash(&refreshed.presentation), hash(&moved.inner));
+
+        refreshed.apply_spatial_presentation(&previous_spatial, &moved_spatial, 0.25);
+        let mut fresh = fresh;
+        fresh.apply_spatial_presentation(&previous_spatial, &moved_spatial, 0.25);
+        assert_eq!(hash(&refreshed.presentation), hash(&fresh.presentation));
+        assert_eq!(
+            refreshed
+                .view()
+                .get_entity(pc_id)
+                .expect("sampled PC")
+                .element_data()
+                .position(),
+            crate::coordinates::WorldPoint3D::new(10.0, 15.0, 2.5)
+        );
+    }
+
+    #[test]
+    fn presentation_refresh_handles_spawn_and_despawn_like_a_fresh_clone() {
+        let (previous, pc_id) = fixture_engine(10);
+        let mut spawned = previous.clone();
+        let spawned_id = spawned.inner.add_test_entity(fx_entity());
+        spawned.inner.control.frame_counter = 11;
+
+        let mut refreshed = PresentationEngine::new(&previous);
+        refreshed.refresh_from(&spawned);
+        let fresh = PresentationEngine::new(&spawned);
+        assert_eq!(hash(&refreshed.presentation), hash(&fresh.presentation));
+        assert!(refreshed.view().get_entity(spawned_id).is_some());
+
+        let mut despawned = spawned.clone();
+        despawned.inner.remove_entity(pc_id);
+        despawned.inner.control.frame_counter = 12;
+        refreshed.refresh_from(&despawned);
+        let fresh = PresentationEngine::new(&despawned);
+        assert_eq!(hash(&refreshed.presentation), hash(&fresh.presentation));
+        assert_eq!(hash(&refreshed.presentation), hash(&despawned.inner));
+        assert!(refreshed.view().get_entity(pc_id).is_none());
+        assert!(refreshed.view().get_entity(spawned_id).is_some());
+    }
+
+    #[test]
+    fn presentation_refresh_reuses_the_engine_without_a_new_clone() {
+        let (engine, _) = fixture_engine(10);
+        let before = PRESENTATION_ENGINE_NEW_COUNT.with(|count| count.get());
+        let mut presentation = PresentationEngine::new(&engine);
+        assert_eq!(
+            PRESENTATION_ENGINE_NEW_COUNT.with(|count| count.get()),
+            before + 1
+        );
+        for frame in 11..=14 {
+            let mut next = engine.clone();
+            next.inner.control.frame_counter = frame;
+            presentation.refresh_from(&next);
+        }
+        assert_eq!(
+            PRESENTATION_ENGINE_NEW_COUNT.with(|count| count.get()),
+            before + 1,
+            "sequential refreshes must not construct a new presentation clone"
+        );
+        assert_eq!(presentation.view().frame_counter(), 14);
+    }
+}
 
 #[cfg(test)]
 #[path = "rollback_safe/tests.rs"]

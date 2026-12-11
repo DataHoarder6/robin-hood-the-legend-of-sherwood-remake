@@ -298,9 +298,11 @@ impl PresentationClock {
 }
 
 /// One fixed-tick-late, host-only presentation state. The working engine is
-/// always a clone of the current authoritative tick: animation/gameplay state
-/// remains at 25 Hz while only spatial transforms are sampled between the two
-/// adjacent snapshots. It is never serialized into saves or rollback state.
+/// always a copy of the current authoritative tick (constructed once, then
+/// refreshed in place on later ticks so its allocations are reused):
+/// animation/gameplay state remains at 25 Hz while only spatial transforms
+/// are sampled between the two adjacent snapshots. It is never serialized
+/// into saves or rollback state.
 pub(super) struct NativeRefreshInterpolation {
     presentation_clock: PresentationClock,
     previous: Option<SpatialPresentationSnapshot>,
@@ -398,6 +400,17 @@ impl NativeRefreshInterpolation {
         }
     }
 
+    /// Refresh the working presentation engine from the authoritative tick,
+    /// constructing it only when none exists yet. Refreshing overwrites
+    /// every field, so the result is identical to a fresh clone while the
+    /// existing clone's container allocations are reused.
+    fn refresh_working(&mut self, authoritative: &Engine) {
+        match self.working.as_mut() {
+            Some(working) => working.refresh_from(authoritative),
+            None => self.working = Some(PresentationEngine::new(authoritative)),
+        }
+    }
+
     pub(super) fn prepare_fixed_tick(
         &mut self,
         authoritative: &Engine,
@@ -419,7 +432,7 @@ impl NativeRefreshInterpolation {
             if self.current_camera != Some(camera) {
                 self.previous = self.current.clone();
                 self.previous_camera = self.current_camera.replace(camera);
-                self.working = Some(PresentationEngine::new(authoritative));
+                self.refresh_working(authoritative);
                 self.segment_started_at_ms = started_at_ms;
                 self.segment_active = true;
             }
@@ -432,7 +445,7 @@ impl NativeRefreshInterpolation {
         if sequential {
             self.previous = self.current.replace(current);
             self.previous_camera = self.current_camera.replace(camera);
-            self.working = Some(PresentationEngine::new(authoritative));
+            self.refresh_working(authoritative);
             self.segment_started_at_ms = started_at_ms;
             self.segment_active = true;
         } else {
@@ -440,7 +453,7 @@ impl NativeRefreshInterpolation {
             self.current = Some(current);
             self.previous_camera = Some(camera);
             self.current_camera = Some(camera);
-            self.working = Some(PresentationEngine::new(authoritative));
+            self.refresh_working(authoritative);
             self.segment_started_at_ms = started_at_ms;
             self.segment_active = false;
         }
@@ -1327,5 +1340,71 @@ mod tests {
             CameraPresentationPose::interpolate(previous, current, 0.25),
             current
         );
+    }
+
+    #[test]
+    fn sequential_fixed_ticks_reuse_the_working_presentation_engine() {
+        use robin_engine::engine::presentation_engine_new_count_for_test;
+
+        let (mut engine, _assets) = robin_engine::test_support::fresh_engine();
+        engine.test_set_frame_counter(10);
+        let mut interpolation = super::NativeRefreshInterpolation::new();
+        let camera = CameraPresentationPose {
+            view_position: robin_engine::coordinates::MapPoint::new(0.0, 0.0),
+            old_view_position: robin_engine::coordinates::MapPoint::new(0.0, 0.0),
+            zoom_factor: 1.0,
+            old_zoom_factor: 1.0,
+        };
+        let clones_before = presentation_engine_new_count_for_test();
+        interpolation.prepare_fixed_tick(&engine, camera, 400, true);
+        assert_eq!(
+            presentation_engine_new_count_for_test(),
+            clones_before + 1,
+            "the first tick constructs the working presentation engine"
+        );
+        let working = interpolation
+            .working
+            .as_ref()
+            .expect("working presentation engine") as *const _;
+
+        for frame in 11..=15u32 {
+            engine.test_set_frame_counter(frame);
+            interpolation.prepare_fixed_tick(&engine, camera, frame * 40, true);
+        }
+        assert_eq!(
+            presentation_engine_new_count_for_test(),
+            clones_before + 1,
+            "sequential ticks refresh the working engine in place"
+        );
+        assert_eq!(
+            interpolation.working.as_ref().map(|w| w as *const _),
+            Some(working),
+            "the same presentation engine allocation is reused"
+        );
+        assert_eq!(
+            interpolation
+                .engine()
+                .expect("working engine")
+                .frame_counter(),
+            15
+        );
+
+        // A discontinuity (frame jump) refreshes the same engine to the new
+        // authoritative state instead of sampling across the gap.
+        engine.test_set_frame_counter(100);
+        interpolation.prepare_fixed_tick(&engine, camera, 9_999, true);
+        assert_eq!(
+            presentation_engine_new_count_for_test(),
+            clones_before + 1,
+            "a discontinuity refreshes in place rather than re-cloning"
+        );
+        assert_eq!(
+            interpolation
+                .engine()
+                .expect("working engine")
+                .frame_counter(),
+            100
+        );
+        assert!(interpolation.sample(9_999_000).is_some());
     }
 }
