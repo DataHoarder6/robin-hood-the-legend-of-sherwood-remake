@@ -318,7 +318,14 @@ pub struct LevelScriptAssets {
 
 /// Immutable entity bindings created while loading a mission.
 #[derive(
-    Clone, Debug, Default, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
+    Clone,
+    Debug,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    robin_state_hash_derive::StateHash,
+    bitcode::Encode,
+    bitcode::Decode,
 )]
 pub struct LevelEntityAssets {
     /// Number of authored mobile elements required by compatible snapshots.
@@ -351,6 +358,7 @@ pub struct LevelEntityAssets {
     Eq,
     serde::Serialize,
     serde::Deserialize,
+    robin_state_hash_derive::StateHash,
     bitcode::Encode,
     bitcode::Decode,
 )]
@@ -371,6 +379,7 @@ pub struct LegacyGridPatchAsset {
     Eq,
     serde::Serialize,
     serde::Deserialize,
+    robin_state_hash_derive::StateHash,
     bitcode::Encode,
     bitcode::Decode,
 )]
@@ -386,6 +395,7 @@ pub enum LegacyGridGateAsset {
     Eq,
     serde::Serialize,
     serde::Deserialize,
+    robin_state_hash_derive::StateHash,
     bitcode::Encode,
     bitcode::Decode,
 )]
@@ -402,6 +412,7 @@ pub enum LegacyGridScriptObjectAsset {
     Eq,
     serde::Serialize,
     serde::Deserialize,
+    robin_state_hash_derive::StateHash,
     bitcode::Encode,
     bitcode::Decode,
 )]
@@ -421,6 +432,7 @@ pub enum LegacyGridSectorAsset {
     Eq,
     serde::Serialize,
     serde::Deserialize,
+    robin_state_hash_derive::StateHash,
     bitcode::Encode,
     bitcode::Decode,
 )]
@@ -471,6 +483,7 @@ pub type ExclamationDurations =
     Eq,
     serde::Serialize,
     serde::Deserialize,
+    robin_state_hash_derive::StateHash,
     bitcode::Encode,
     bitcode::Decode,
 )]
@@ -495,6 +508,7 @@ impl SpeechTimingCatalog {
     Eq,
     serde::Serialize,
     serde::Deserialize,
+    robin_state_hash_derive::StateHash,
     bitcode::Encode,
     bitcode::Decode,
 )]
@@ -514,6 +528,7 @@ pub struct SpeechTimingGroup {
     Eq,
     serde::Serialize,
     serde::Deserialize,
+    robin_state_hash_derive::StateHash,
     bitcode::Encode,
     bitcode::Decode,
 )]
@@ -552,6 +567,93 @@ impl LevelNavigationAssets {
     }
 }
 
+use robin_util::state_hash::StateHash as _;
+use sha2::{Digest as _, Sha256};
+
+/// Byte-capturing hasher for `assets_digest` section streams.
+///
+/// Mirrors the fixed little-endian integer encoding of the private
+/// `StableHasher` in `robin_util::state_hash` (pointer-sized integers widen
+/// to 64 bits), but appends to a buffer instead of feeding XXH3, so the
+/// captured `StateHash` byte stream of a section can be length-prefixed
+/// into the SHA-256 stream. No exported SHA adapter exists in `robin_util`.
+struct Sha256CaptureHasher {
+    bytes: Vec<u8>,
+}
+
+macro_rules! capture_write_le {
+    ($($method:ident($ty:ty)),* $(,)?) => {
+        $(
+            #[inline]
+            fn $method(&mut self, value: $ty) {
+                self.bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        )*
+    };
+}
+
+impl std::hash::Hasher for Sha256CaptureHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        panic!("Sha256CaptureHasher is byte capture only; finish is never used")
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    capture_write_le! {
+        write_u8(u8),
+        write_u16(u16),
+        write_u32(u32),
+        write_u64(u64),
+        write_u128(u128),
+        write_i8(i8),
+        write_i16(i16),
+        write_i32(i32),
+        write_i64(i64),
+        write_i128(i128),
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    #[inline]
+    fn write_isize(&mut self, value: isize) {
+        self.write_i64(value as i64);
+    }
+}
+
+fn capture_state_hash<T: robin_util::state_hash::StateHash + ?Sized>(value: &T) -> Vec<u8> {
+    let mut hasher = Sha256CaptureHasher { bytes: Vec::new() };
+    value.state_hash(&mut hasher);
+    hasher.bytes
+}
+
+fn capture_state_hash_with(mut feed: impl FnMut(&mut Sha256CaptureHasher)) -> Vec<u8> {
+    let mut hasher = Sha256CaptureHasher { bytes: Vec::new() };
+    feed(&mut hasher);
+    hasher.bytes
+}
+
+fn feed_digest_section(hasher: &mut Sha256, tag: &[u8], canonical: &[u8]) {
+    hasher.update((tag.len() as u64).to_le_bytes());
+    hasher.update(tag);
+    hasher.update((canonical.len() as u64).to_le_bytes());
+    hasher.update(canonical);
+}
+
+fn feed_state_hash_section<T: robin_util::state_hash::StateHash + ?Sized>(
+    hasher: &mut Sha256,
+    tag: &[u8],
+    value: &T,
+) {
+    feed_digest_section(hasher, tag, &capture_state_hash(value));
+}
+
 impl LevelAssets {
     /// Mutable access to sprite_scriptor during initialization.
     pub fn sprite_scriptor_mut(&mut self) -> &mut crate::sprite_script::SpriteScriptor {
@@ -575,6 +677,257 @@ impl LevelAssets {
             accessory_sprite_prototypes: std::collections::HashMap::new(),
             character_sprite_prototypes: std::collections::HashMap::new(),
         }
+    }
+
+    /// SHA-256 identity of every load-time table in these assets that
+    /// deterministic tick reads but `state_hash` over `EngineInner` does
+    /// not cover (`LevelAssets` itself is never hashed there).
+    ///
+    /// One SHA-256 stream under the domain separator
+    /// `robinhood/level-assets/v1\0`, then per-section
+    /// length-prefixed tag + length-prefixed canonical bytes in the fixed
+    /// order coded below. Canonical bytes reuse each type's `StateHash`
+    /// stream via [`Sha256CaptureHasher`] wherever a derive/manual impl
+    /// exists (including `HashMap` impls, which sort keys before hashing,
+    /// so insertion order never affects the digest), with the documented
+    /// fallbacks for `scripts.names` (bitcode), the pathfinder static
+    /// payload, and the sprite prototype maps.
+    ///
+    /// Excluded, deliberately:
+    /// * `attachments.pixel_opacity` — a process-local host callback, not
+    ///   asset data and not peer-comparable.
+    /// * `attachments.spellforge_runtime` — the Spellforge VM heap is
+    ///   tape-reconstructed; its package *identity* enters here only as
+    ///   the caller-supplied `spellforge_package_sha256` parameter (the
+    ///   runtime is not read inside this function, because a
+    ///   snapshot-attached package may be bound after assets are sealed).
+    /// * `bank_signature` — a host dictionary-generation token, not
+    ///   peer-comparable asset data.
+    pub fn assets_digest(&self, spellforge_package_sha256: Option<[u8; 32]>) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"robinhood/level-assets/v1\0");
+
+        feed_state_hash_section(&mut hasher, b"profile_manager", &self.profile_manager);
+
+        feed_state_hash_section(
+            &mut hasher,
+            b"audio.exclamation_durations",
+            &self.audio.exclamation_durations,
+        );
+        feed_state_hash_section(
+            &mut hasher,
+            b"audio.speech_timing_catalog",
+            &self.audio.speech_timing_catalog,
+        );
+        feed_state_hash_section(
+            &mut hasher,
+            b"audio.source_durations",
+            &self.audio.source_durations,
+        );
+        feed_state_hash_section(
+            &mut hasher,
+            b"audio.required_exclamation_ids",
+            &self.audio.required_exclamation_ids,
+        );
+        feed_state_hash_section(
+            &mut hasher,
+            b"audio.sound_source_required_ids",
+            &self.audio.sound_source_required_ids,
+        );
+
+        feed_state_hash_section(
+            &mut hasher,
+            b"scripts.mission_programs",
+            &self.scripts.mission_programs,
+        );
+        feed_state_hash_section(
+            &mut hasher,
+            b"scripts.mission_name",
+            &self.scripts.mission_name,
+        );
+        // Bitcode fallback: `ScriptNameBindings` (in `robin_script_types`)
+        // has no `StateHash` impl and a derive cannot be added there from
+        // the allowed scope; it derives `bitcode::Encode` over five
+        // `BTreeMap`s, whose encoding is already relied on as canonical
+        // elsewhere for these tables.
+        feed_digest_section(
+            &mut hasher,
+            b"scripts.names",
+            &bitcode::encode(&*self.scripts.names),
+        );
+        // No group derive for `LevelScriptAssets` (the `names` field above
+        // has no `StateHash` impl), so feed the remaining fields in
+        // declaration order through their own `StateHash` impls.
+        let locations = capture_state_hash_with(|h| {
+            self.scripts.location_count.state_hash(h);
+            self.scripts.point_count.state_hash(h);
+            self.scripts.location_positions.state_hash(h);
+            self.scripts.location_layers.state_hash(h);
+            self.scripts.location_sectors.state_hash(h);
+            self.scripts.location_sector_handles.state_hash(h);
+            self.scripts.building_count.state_hash(h);
+            self.scripts.hiking_path_count.state_hash(h);
+            self.scripts.zone_grid_indices.state_hash(h);
+        });
+        feed_digest_section(&mut hasher, b"scripts.locations", &locations);
+
+        feed_state_hash_section(&mut hasher, b"entities", &self.entities);
+
+        feed_state_hash_section(
+            &mut hasher,
+            b"navigation.passage_states",
+            &self.navigation.passage_states,
+        );
+        feed_state_hash_section(
+            &mut hasher,
+            b"navigation.passage_receivers",
+            &self.navigation.passage_receivers,
+        );
+        // Included even though `FastFindGrid::level` is `#[state_hash(skip)]`
+        // in engine state: this is the immutable grid geometry tick reads.
+        feed_state_hash_section(
+            &mut hasher,
+            b"navigation.level_grid",
+            &self.navigation.level_grid,
+        );
+        // Not `PathGraph`'s own `StateHash` derive: its `static_data`
+        // payload sits behind `StaticArc`, whose `StateHash` impl emits
+        // only a skipped-field marker, which would omit the links,
+        // configs, motion areas, half-diagonals and sector conversion
+        // that tick reads. Feed the attached payload explicitly
+        // (`None` when detached) followed by the remaining fields in
+        // declaration order, each via its own `StateHash` impl.
+        // `PathGraphStatic` has no bitcode `Encode`, so `StateHash` is
+        // also the only available canonical stream for that payload.
+        let pathfinder_graph = &self.navigation.pathfinder_graph;
+        let pathfinder = capture_state_hash_with(|h| {
+            pathfinder_graph.static_data.get().ok().state_hash(h);
+            pathfinder_graph.nodes.state_hash(h);
+            pathfinder_graph.layers.state_hash(h);
+            pathfinder_graph.alternative_layers.state_hash(h);
+            pathfinder_graph.states.state_hash(h);
+        });
+        feed_digest_section(&mut hasher, b"navigation.pathfinder_graph", &pathfinder);
+        feed_state_hash_section(
+            &mut hasher,
+            b"navigation.hiking_paths",
+            &self.navigation.hiking_paths,
+        );
+        feed_state_hash_section(
+            &mut hasher,
+            b"navigation.hiking_waypoint_sectors",
+            &self.navigation.hiking_waypoint_sectors,
+        );
+        feed_state_hash_section(
+            &mut hasher,
+            b"navigation.legacy_grid_topology",
+            &self.navigation.legacy_grid_topology,
+        );
+
+        feed_state_hash_section(
+            &mut hasher,
+            b"environment.ambience_shadow_sectors",
+            &self.environment.ambience_shadow_sectors,
+        );
+        feed_state_hash_section(
+            &mut hasher,
+            b"environment.water_zones",
+            &self.environment.water_zones,
+        );
+        feed_state_hash_section(
+            &mut hasher,
+            b"environment.material_sectors",
+            &self.environment.material_sectors,
+        );
+        feed_state_hash_section(
+            &mut hasher,
+            b"environment.all_material_sectors",
+            &self.environment.all_material_sectors,
+        );
+        // Geometry only; the runtime active bits live in hashed engine state.
+        feed_state_hash_section(
+            &mut hasher,
+            b"environment.static_sight_obstacles",
+            &self.environment.static_sight_obstacles,
+        );
+
+        // `SpriteScriptor`'s derive hashes `cache` (`HashMap<String,
+        // SpriteInfo>`, sorted by the `StateHash` HashMap impl) and emits
+        // only a skipped-field marker for the process-local resource
+        // environment, which tick does not read once the cache is sealed.
+        feed_state_hash_section(&mut hasher, b"sprite_scriptor", &self.sprite_scriptor);
+
+        feed_state_hash_section(&mut hasher, b"peasant_firstnames", &self.peasant_firstnames);
+        feed_state_hash_section(&mut hasher, b"peasant_surnames", &self.peasant_surnames);
+        feed_state_hash_section(&mut hasher, b"fixed_vip_names", &self.fixed_vip_names);
+
+        // Prototype maps: sorted manually by key (reproducing the sorted
+        // order the `StateHash` HashMap impl would use) because the manual
+        // `Sprite` `StateHash` projection deliberately omits the
+        // serde-skipped resource attachments (`scripts`/`conversion`),
+        // and a prototype is cloned verbatim as a spawn template, so its
+        // attachments are fed explicitly after the projection.
+        // `last_motion_state` stays excluded: it is a transient derived
+        // per-tick value, never asset data. Sorting accessory entries by
+        // discriminant is required because `ObjectType` is not `Ord`, so
+        // the `StateHash` HashMap impl (which requires `Ord` keys) and
+        // bitcode encoding of the map (iteration-order dependent) are
+        // both unusable. Character entries sort by profile index.
+        let mut accessory: Vec<_> = self.accessory_sprite_prototypes.iter().collect();
+        accessory.sort_by_key(|(key, _)| **key as u32);
+        let accessory_bytes = capture_state_hash_with(|h| {
+            (accessory.len() as u64).state_hash(h);
+            for (key, sprite) in &accessory {
+                key.state_hash(h);
+                sprite.state_hash(h);
+                sprite.scripts.state_hash(h);
+                sprite.alternate_scripts.state_hash(h);
+                sprite.conversion.state_hash(h);
+                sprite.alternate_conversion.state_hash(h);
+            }
+        });
+        feed_digest_section(
+            &mut hasher,
+            b"accessory_sprite_prototypes",
+            &accessory_bytes,
+        );
+
+        let mut character: Vec<_> = self.character_sprite_prototypes.iter().collect();
+        character.sort_by_key(|(key, _)| key.0);
+        let character_bytes = capture_state_hash_with(|h| {
+            (character.len() as u64).state_hash(h);
+            for (key, sprite) in &character {
+                key.state_hash(h);
+                sprite.state_hash(h);
+                sprite.scripts.state_hash(h);
+                sprite.alternate_scripts.state_hash(h);
+                sprite.conversion.state_hash(h);
+                sprite.alternate_conversion.state_hash(h);
+            }
+        });
+        feed_digest_section(
+            &mut hasher,
+            b"character_sprite_prototypes",
+            &character_bytes,
+        );
+
+        // Caller-supplied Spellforge package identity; the runtime heap
+        // itself is tape-reconstructed and never read here. `None` feeds
+        // a fixed absent marker, distinguished by both length and tag byte.
+        let mut package = Vec::with_capacity(33);
+        match spellforge_package_sha256 {
+            Some(sha) => {
+                package.push(1);
+                package.extend_from_slice(&sha);
+            }
+            None => package.push(0),
+        }
+        feed_digest_section(&mut hasher, b"spellforge.package_sha256", &package);
+
+        let finalized = hasher.finalize();
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&finalized);
+        digest
     }
 
     /// Pick a deterministic firstname+surname for a civilian using
@@ -817,5 +1170,340 @@ mod speech_timing_metadata_tests {
             .expect("decode incomplete timing metadata");
         assert_eq!(decoded, incomplete);
         assert!(!decoded.is_complete());
+    }
+}
+
+#[cfg(test)]
+mod assets_digest_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::{
+        LevelAssets, LevelAudioAssets, SpeechTimingCatalog, SpeechTimingGroup, SpeechTimingVariant,
+    };
+    use crate::coordinates::{SpriteAnchor, SpriteSize};
+    use crate::scb::{ClassEntry, Function, Quad, ScbFile};
+    use crate::script_manager::ScriptProgram;
+    use crate::sprite::Sprite;
+    use crate::sprite_script::{SpriteInfo, SpriteScript};
+
+    fn hex(digest: &[u8; 32]) -> String {
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn publish_fixture_audio(
+        audio: &mut LevelAudioAssets,
+        speech_duration: Option<u32>,
+        source_duration: u32,
+    ) {
+        audio
+            .publish_timing(
+                Arc::new(BTreeMap::from([(
+                    (crate::sound::ExclamationGroup::Pc, 1, 0),
+                    25,
+                )])),
+                Arc::new(SpeechTimingCatalog {
+                    groups: BTreeMap::from([(
+                        0x1000_0001,
+                        SpeechTimingGroup {
+                            gaps: 2,
+                            variants: vec![SpeechTimingVariant {
+                                sample_identity: "voice.wav".into(),
+                                duration_frames: speech_duration,
+                            }],
+                        },
+                    )]),
+                }),
+                Arc::new(BTreeMap::from([(7, source_duration)])),
+            )
+            .unwrap();
+    }
+
+    fn program(constant: i32) -> Arc<ScriptProgram> {
+        let mut begin = [0; 8];
+        begin[2..4].copy_from_slice(&1u16.to_le_bytes());
+        let mut constant_quad = [0; 8];
+        constant_quad[0..2].copy_from_slice(&0xC000u16.to_le_bytes());
+        constant_quad[4..8].copy_from_slice(&constant.to_le_bytes());
+        let mut returned = [0; 8];
+        returned[0..2].copy_from_slice(&0xC000u16.to_le_bytes());
+        Arc::new(
+            ScriptProgram::from_scb(ScbFile {
+                version: 1.5,
+                classes: vec![ClassEntry {
+                    source_file: "fixture.scs".into(),
+                    class_name: "Fixture".into(),
+                    size_of_member_variables: 0,
+                    member_variables: vec![],
+                    functions: vec![Function {
+                        name: "Value".into(),
+                        address: 0,
+                        num_parameters: 0,
+                        size_of_return_value: 4,
+                        size_of_parameters: 0,
+                        size_of_volatile: 4,
+                        size_of_temporary: 0,
+                    }],
+                    quads: vec![
+                        Quad {
+                            operation: 3,
+                            operands: begin,
+                        },
+                        Quad {
+                            operation: 19,
+                            operands: constant_quad,
+                        },
+                        Quad {
+                            operation: 7,
+                            operands: returned,
+                        },
+                    ],
+                }],
+            })
+            .unwrap(),
+        )
+    }
+
+    fn sprite_info(conversion_first: u16) -> SpriteInfo {
+        SpriteInfo {
+            scripts: Arc::new(vec![SpriteScript::default()]),
+            conversion: Arc::new(vec![conversion_first]),
+            size: SpriteSize::new(12.0, 8.0),
+            center: SpriteAnchor::new(2.0, 3.0),
+        }
+    }
+
+    fn prototype_sprite(name: &str, conversion_first: u16) -> Sprite {
+        let mut sprite = Sprite::default();
+        sprite.frame_profile_name = name.into();
+        sprite.conversion = Arc::new(vec![conversion_first]);
+        sprite
+    }
+
+    /// One entry in every digest section the mutation table exercises.
+    /// `reverse` only changes HashMap insertion order (sprite cache and
+    /// both prototype maps), never the logical contents.
+    fn fixture(reverse: bool) -> LevelAssets {
+        let mut assets = LevelAssets::new();
+        Arc::make_mut(&mut assets.profile_manager).characters.push(
+            crate::profiles::CharacterProfile {
+                index: 7,
+                exclamation_id: 42,
+                ..Default::default()
+            },
+        );
+        assets.audio.required_exclamation_ids.insert(0x1000_0000);
+        assets.audio.sound_source_required_ids.insert(7);
+        publish_fixture_audio(&mut assets.audio, Some(11), 11);
+
+        Arc::make_mut(&mut assets.scripts.mission_programs).insert("fixture".into(), program(111));
+        assets.scripts.mission_name = Some("fixture_mission".into());
+        Arc::make_mut(&mut assets.scripts.names)
+            .actors
+            .insert("hero".into(), 3);
+        assets.scripts.location_count = 1;
+        assets.scripts.point_count = 1;
+        assets.scripts.location_positions = Arc::new(vec![(1.0, 2.0)]);
+        assets.scripts.location_layers = Arc::new(vec![0]);
+        assets.scripts.location_sectors = Arc::new(vec![0]);
+        assets.scripts.hiking_path_count = 1;
+        assets.scripts.zone_grid_indices = Arc::new(vec![9]);
+
+        assets.entities.mobile_element_count = 1;
+
+        let cache_entries = [
+            ("alpha.rhs+Alpha", sprite_info(0)),
+            ("beta.rhs+Beta", sprite_info(1)),
+        ];
+        if reverse {
+            for (key, info) in cache_entries.iter().rev() {
+                assets.sprite_scriptor_mut().insert(*key, info.clone());
+            }
+        } else {
+            for (key, info) in &cache_entries {
+                assets.sprite_scriptor_mut().insert(*key, info.clone());
+            }
+        }
+
+        Arc::make_mut(&mut assets.navigation.level_grid)
+            .sectors
+            .push(crate::fast_find_grid::GridSector {
+                layer: 2,
+                ..Default::default()
+            });
+        Arc::make_mut(&mut assets.navigation.pathfinder_graph)
+            .static_mut()
+            .sector_conversion
+            .push(crate::pathfinder::SectorToArea { sector: 1, area: 2 });
+        Arc::make_mut(&mut assets.navigation.hiking_paths).push(crate::level_data::RawHikingPath {
+            waypoints: vec![crate::level_data::RawWaypoint {
+                x: 10,
+                y: 20,
+                sector: 3,
+                level: 0,
+                command: crate::level_data::WaypointCommand::None,
+            }],
+        });
+        Arc::make_mut(&mut assets.environment.static_sight_obstacles)
+            .push(crate::sight_obstacle::SightObstacle::new_default(9));
+
+        assets.peasant_firstnames = vec!["Ada".into()];
+        assets.peasant_surnames = vec!["Lovelace".into()];
+        assets.fixed_vip_names.insert("vip".into(), "Sir".into());
+
+        let accessory_entries = [
+            (
+                crate::element::ObjectType::Arrow,
+                prototype_sprite("arrow", 5),
+            ),
+            (
+                crate::element::ObjectType::Stone,
+                prototype_sprite("stone", 6),
+            ),
+        ];
+        let character_entries = [
+            (
+                crate::profiles::CharacterProfileIdx(7),
+                prototype_sprite("hero", 7),
+            ),
+            (
+                crate::profiles::CharacterProfileIdx(9),
+                prototype_sprite("scout", 8),
+            ),
+        ];
+        if reverse {
+            for (key, sprite) in accessory_entries.iter().rev() {
+                assets
+                    .accessory_sprite_prototypes
+                    .insert(*key, sprite.clone());
+            }
+            for (key, sprite) in character_entries.iter().rev() {
+                assets
+                    .character_sprite_prototypes
+                    .insert(*key, sprite.clone());
+            }
+        } else {
+            for (key, sprite) in &accessory_entries {
+                assets
+                    .accessory_sprite_prototypes
+                    .insert(*key, sprite.clone());
+            }
+            for (key, sprite) in &character_entries {
+                assets
+                    .character_sprite_prototypes
+                    .insert(*key, sprite.clone());
+            }
+        }
+        assets
+    }
+
+    #[test]
+    fn identical_rebuild_digest_equal() {
+        let expected = fixture(false).assets_digest(None);
+        assert_eq!(expected, fixture(false).assets_digest(None));
+        // HashMap insertion-order permutation (sprite cache + both
+        // prototype maps) must not change the digest.
+        assert_eq!(expected, fixture(true).assets_digest(None));
+    }
+
+    #[test]
+    fn one_table_mutation_changes_digest() {
+        fn profile_field_only(assets: &mut LevelAssets) {
+            Arc::make_mut(&mut assets.profile_manager).characters[0].exclamation_id = 43;
+        }
+        fn speech_duration_only(assets: &mut LevelAssets) {
+            publish_fixture_audio(&mut assets.audio, Some(12), 11);
+        }
+        fn source_duration_only(assets: &mut LevelAssets) {
+            publish_fixture_audio(&mut assets.audio, Some(11), 12);
+        }
+        fn mission_program_quad_only(assets: &mut LevelAssets) {
+            Arc::make_mut(&mut assets.scripts.mission_programs)
+                .insert("fixture".into(), program(222));
+        }
+        fn script_name_binding_only(assets: &mut LevelAssets) {
+            Arc::make_mut(&mut assets.scripts.names)
+                .actors
+                .insert("hero".into(), 4);
+        }
+        fn sprite_conversion_row_only(assets: &mut LevelAssets) {
+            let mut info = assets
+                .sprite_scriptor
+                .get("alpha.rhs+Alpha")
+                .expect("fixture cache entry")
+                .clone();
+            Arc::make_mut(&mut info.conversion)[0] = 9;
+            assets.sprite_scriptor_mut().insert("alpha.rhs+Alpha", info);
+        }
+        fn level_grid_sector_field_only(assets: &mut LevelAssets) {
+            Arc::make_mut(&mut assets.navigation.level_grid).sectors[0].layer = 3;
+        }
+        fn hiking_waypoint_only(assets: &mut LevelAssets) {
+            Arc::make_mut(&mut assets.navigation.hiking_paths)[0].waypoints[0].x = 11;
+        }
+        fn sight_obstacle_geometry_only(assets: &mut LevelAssets) {
+            Arc::make_mut(&mut assets.environment.static_sight_obstacles)[0].box_3d_min[0] = 1.0;
+        }
+        fn pathfinder_static_only(assets: &mut LevelAssets) {
+            Arc::make_mut(&mut assets.navigation.pathfinder_graph)
+                .static_mut()
+                .sector_conversion[0]
+                .area = 3;
+        }
+        fn mission_name_only(assets: &mut LevelAssets) {
+            assets.scripts.mission_name = Some("other_mission".into());
+        }
+        fn prototype_conversion_only(assets: &mut LevelAssets) {
+            let sprite = assets
+                .accessory_sprite_prototypes
+                .get_mut(&crate::element::ObjectType::Arrow)
+                .expect("fixture accessory prototype");
+            Arc::make_mut(&mut sprite.conversion)[0] = 99;
+        }
+
+        let cases: [(&str, fn(&mut LevelAssets)); 12] = [
+            ("profile_field", profile_field_only),
+            ("speech_duration", speech_duration_only),
+            ("source_duration", source_duration_only),
+            ("mission_program_quad", mission_program_quad_only),
+            ("script_name_binding", script_name_binding_only),
+            ("sprite_conversion_row", sprite_conversion_row_only),
+            ("level_grid_sector_field", level_grid_sector_field_only),
+            ("hiking_waypoint", hiking_waypoint_only),
+            ("sight_obstacle_geometry", sight_obstacle_geometry_only),
+            ("pathfinder_static", pathfinder_static_only),
+            ("mission_name", mission_name_only),
+            ("prototype_conversion", prototype_conversion_only),
+        ];
+        let base = fixture(false).assets_digest(None);
+        for (name, mutate) in cases {
+            let mut mutated = fixture(false);
+            mutate(&mut mutated);
+            assert_ne!(
+                base,
+                mutated.assets_digest(None),
+                "mutation case {name} must change the digest"
+            );
+        }
+    }
+
+    #[test]
+    fn golden_digest_pinned_for_empty_level_assets() {
+        // Pinned on this tree. Any intentional section, tag, ordering or
+        // canonicalization change must re-pin this value deliberately.
+        const PINNED: &str = "961e7bf708bbdd205f4e57fd0da64e40f1418eaaf5538d4a9885ed7973253276";
+        assert_eq!(hex(&LevelAssets::new().assets_digest(None)), PINNED);
+    }
+
+    #[test]
+    fn spellforge_package_sha_sensitivity() {
+        let assets = fixture(false);
+        let absent = assets.assets_digest(None);
+        let first = assets.assets_digest(Some([7u8; 32]));
+        let second = assets.assets_digest(Some([8u8; 32]));
+        assert_ne!(absent, first);
+        assert_ne!(absent, second);
+        assert_ne!(first, second);
+        assert_eq!(first, assets.assets_digest(Some([7u8; 32])));
     }
 }
