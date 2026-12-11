@@ -98,6 +98,11 @@ fn a_restarted_client_reclaims_the_same_authenticated_transport_identity() {
 
 #[test]
 fn campaign_owners_isolate_handoffs_and_share_the_installs_client_identity() {
+    // Identity derivation reads ROBINHOOD_INSTALL_HOME; hold ENV_LOCK so a
+    // concurrent env-mutating test cannot split the two derivations.
+    let _guard = crate::install_home::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let a = super::MultiplayerCampaignSession::default();
     let b = super::MultiplayerCampaignSession::default();
     // Transport identity belongs to the install and the role, not the

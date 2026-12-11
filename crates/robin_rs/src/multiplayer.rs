@@ -545,6 +545,12 @@ mod tests {
 
     #[test]
     fn server_releases_begin_only_after_snapshot_and_both_ready_messages() {
+        // connect_client derives its identity from ROBINHOOD_INSTALL_HOME;
+        // hold ENV_LOCK so a concurrent env-mutating test cannot swap (or
+        // delete) the install home mid-derivation.
+        let _guard = crate::install_home::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (server_in_tx, server_in_rx) = channel::<NetEvent>();
         let (server_out_tx, server_out_rx) = channel::<NetOutbound>();
         let server_cursor = new_frame_cursor();

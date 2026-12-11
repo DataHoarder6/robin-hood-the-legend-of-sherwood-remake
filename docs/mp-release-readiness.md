@@ -578,3 +578,35 @@ build/release/CI audit; tick hotspot code audit.
   (`87c3b138…`→`540d1989…`, pin updated with comment — old-ABI packages
   remain inadmissible). NOTE: the first run of this worker stalled ~11h
   with uncommitted diff; resumed via follow-up and completed cleanly.
+- **Barrier/modal/save/http/join-leave wave integrated**
+  (`229b7f42b`→`ca98d9897`, `b261892f4`→`7303b8e43`, `676f1410f`→`9d51d9b8e`,
+  `379d142d6`→`8bfa03fc4`, `f5c455cbe`→`8d9a182c1`; coordinator-verified
+  multiplayer **261 passed**, modal 22, terminal/http/matchmaking/menu/
+  console suites green):
+  Barrier: duplicate BeginSim in Running is a no-op in the frame-aware
+  drain path (future-frame still errors; legacy strict `apply` unchanged);
+  duplicate Prepare (same id + exact payload) re-acks on a live connection,
+  different payload/id still refused by name.
+  Modal/commit: bogus shared-story ModalProposal dropped+warned per-peer
+  (host session survives; genuine fatals preserved but now fail AFTER
+  requeueing retained/other drained events); commit fan-out no longer
+  panics on closed writers (skip+detach, remaining peers still commit);
+  required broadcasts continue past closed writers, detaching only those
+  seats (Prepare fan-out likewise). Residual: `modal_net.rs:218` still
+  panics on genuine service Err — follow-up in that file.
+  HTTP console: same predicate at the HTTP dispatch layer (after
+  mission-end diversion), existing NotImplemented refusal shape.
+  Join/Leave: signed with the ephemeral gossip endpoint key, signer must
+  equal claimed peer_id (which already was the key's public half);
+  unsigned/legacy refused at decode AND roster (hard-reject mirrors
+  Announce rollout; serde layer still decodes legacy payloads); listings
+  capped 256 with deterministic expired-first/oldest eviction + receipt
+  validation; roster count re-validated at Start (never clamped-and-baked).
+  Save transitions: pre-ack validation (history schema, catalog restore
+  against cloned ProfileManager, descriptor resolution incl. archive
+  existence-by-hash on native; wasm descriptor-shape only, async noted);
+  client Restart awaits host snapshot (no doomed local LoadRestart);
+  host Quit no longer preserves continuation (clients get host-left Fatal;
+  committed transitions unaffected). Coordinator fix: two identity tests
+  took ENV_LOCK guards (env-mutating tests raced their derivations —
+  flake surfaced only after integration).
