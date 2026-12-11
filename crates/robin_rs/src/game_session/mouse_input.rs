@@ -2089,6 +2089,15 @@ pub(super) fn handle_sherwood_hud_buttons(
         enable: sherwood_enable,
         rail: sherwood_rail,
     } = ctx;
+    // The replicated engine mode is authoritative: a mode command admitted
+    // over HTTP or the wire updates the engine at its frame, never this
+    // host-local persistent flag (only the local mission-description UI
+    // sets both). Mirror the engine value before any gate reads it, so a
+    // conversion started by a driver or a peer opens the same HUD gate a
+    // local click does. A locally dispatched choice sets the flag
+    // optimistically when it stages the same command; the tick admits it
+    // and the next frame's mirror agrees.
+    game.set_men_to_blazon_conversion(engine.is_men_to_blazon_conversion_mode());
     // Presence comes from campaign state, every frame, before any early return:
     // a multiplayer client and a mid-Sherwood load must draw the same rail as
     // the host. The StartMission gate is part of presence now, so compute the
