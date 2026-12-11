@@ -199,9 +199,10 @@ mod tests {
 
     #[test]
     fn browser_autosave_written_before_coop_pause_fields_still_decodes() {
-        use super::super::{decode_browser_blob, encode_browser_blob};
+        use super::super::encode_browser_blob;
         use crate::persistence_input::BlobLimits;
         use serde_json::Value;
+        use sha2::Digest;
 
         fn remove_coop_pause_fields(value: &mut Value) {
             match value {
@@ -228,12 +229,22 @@ mod tests {
 
         // Autosave slot 2 from the report was written before the
         // cooperative-pause aggregate existed, so its JSON has none of the
-        // gate fields. Rebuild that payload from a current fixture.
+        // gate fields. Rebuild that payload from a current fixture. The
+        // stored value is the sealed save envelope as a string, so the
+        // fields must also leave the sealed inner payload; removing them
+        // only from the outer blob breaks the envelope checksum on decode.
         let save = fixture();
-        let encoded = encode_browser_blob(&save, BlobLimits::SAVE).unwrap();
-        let mut document: Value = decode_browser_blob(&encoded, BlobLimits::SAVE).unwrap();
-        remove_coop_pause_fields(&mut document);
-        let legacy = encode_browser_blob(&document, BlobLimits::SAVE).unwrap();
+        let sealed = String::from_utf8(save.encode_storage().unwrap()).unwrap();
+        let mut envelope: Value = serde_json::from_str(&sealed).unwrap();
+        let mut payload: Value = envelope["payload"].take();
+        remove_coop_pause_fields(&mut payload);
+        let legacy_payload = serde_json::to_string(&payload).unwrap();
+        envelope["payload"] = serde_json::from_str(&legacy_payload).unwrap();
+        envelope["sha256"] =
+            Value::String(hex::encode(sha2::Sha256::digest(legacy_payload.as_bytes())));
+        let legacy =
+            encode_browser_blob(&serde_json::to_string(&envelope).unwrap(), BlobLimits::SAVE)
+                .unwrap();
 
         let store = MemoryStore::default();
         let filename = "Autosave_1795546495_0000";
