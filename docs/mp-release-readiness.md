@@ -649,3 +649,14 @@ build/release/CI audit; tick hotspot code audit.
   Completed, host decides/discards per presented state, strict-replay
   shape preserved). Residual: legacy blocking `show_*` adapters'
   `present_modal` expects remain (distinct path, not batch/take_ready).
+- **B1 determinism gate integrated** (`132ee48e5`→`e9f40f26d`;
+  coordinator-verified native 5 + parity_check 28 + lifecycle_gate 22):
+  synthetic Tier-1 scenarios (group-move formation, melee push strike,
+  bow acos elevation, drunk vision cone, fog circles) pin 25-frame hash
+  chains on native AND wasm. **Worker ran the wasm leg locally in headless
+  Chrome: all five chains bit-identical native↔wasm — no live divergence
+  today, B2 det_math swap is precautionary, not urgent.** Suite wiring:
+  browser-audio gate now also builds/runs the robin_engine wasm test
+  module requiring all five cases (no workflow change needed). Unproven
+  remains: Windows MSVC libm (Tier-2 parity-cross), tan constants,
+  sim_timeline ln, out-of-exercised-range inputs.
