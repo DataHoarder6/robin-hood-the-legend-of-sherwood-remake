@@ -2021,14 +2021,16 @@ impl EngineInner {
                 direction,
                 sprite_hand_point,
             );
-            let bow_3d = [bow_point.x, bow_point.y, bow_point.z];
-            let target_3d = [target_point.x, target_point.y, target_point.z + 1.0];
-            let blocked = !crate::sight_obstacle::is_reachable_3d(
-                self.sight_obstacles(assets),
-                bow_3d,
-                target_3d,
+            let blocked = !self.world.fast_grid.is_reachable_3d(
+                bow_point,
+                crate::coordinates::WorldPoint3D::new(
+                    target_point.x,
+                    target_point.y,
+                    target_point.z + 1.0,
+                ),
                 crate::sight_obstacle::SIGHTOBSTACLE_SOLID
                     | crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
+                self.sight_obstacles(assets),
             );
             if blocked {
                 // Blocked sight upgrades to a long shot.

@@ -94,11 +94,11 @@ impl EngineInner {
         if square_distance > radius * radius {
             return false;
         }
-        crate::sight_obstacle::is_reachable_3d(
-            obstacles,
-            [eye.x, eye.y, eye.z],
-            [point.x, point.y, point.z],
+        self.world.fast_grid.is_reachable_3d(
+            eye,
+            point,
             crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
+            obstacles,
         )
     }
 

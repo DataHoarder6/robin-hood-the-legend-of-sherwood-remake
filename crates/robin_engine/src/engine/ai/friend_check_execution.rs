@@ -93,15 +93,15 @@ impl EngineInner {
         if dx * dx + dy * dy + dz * dz > radius * radius {
             return false;
         }
-        crate::sight_obstacle::is_reachable_3d(
+        self.world.fast_grid.is_reachable_3d(
+            eye,
+            point,
+            crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
             crate::sight_obstacle::ObstacleList {
                 static_obstacles: &assets.environment.static_sight_obstacles,
                 dynamic_obstacles: &self.world.dynamic_sight_obstacles,
                 static_active: &self.world.static_sight_obstacle_active,
             },
-            [eye.x, eye.y, eye.z],
-            [point.x, point.y, point.z],
-            crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
         )
     }
 }
