@@ -586,6 +586,11 @@ Tag summary: v0.10.0
 
 ### Source commits
 
+- `5dfd89bcc` fix(H39): treat a retired mission session as a gone terminal page
+- `13d4c7fe8` fix(H40): mirror the replicated blazon mode into the Sherwood HUD gate
+- `96b5f1c32` build: retry raced prune rm and continue past a stuck copy
+- `88ffc1783` release: name the v0.10.0 features in the whats-new manifest
+- `facac1cbc` release: bump to 0.10.0
 - `ae657d2d3` docs: demote removed compression tools from paths in COMPRESSION.md
 - `9f3170b58` test(gate): satisfy the defect-ledger rule on D24/D26 and seed the harness double
 - `0d79b5251` test: clear robin_rs test-target clippy diagnostics
