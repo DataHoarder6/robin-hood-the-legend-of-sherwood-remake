@@ -18,7 +18,8 @@ a number restated here, and compatibility with older protocols is unsupported.
   connection/nickname state, follow target, locker state and alt-lock.
 - Disconnect preserves a seat's selection and quick groups. Reconnecting with
   the same authenticated native endpoint or durable browser owner reclaims the
-  parked seat; nicknames are presentation only.
+  parked seat within its 15-minute reservation (see **Admission modes and
+  parked seats**); nicknames are presentation only.
 
 Local input must use `PlayerInput::new(local_seat, command)`. The host-only
 constructor is for single-player and explicitly host-owned paths.
@@ -54,7 +55,8 @@ and are forgotten on disconnect.
 
 - Browser-link publication is a persisted Multiplayer/Privacy setting. It is
   on by default and can be overridden per host launch. Disabling it leaves
-  native iroh play available without requiring relay readiness.
+  native iroh play available without requiring relay readiness, and leaves
+  admission open-connect (see **Admission modes** below).
 - A canonical `rhmp3` invitation is signed by the host endpoint key, valid for
   first redemption for exactly 30 minutes, and binds the wire protocol, the full
   engine commit, mission/session, expected seats, one disclosed canonical
@@ -82,6 +84,33 @@ and are forgotten on disconnect.
 - Relays can observe participant IP addresses, connection timing, and byte
   counts. Gameplay remains end-to-end encrypted; the invitation/log/UI states
   this rather than implying relay anonymity.
+
+### Admission modes and parked seats
+
+A hosted session is in exactly one of two admission modes, decided when the
+host publishes (or does not publish) browser join links:
+
+- **Invite-required** (links published): a fresh seat needs a valid `rhmp3`
+  ticket — a browser join, or a native `--join <ticket>` whose client signs
+  the usual seat proof with its transport key and presents it in `Hello`.
+  A bare native `Hello` from an owner with no seat or reservation is
+  rejected with a typed `Reject`. An owner that already holds a seat (a
+  parked reservation or an active session being replaced) reconnects
+  without a ticket, in either mode; admission is re-checked under the
+  session authority lock when the seat is claimed, so a reservation that
+  expired during the handshake cannot slip through as fresh.
+- **Open-connect** (links never published, by explicit configuration): a
+  bare native `Hello` claims the lowest free seat, exactly as before.
+  Ticket presentation is still accepted and validated the same way.
+
+A continued session inherits the mode of the transport that published it,
+across mission continuation. A disconnected seat stays reserved for its
+authenticated owner for 15 minutes from the disconnect — including pauses
+spent parked across a continuation, whose reservation ages carry over —
+then the reservation expires, the seat number becomes reusable by a new
+owner, and generation guards keep the expired owner's stale streams from
+touching the replacement seat. Fresh claims always take the lowest free
+seat number, so an expired number is handed out again rather than stranded.
 
 ## Matchmaking
 
@@ -191,10 +220,11 @@ no authority. The host pins the previously disclosed relay route for the
 replacement endpoint, so a redeemed browser invitation remains reachable
 without silently minting a new invitation lifetime.
 
-Native client transport keys are not persisted: same-process reconnect and
-outer-mission rebuild retain the seat identity, but restarting the client
-process creates a new transport owner. The separate durable game identity is
-used for ranking and does not authorize reclamation of that parked native seat.
+Native client transport keys are domain-separated derivatives of the same
+durable per-install seed as the host key, so a restarted client process
+presents the same authenticated transport owner and reclaims its parked
+seat within the TTL above. The game identity key itself never directly
+authorizes a seat; the client transport endpoint id does.
 
 ## Input scheduling and rollback
 
@@ -369,7 +399,10 @@ running and the other waiting for `BeginSim` (#43).
 - `--mp-browser-join-links true|false` overrides the saved browser-link
   publication preference for this hosted game.
 - `--join RHMP3_TICKET` consumes a canonical host-signed invitation. The web
-  shell installs it internally after authenticating and scrubbing it.
+  shell installs it internally after authenticating and scrubbing it. A
+  native launch instead dials the ticket's host endpoint and presents the
+  ticket in its `Hello`, signed with the client transport key, which is how
+  an invite-required host admits a fresh native seat.
 
 Only the host records the canonical server-ordered multiplayer replay. A
 connecting peer cannot select `--record`, and the browser peer's replay RPC

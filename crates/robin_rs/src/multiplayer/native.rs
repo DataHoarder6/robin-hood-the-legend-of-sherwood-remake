@@ -22,8 +22,8 @@ use server_dispatch::validate_server_gameplay_outbound;
 use server_dispatch::{announce_begin_sim, broadcast_input, run_server_outgoing_pump};
 mod server_protocol;
 use server_protocol::{
-    PendingSnapshotTransition, READY_BUDGET_MS, ReadyBarrier, ReadyDecision, SnapshotTransitions,
-    transition_budget_ms,
+    PARKED_SEAT_BUDGET_MS, PendingSnapshotTransition, READY_BUDGET_MS, ReadyBarrier, ReadyDecision,
+    SnapshotTransitions, transition_budget_ms,
 };
 
 #[cfg(test)]
@@ -217,6 +217,15 @@ struct HostSessionContinuation {
     session_id: MultiplayerSessionId,
     expected_players: u32,
     owner_seats: HashMap<PeerOwner, u8>,
+    /// Age in milliseconds at handoff for owners whose seats were already
+    /// parked (decision D-b). Owners active at handoff are absent and park
+    /// at the handoff instant in the replacement transport. Ages, unlike
+    /// raw monotonic timestamps, survive the transport clock reset.
+    parked_age_ms: HashMap<PeerOwner, i64>,
+    /// Admission policy of the session being handed off (decision D-a): a
+    /// continued transport inherits it instead of re-deriving it from the
+    /// replacement mission's configuration.
+    invite_required: bool,
     relay_url: Option<iroh::RelayUrl>,
 }
 
@@ -229,7 +238,22 @@ fn publish_host_session_continuation(
         && existing.host_endpoint_id == continuation.host_endpoint_id
         && existing.session_id == continuation.session_id
     {
+        // An owner active at this handoff parks now, discarding any age an
+        // earlier publication recorded for it.
+        for owner in continuation.owner_seats.keys() {
+            if !continuation.parked_age_ms.contains_key(owner) {
+                existing.parked_age_ms.remove(owner);
+            }
+        }
         existing.owner_seats.extend(continuation.owner_seats);
+        for (owner, age) in continuation.parked_age_ms {
+            existing
+                .parked_age_ms
+                .entry(owner)
+                .and_modify(|current| *current = (*current).max(age))
+                .or_insert(age);
+        }
+        existing.invite_required |= continuation.invite_required;
         return;
     }
     assert!(

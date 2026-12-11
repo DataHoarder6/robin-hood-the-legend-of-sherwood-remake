@@ -426,3 +426,52 @@ fn client_transition_events_preserve_exact_prepare_bytes_and_commit_id() {
             if decoded_id == id
     ));
 }
+
+#[test]
+fn native_ticket_auth_signs_the_browser_seat_proof_for_the_transport_key() {
+    let host_key = iroh::SecretKey::from_bytes(&[9; 32]);
+    let native_key = iroh::SecretKey::from_bytes(&[7; 32]);
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ticket = crate::multiplayer::join_ticket::BrowserJoinTicket::issue(
+        &host_key,
+        &iroh::EndpointAddr::from(host_key.public())
+            .with_relay_url("https://relay.example.invalid/".parse().unwrap()),
+        [4; 32],
+        now_s,
+        crate::multiplayer::join_ticket::BrowserJoinTicketContent {
+            content_edition: crate::multiplayer::join_ticket::BrowserContentEdition::Demo,
+            content_identity_sha256: "0123456789abcdef".repeat(4),
+            mission_id: "Dem_Lei_MP".to_string(),
+            mission_profile_id: None,
+            expected_players: 2,
+        },
+        crate::multiplayer::join_ticket::InvitationLifetime::Timed,
+    )
+    .unwrap();
+    let code = ticket.encode();
+
+    // A ticket issued for another host cannot be redirected at dial time.
+    assert!(
+        super::parse_native_join_ticket(&code, iroh::SecretKey::from_bytes(&[8; 32]).public())
+            .is_err()
+    );
+
+    let parsed = super::parse_native_join_ticket(&code, host_key.public()).unwrap();
+    let auth = super::native_ticket_auth(&native_key, native_key.public(), &parsed);
+    assert_eq!(auth.join_code, code);
+    assert_eq!(auth.durable_public_key, *native_key.public().as_bytes());
+    let message = robin_engine::multiplayer::browser_seat_proof_message(
+        [4; 32],
+        *host_key.public().as_bytes(),
+        *native_key.public().as_bytes(),
+    );
+    let signature_bytes: [u8; iroh::Signature::LENGTH] =
+        auth.signature.as_slice().try_into().unwrap();
+    native_key
+        .public()
+        .verify(&message, &iroh::Signature::from_bytes(&signature_bytes))
+        .expect("the transport key signs the exact browser seat-proof message");
+}

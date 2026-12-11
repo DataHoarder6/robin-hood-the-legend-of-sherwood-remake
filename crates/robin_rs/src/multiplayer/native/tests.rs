@@ -111,6 +111,8 @@ fn campaign_owners_isolate_handoffs_and_share_the_installs_client_identity() {
         session_id: robin_engine::multiplayer::MultiplayerSessionId([4; 32]),
         expected_players: 2,
         owner_seats: std::collections::HashMap::from([(PeerOwner::Native([8; 32]), 1)]),
+        parked_age_ms: std::collections::HashMap::new(),
+        invite_required: false,
         relay_url: None,
     };
     super::publish_host_session_continuation(a.state(), continuation.clone());
@@ -188,6 +190,8 @@ fn campaign_repeated_publication_merges_authenticated_seats() {
         session_id: robin_engine::multiplayer::MultiplayerSessionId([4; 32]),
         expected_players: 3,
         owner_seats: std::collections::HashMap::from([(PeerOwner::Native([8; 32]), 1)]),
+        parked_age_ms: std::collections::HashMap::new(),
+        invite_required: false,
         relay_url: None,
     };
     super::publish_host_session_continuation(campaign.state(), continuation.clone());

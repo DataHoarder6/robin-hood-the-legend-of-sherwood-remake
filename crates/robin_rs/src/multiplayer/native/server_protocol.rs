@@ -22,6 +22,12 @@ pub(super) fn transition_budget_ms(payload: &SnapshotTransitionPayload) -> u64 {
 /// mission without the ones that have not.
 pub(super) const READY_BUDGET_MS: u64 = 120_000;
 
+/// How long a disconnected seat stays reserved for its authenticated owner
+/// (decision D-b). After this budget the reservation expires and the seat
+/// number is reusable by a new owner; generation guards keep the expired
+/// owner's stale streams from interfering with the replacement seat.
+pub(super) const PARKED_SEAT_BUDGET_MS: u64 = 15 * 60 * 1_000;
+
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum ReadyDecision {
     /// Keep waiting.

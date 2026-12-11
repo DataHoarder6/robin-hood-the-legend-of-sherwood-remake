@@ -2,12 +2,15 @@
 //! ownership, and real-iroh host sessions.
 use super::{
     HostSessionContinuation, PeerOwner, PendingSnapshotTransition, SeatClaimKind, ServerPeers,
-    connect_client_with_key, retain_transition_peer_for_reconnect, start_server_with_key,
+    connect_client_with_key, connect_client_with_key_and_ticket,
+    retain_transition_peer_for_reconnect, start_server_with_key,
     take_committed_snapshot_transition, validate_peer_command_authority,
     validate_server_gameplay_outbound, validate_server_gameplay_wire_msg,
 };
 use crate::multiplayer::{ServerChannels, ServerConfig};
-use robin_engine::multiplayer::{NetEvent, NetMsg, NetOutbound};
+use robin_engine::multiplayer::{
+    BrowserPeerAuth, NetEvent, NetMsg, NetOutbound, browser_seat_proof_message,
+};
 use robin_engine::player_command::PlayerId;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU32;
@@ -38,6 +41,7 @@ fn dispatch_test_context() -> (super::ServerContext, Receiver<NetEvent>) {
         host_endpoint_id: iroh::SecretKey::from_bytes(&[9; 32]).public(),
         session_id: super::MultiplayerSessionId([4; 32]),
         continued_session: false,
+        invite_required: false,
         relay_url: super::Mutex::new(None),
         speech_timing_locale: None,
         frame_cursor: Arc::new(AtomicU32::new(10)),
@@ -49,6 +53,132 @@ fn dispatch_test_context() -> (super::ServerContext, Receiver<NetEvent>) {
         started: Instant::now(),
     };
     (context, incoming_rx)
+}
+
+#[test]
+fn invite_required_rejects_bare_native_hello_fresh_seat() {
+    let (mut context, _events) = dispatch_test_context();
+    context.invite_required = true;
+    let remote_id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    let error = super::authenticate_peer(&context, remote_id, None)
+        .expect_err("an invite-required host must refuse a fresh bare native seat");
+    assert!(
+        error.to_string().contains("invitation"),
+        "typed rejection names the invitation requirement: {error}"
+    );
+}
+
+#[test]
+fn invite_required_rejects_bare_hello_after_parked_expiry() {
+    let (mut context, _events) = dispatch_test_context();
+    context.invite_required = true;
+    let remote_id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    let owner = PeerOwner::Native(*remote_id.as_bytes());
+    let (sender, _receiver) = unbounded_channel();
+    let claim = context
+        .peers
+        .lock()
+        .sessions
+        .claim_seat(owner, "peer", sender)
+        .unwrap();
+    // Parked longer than the TTL ago: the reservation no longer makes this
+    // owner known, even before the watchdog sweep runs.
+    assert_eq!(
+        context.peers.lock().sessions.release_seat_if_owner_at(
+            claim.seat,
+            owner,
+            claim.generation,
+            -900_000 - 1,
+        ),
+        Some(false)
+    );
+    let error = super::authenticate_peer(&context, remote_id, None)
+        .expect_err("an expired reservation is not a known-owner reconnect");
+    assert!(error.to_string().contains("invitation"), "{error}");
+}
+
+#[test]
+fn invite_required_allows_known_owner_reconnect() {
+    let (mut context, _events) = dispatch_test_context();
+    context.invite_required = true;
+    let remote_id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    let owner = PeerOwner::Native(*remote_id.as_bytes());
+    let (sender, _receiver) = unbounded_channel();
+    let claim = context
+        .peers
+        .lock()
+        .sessions
+        .claim_seat(owner, "peer", sender)
+        .unwrap();
+    assert_eq!(
+        context.peers.lock().sessions.release_seat_if_owner_at(
+            claim.seat,
+            owner,
+            claim.generation,
+            0,
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        super::authenticate_peer(&context, remote_id, None).unwrap(),
+        owner,
+        "a parked known owner reclaims without presenting a ticket again"
+    );
+}
+
+#[test]
+fn invite_required_allows_valid_ticket_native_join() {
+    let (mut context, _events) = dispatch_test_context();
+    context.invite_required = true;
+    let host_key = iroh::SecretKey::from_bytes(&[9; 32]);
+    let native_key = iroh::SecretKey::from_bytes(&[7; 32]);
+    let remote_id = native_key.public();
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ticket = crate::multiplayer::join_ticket::BrowserJoinTicket::issue(
+        &host_key,
+        &iroh::EndpointAddr::from(host_key.public())
+            .with_relay_url("https://relay.example.invalid/".parse().unwrap()),
+        context.session_id.0,
+        now_s,
+        crate::multiplayer::join_ticket::BrowserJoinTicketContent {
+            content_edition: crate::multiplayer::join_ticket::BrowserContentEdition::Demo,
+            content_identity_sha256: "0123456789abcdef".repeat(4),
+            mission_id: "Dem_Lei_MP".to_string(),
+            mission_profile_id: None,
+            expected_players: 2,
+        },
+        crate::multiplayer::join_ticket::InvitationLifetime::Timed,
+    )
+    .unwrap();
+    let message = browser_seat_proof_message(
+        context.session_id.0,
+        *context.host_endpoint_id.as_bytes(),
+        *remote_id.as_bytes(),
+    );
+    let auth = BrowserPeerAuth {
+        join_code: ticket.encode(),
+        durable_public_key: *remote_id.as_bytes(),
+        signature: native_key.sign(&message).to_bytes().to_vec(),
+    };
+    assert_eq!(
+        super::authenticate_peer(&context, remote_id, Some(&auth)).unwrap(),
+        PeerOwner::Native(*remote_id.as_bytes()),
+        "a native ticket proof binds to the QUIC-authenticated native owner"
+    );
+}
+
+#[test]
+fn open_mode_allows_bare_native_hello() {
+    let (context, _events) = dispatch_test_context();
+    assert!(!context.invite_required);
+    let remote_id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    assert_eq!(
+        super::authenticate_peer(&context, remote_id, None).unwrap(),
+        PeerOwner::Native(*remote_id.as_bytes())
+    );
 }
 
 #[test]
@@ -424,7 +554,7 @@ fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
 
     let before = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
-    let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer").unwrap();
+    let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer", false).unwrap();
     let after = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
     assert_eq!(claim.kind, super::SeatClaimKind::Reconnect);
 
@@ -490,7 +620,7 @@ fn active_replacement_queues_cached_begin_from_the_opening_path() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
 
     let before = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
-    let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer").unwrap();
+    let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer", false).unwrap();
     let after = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
     assert_eq!(claim.kind, super::SeatClaimKind::ActiveReplacement);
     assert_eq!(claim.seat, first.seat, "the live seat is replaced in place");
@@ -565,7 +695,7 @@ fn evicted_owner_reclaim_sends_exactly_one_cached_begin() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
 
     let before = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
-    let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer").unwrap();
+    let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer", false).unwrap();
     let after = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
     assert_eq!(claim.kind, super::SeatClaimKind::ActiveReplacement);
     assert_eq!(claim.seat, first.seat);
@@ -1268,6 +1398,8 @@ fn failed_campaign_server_start_keeps_handoff_and_releases_lease() {
         session_id: robin_engine::multiplayer::MultiplayerSessionId([4; 32]),
         expected_players: 2,
         owner_seats: std::collections::HashMap::from([(PeerOwner::Native([8; 32]), 1)]),
+        parked_age_ms: std::collections::HashMap::new(),
+        invite_required: false,
         relay_url: None,
     };
     super::publish_host_session_continuation(campaign.state(), continuation.clone());
@@ -1311,6 +1443,8 @@ fn replacement_transport_seeds_exact_authenticated_seats() {
         session_id: robin_engine::multiplayer::MultiplayerSessionId([4; 32]),
         expected_players: 3,
         owner_seats: std::collections::HashMap::from([(browser, 1), (native, 2)]),
+        parked_age_ms: std::collections::HashMap::new(),
+        invite_required: false,
         relay_url: None,
     };
     let mut peers = ServerPeers::from_continuation(&continuation);
@@ -1527,6 +1661,74 @@ fn real_iroh_seat_connects_and_ready_begins_gameplay() {
         Duration::from_secs(10),
         |event| matches!(event, NetEvent::Fatal(error) if error.to_string().contains("The host has left the game.")),
     );
+    client.shutdown();
+}
+
+#[test]
+fn native_ticket_client_joins_real_iroh_host() {
+    let (server_in_tx, _server_in_rx) = channel();
+    let (_server_out_tx, server_out_rx) = channel();
+    let host_key = iroh::SecretKey::generate();
+    let mut server = start_server_with_key(
+        host_key.clone(),
+        ServerConfig {
+            host_nickname: "host".into(),
+            mission_id: "Dem_Lei_MP".into(),
+            mission_seed: 7,
+            sim_config: robin_engine::engine::SimConfig::default(),
+            speech_timing_locale: None,
+            expected_players: 2,
+            browser_join_enabled: false,
+        },
+        ServerChannels {
+            incoming_tx: server_in_tx,
+            outgoing_rx: server_out_rx,
+            frame_cursor: Arc::new(AtomicU32::new(0)),
+            initial_snapshot: Arc::new(StdMutex::new(None)),
+            session_seats: Default::default(),
+        },
+        None,
+    )
+    .expect("start real iroh host");
+    // The ticket is issued for this server's exact session after startup;
+    // the native client signs its seat proof with its transport key. The
+    // synthetic relay route only satisfies ticket issuance in this
+    // relay-less test endpoint; admission binds host, session and proof.
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ticket = crate::multiplayer::join_ticket::BrowserJoinTicket::issue(
+        &host_key,
+        &iroh::EndpointAddr::from(server.endpoint_id())
+            .with_relay_url("https://relay.example.invalid/".parse().unwrap()),
+        server.session_id().0,
+        now_s,
+        crate::multiplayer::join_ticket::BrowserJoinTicketContent {
+            content_edition: crate::multiplayer::join_ticket::BrowserContentEdition::Demo,
+            content_identity_sha256: "0123456789abcdef".repeat(4),
+            mission_id: "Dem_Lei_MP".to_string(),
+            mission_profile_id: None,
+            expected_players: 2,
+        },
+        crate::multiplayer::join_ticket::InvitationLifetime::Timed,
+    )
+    .unwrap();
+    let (client_in_tx, client_in_rx) = channel();
+    let (_client_out_tx, client_out_rx) = channel();
+    let mut client = connect_client_with_key_and_ticket(
+        iroh::SecretKey::generate(),
+        server.connect_string(),
+        "ticketed".into(),
+        client_in_tx,
+        client_out_rx,
+        &ticket.encode(),
+    )
+    .expect("connect ticketed native client");
+    recv_matching(&client_in_rx, Duration::from_secs(10), |event| {
+        matches!(event, NetEvent::AssignedLocalSeat(PlayerId(1)))
+    });
+    server.shutdown();
     client.shutdown();
 }
 
@@ -2035,7 +2237,7 @@ fn retired_generation_refuses_stale_admission() {
     assert!(dispatch.lock().is_none());
     assert!(context.cancellation.load(super::Ordering::Acquire));
 
-    let error = super::prepare_peer_session(&context, PeerOwner::Native([3; 32]), "stale")
+    let error = super::prepare_peer_session(&context, PeerOwner::Native([3; 32]), "stale", false)
         .expect_err("a retired generation admits no new seats");
     assert!(error.to_string().contains("shutting down"));
 }
