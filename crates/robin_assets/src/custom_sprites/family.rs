@@ -402,12 +402,6 @@ pub fn encode_custom_sprite_family(sources: &[PathBuf], destination: &Path) -> R
             .and_then(|n| n.strip_suffix(".rhs.d"))
             .context("expected .rhs.d directory")?
             .to_owned();
-        println!(
-            "{}: {} frames, {} dictionary entries",
-            name,
-            frames.len(),
-            alphabet
-        );
         characters.push(Character {
             name,
             metadata,
@@ -448,11 +442,6 @@ pub fn encode_custom_sprite_family(sources: &[PathBuf], destination: &Path) -> R
         };
         cost(a).total_cmp(&cost(b))
     });
-    println!(
-        "Family hubs: {} / {}",
-        characters[hub1].name,
-        hub2.map(|i| characters[i].name.as_str()).unwrap_or("none")
-    );
     for (member, character) in characters.iter().enumerate() {
         let base = (member != hub1).then_some(hub1);
         let base2 = hub2.filter(|&i| member != hub1 && member != i);
@@ -499,12 +488,6 @@ pub fn encode_custom_sprite_family(sources: &[PathBuf], destination: &Path) -> R
             Some(&metadata),
             GROUP_TILES,
         )?;
-        println!(
-            "{}: {} VQ bytes in {} groups",
-            character.name,
-            chunks.iter().map(|c| c.blob.len()).sum::<usize>(),
-            chunks.len()
-        );
         bank.vq_chunks.extend(chunks);
     }
     let profile_bytes: Vec<_> = characters
@@ -536,11 +519,6 @@ pub fn encode_custom_sprite_family(sources: &[PathBuf], destination: &Path) -> R
         count += cache.frames.len();
     }
     std::fs::write(destination, compressed)?;
-    println!(
-        "Verified {count} frames: {} ({} bytes)",
-        destination.display(),
-        std::fs::metadata(destination)?.len()
-    );
     Ok(count)
 }
 
