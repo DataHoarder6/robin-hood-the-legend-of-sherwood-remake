@@ -18,8 +18,17 @@
 //! identity key whose public half is the advertised endpoint id. Peers verify
 //! that signature against the id in the listing, so a gossip peer cannot
 //! publish a game under, or redirect a joined seat to, another endpoint.
-//! Join/Leave remain unauthenticated presence hints — TODO: sign them with the
-//! joining key if a peer faking a seat request ever matters.
+//! Joiners sign each Join/Leave with the ephemeral secret key of their
+//! matchmaking gossip endpoint, and the claimed `peer_id` *is* that key's
+//! public endpoint id, so the host verifies the signature against the
+//! claimed peer_id before the message may touch the roster: a peer cannot
+//! take or vacate another peer's seat. Legacy stance (mirroring unsigned
+//! Announce/Start on this tree): unsigned Join/Leave are hard-rejected by
+//! the verified decode path — the roster is only ever changed by verified
+//! messages. The serde shape keeps an optional signature with a default
+//! solely so pre-signing payloads still decode as plain JSON (and new
+//! signed payloads still decode on old peers, which ignore the unknown
+//! field); decoding is not acceptance.
 
 #[cfg(not(target_arch = "wasm32"))]
 use iroh::EndpointId;
@@ -87,7 +96,24 @@ impl GameListing {
 /// launch. The host's own `publish_rules` refuses those words, so a peer only
 /// ever sees this for a listing from a build that disagreed about them.
 pub fn listing_is_launchable(game: &GameListing) -> bool {
-    game.coop.validate().is_ok() && game.players <= 5
+    // Display strings are bounded by the distributed-mod offer's existing
+    // text limit rather than a new invented one; a signed listing whose
+    // offer fails the offer's own validation is not a lobby either. The
+    // endpoint-id shape itself is enforced by signature verification
+    // (`verify_announcement` parses `game.id`), not here — this predicate
+    // is also applied to locally constructed listings whose ids are not
+    // endpoint ids.
+    const TEXT_LIMIT: usize = robin_engine::multiplayer::DistributedModOffer::TEXT_BYTE_LIMIT;
+    game.coop.validate().is_ok()
+        && (1..=crate::multiplayer::MAX_MULTIPLAYER_PLAYERS).contains(&game.players)
+        && game.max_players <= crate::multiplayer::MAX_MULTIPLAYER_PLAYERS
+        && game.mission_name.len() <= TEXT_LIMIT
+        && game.host.len() <= TEXT_LIMIT
+        && game.state.len() <= TEXT_LIMIT
+        && game
+            .host_content
+            .as_ref()
+            .is_none_or(|offer| offer.validate().is_ok())
 }
 
 /// The launch handoff for a game the local player is part of.
@@ -129,6 +155,12 @@ enum TopicMsg {
         nickname: String,
         #[serde(default)]
         peer_id: String,
+        /// Signature by the ephemeral gossip key named by `peer_id`.
+        /// Optional only so legacy payloads still decode as JSON; the
+        /// verified decode path rejects unsigned Joins (see
+        /// `decode_verified_topic_msg`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<Signature64>,
     },
     /// Joiner: I backed out.
     Leave {
@@ -136,6 +168,10 @@ enum TopicMsg {
         nickname: String,
         #[serde(default)]
         peer_id: String,
+        /// Signature by the ephemeral gossip key named by `peer_id`
+        /// (same legacy-decode rationale as `Join::signature`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<Signature64>,
     },
     /// Host: the game starts — connect and be ready at `start_at`. Signed by
     /// the key named by `game.game_id` so the connect address cannot be
@@ -171,13 +207,18 @@ fn encode_topic_broadcast(message: &TopicMsg) -> Result<Vec<u8>, serde_json::Err
 }
 
 // Separate domains keep a valid announcement signature from being reused as a
-// start signal (or vice versa). Both end in the NUL `domain_separated_bytes`
-// requires, and both bind the network protocol so a signature from a client on
-// another protocol cannot be replayed into this version's lobby.
+// start signal (or vice versa), and a Join signature from being replayed as
+// a Leave. All end in the NUL `domain_separated_bytes` requires, and all
+// bind the network protocol so a signature from a client on another
+// protocol cannot be replayed into this version's lobby.
 #[cfg(not(target_arch = "wasm32"))]
 const ANNOUNCEMENT_DOMAIN: &[u8] = b"robinhood/matchmaking/announcement/v1\0";
 #[cfg(not(target_arch = "wasm32"))]
 const START_DOMAIN: &[u8] = b"robinhood/matchmaking/start/v1\0";
+#[cfg(not(target_arch = "wasm32"))]
+const JOIN_DOMAIN: &[u8] = b"robinhood/matchmaking/join/v1\0";
+#[cfg(not(target_arch = "wasm32"))]
+const LEAVE_DOMAIN: &[u8] = b"robinhood/matchmaking/leave/v1\0";
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Serialize)]
@@ -191,6 +232,26 @@ struct AnnouncementClaim<'a> {
 struct StartClaim<'a> {
     net_protocol: u32,
     game: &'a JoinedGame,
+}
+
+/// The join/seat claim a joiner signs. `peer_id` is inside the signed bytes
+/// so the signature binds the claimed identity, not just the game.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Serialize)]
+struct JoinClaim<'a> {
+    net_protocol: u32,
+    game_id: &'a str,
+    nickname: &'a str,
+    peer_id: &'a str,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Serialize)]
+struct LeaveClaim<'a> {
+    net_protocol: u32,
+    game_id: &'a str,
+    nickname: &'a str,
+    peer_id: &'a str,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -211,6 +272,32 @@ fn start_bytes(game: &JoinedGame) -> Result<Vec<u8>, CanonicalError> {
         &StartClaim {
             net_protocol: robin_engine::multiplayer::NET_PROTOCOL_VERSION,
             game,
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn join_bytes(game_id: &str, nickname: &str, peer_id: &str) -> Result<Vec<u8>, CanonicalError> {
+    domain_separated_bytes(
+        JOIN_DOMAIN,
+        &JoinClaim {
+            net_protocol: robin_engine::multiplayer::NET_PROTOCOL_VERSION,
+            game_id,
+            nickname,
+            peer_id,
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn leave_bytes(game_id: &str, nickname: &str, peer_id: &str) -> Result<Vec<u8>, CanonicalError> {
+    domain_separated_bytes(
+        LEAVE_DOMAIN,
+        &LeaveClaim {
+            net_protocol: robin_engine::multiplayer::NET_PROTOCOL_VERSION,
+            game_id,
+            nickname,
+            peer_id,
         },
     )
 }
@@ -239,6 +326,35 @@ fn sign_start_with(
     ))
 }
 
+/// Sign a Join/Leave claim with a supplied key. Production passes the
+/// worker's ephemeral gossip endpoint key — the key whose public half is
+/// the claimed `peer_id`; tests pass generated keys to model other peers.
+#[cfg(not(target_arch = "wasm32"))]
+fn sign_join_with(
+    game_id: &str,
+    nickname: &str,
+    peer_id: &str,
+    key: &iroh::SecretKey,
+) -> Result<Signature64, CanonicalError> {
+    Ok(super::identity::sign_game_identity_claim(
+        key,
+        &join_bytes(game_id, nickname, peer_id)?,
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sign_leave_with(
+    game_id: &str,
+    nickname: &str,
+    peer_id: &str,
+    key: &iroh::SecretKey,
+) -> Result<Signature64, CanonicalError> {
+    Ok(super::identity::sign_game_identity_claim(
+        key,
+        &leave_bytes(game_id, nickname, peer_id)?,
+    ))
+}
+
 /// Build a signed announcement. An identity that cannot sign is an error: an
 /// unsigned listing would be rejected by every peer, so never send one.
 #[cfg(not(target_arch = "wasm32"))]
@@ -260,6 +376,44 @@ fn signed_start(game: &JoinedGame) -> Result<TopicMsg, String> {
     Ok(TopicMsg::Start {
         game: game.clone(),
         signature,
+    })
+}
+
+/// Build a signed Join with the sender's ephemeral gossip key. The worker
+/// passes its endpoint secret, whose public half is `peer_id`; a key that
+/// cannot sign is an error and no unsigned Join is ever sent instead.
+#[cfg(not(target_arch = "wasm32"))]
+fn signed_join(
+    game_id: &str,
+    nickname: &str,
+    peer_id: &str,
+    key: &iroh::SecretKey,
+) -> Result<TopicMsg, String> {
+    let signature = sign_join_with(game_id, nickname, peer_id, key)
+        .map_err(|error| format!("canonical join bytes: {error}"))?;
+    Ok(TopicMsg::Join {
+        game_id: game_id.to_owned(),
+        nickname: nickname.to_owned(),
+        peer_id: peer_id.to_owned(),
+        signature: Some(signature),
+    })
+}
+
+/// Build a signed Leave; see [`signed_join`].
+#[cfg(not(target_arch = "wasm32"))]
+fn signed_leave(
+    game_id: &str,
+    nickname: &str,
+    peer_id: &str,
+    key: &iroh::SecretKey,
+) -> Result<TopicMsg, String> {
+    let signature = sign_leave_with(game_id, nickname, peer_id, key)
+        .map_err(|error| format!("canonical leave bytes: {error}"))?;
+    Ok(TopicMsg::Leave {
+        game_id: game_id.to_owned(),
+        nickname: nickname.to_owned(),
+        peer_id: peer_id.to_owned(),
+        signature: Some(signature),
     })
 }
 
@@ -291,9 +445,67 @@ fn verify_start(game: &JoinedGame, signature: &Signature64) -> Result<(), String
         .map_err(|error| format!("start signature for `{}`: {error}", game.game_id))
 }
 
+/// The claimed peer_id *is* the signer's public key, in the canonical
+/// form an honest sender emits (`EndpointId::to_string()` of its gossip
+/// endpoint). A peer_id that parses but is not canonical (different
+/// casing/spelling of the same key) is rejected rather than normalized,
+/// so the claimed string and the verifying key cannot drift apart.
+#[cfg(not(target_arch = "wasm32"))]
+fn peer_public_key(peer_id: &str) -> Result<PublicKey32, String> {
+    let endpoint = peer_id
+        .parse::<EndpointId>()
+        .map_err(|error| format!("invalid peer endpoint id `{peer_id}`: {error}"))?;
+    if endpoint.to_string() != peer_id {
+        return Err(format!(
+            "peer endpoint id `{peer_id}` is not in canonical form"
+        ));
+    }
+    Ok(PublicKey32::from_bytes(*endpoint.as_bytes()))
+}
+
+/// Verify a Join: the signature must be valid under the key named by the
+/// claimed `peer_id` (signer == claimed peer), over a claim binding the
+/// game, nickname and peer_id. A signature by any other key — including
+/// one claiming a victim's peer_id — fails here.
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_join(
+    game_id: &str,
+    nickname: &str,
+    peer_id: &str,
+    signature: &Signature64,
+) -> Result<(), String> {
+    let key = peer_public_key(peer_id)?;
+    let claim = join_bytes(game_id, nickname, peer_id)
+        .map_err(|error| format!("canonical join bytes: {error}"))?;
+    verify_ed25519_strict_typed(&key, signature, &claim)
+        .map_err(|error| format!("join signature for `{peer_id}`: {error}"))
+}
+
+/// Verify a Leave; see [`verify_join`].
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_leave(
+    game_id: &str,
+    nickname: &str,
+    peer_id: &str,
+    signature: &Signature64,
+) -> Result<(), String> {
+    let key = peer_public_key(peer_id)?;
+    let claim = leave_bytes(game_id, nickname, peer_id)
+        .map_err(|error| format!("canonical leave bytes: {error}"))?;
+    verify_ed25519_strict_typed(&key, signature, &claim)
+        .map_err(|error| format!("leave signature for `{peer_id}`: {error}"))
+}
+
 /// Decode a gossip payload and authenticate every signed message before any
 /// of it can enter the worker's soft state. Unsigned, altered and
 /// wrong-key messages are refused here, not merely hidden in the UI.
+///
+/// Join/Leave mirror the Announce/Start precedent on this tree: unsigned
+/// messages are hard-rejected (the `Option` signature exists only so a
+/// legacy payload still decodes as plain JSON and fails here with a clear
+/// "unsigned" error, instead of an opaque missing-field error). The
+/// worker roster helpers re-verify independently, so only a verified
+/// Join/Leave can ever change the roster.
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_verified_topic_msg(bytes: &[u8]) -> Result<TopicMsg, String> {
     let message: TopicMsg = serde_json::from_slice(bytes)
@@ -301,7 +513,28 @@ fn decode_verified_topic_msg(bytes: &[u8]) -> Result<TopicMsg, String> {
     match &message {
         TopicMsg::Announce { game, signature } => verify_announcement(game, signature)?,
         TopicMsg::Start { game, signature } => verify_start(game, signature)?,
-        TopicMsg::Join { .. } | TopicMsg::Leave { .. } => {}
+        TopicMsg::Join {
+            game_id,
+            nickname,
+            peer_id,
+            signature,
+        } => {
+            let signature = signature
+                .as_ref()
+                .ok_or_else(|| "unsigned join (legacy) refused".to_owned())?;
+            verify_join(game_id, nickname, peer_id, signature)?;
+        }
+        TopicMsg::Leave {
+            game_id,
+            nickname,
+            peer_id,
+            signature,
+        } => {
+            let signature = signature
+                .as_ref()
+                .ok_or_else(|| "unsigned leave (legacy) refused".to_owned())?;
+            verify_leave(game_id, nickname, peer_id, signature)?;
+        }
     }
     Ok(message)
 }
@@ -558,12 +791,149 @@ mod native {
         neighbors == 0 || ticks_since_last_bootstrap >= REBOOTSTRAP_INTERVAL_TICKS
     }
 
+    /// Maximum distinct advertised games retained in the listings table.
+    ///
+    /// Hosts re-announce every `BROADCAST_INTERVAL` (2s) and an entry lives
+    /// for `SOFT_STATE_TTL` (60s), so one live host refreshes its entry
+    /// ~30 times per TTL window and a healthy swarm is bounded by the
+    /// rendezvous bootstrap fan-out (at most 64 candidate ids per round,
+    /// see `should_rebootstrap`). 256 entries is four times that fan-out:
+    /// far above any plausible count of simultaneously advertised games,
+    /// while capping the table — and the whole-table clone+sort snapshot
+    /// sent on every dirty tick — at 256 gossip payloads instead of
+    /// letting a flood of distinct signers grow it without bound. Each
+    /// entry costs one gossip payload, so the table's memory is bounded
+    /// by the cap times the maximum gossip payload size.
+    pub(crate) const MAX_LISTINGS: usize = 256;
+
+    /// Insert or refresh a listing, evicting to keep the table at
+    /// [`MAX_LISTINGS`] entries. Refreshing an existing id never evicts.
+    /// Eviction is deterministic and independent of `HashMap` iteration
+    /// order: expired entries (age ≥ `SOFT_STATE_TTL` at `now`) go first,
+    /// oldest-seen first; otherwise the oldest-seen entry goes. Ties on
+    /// seen-at break toward the lexicographically smallest game id. A
+    /// linear scan is fine at this cap and keeps the policy auditable.
+    pub(crate) fn insert_listing(
+        listings: &mut HashMap<String, (GameListing, Instant)>,
+        game: GameListing,
+        now: Instant,
+    ) {
+        let id = game.id.clone();
+        if listings.contains_key(&id) {
+            listings.insert(id, (game, now));
+            return;
+        }
+        while listings.len() >= MAX_LISTINGS {
+            let expired_victim = listings
+                .iter()
+                .filter(|(_, (_, seen))| now.saturating_duration_since(*seen) >= SOFT_STATE_TTL)
+                .min_by(|a, b| a.1.1.cmp(&b.1.1).then_with(|| a.0.cmp(b.0)))
+                .map(|(existing_id, _)| existing_id.clone());
+            let victim = expired_victim.or_else(|| {
+                listings
+                    .iter()
+                    .min_by(|a, b| a.1.1.cmp(&b.1.1).then_with(|| a.0.cmp(b.0)))
+                    .map(|(existing_id, _)| existing_id.clone())
+            });
+            match victim {
+                Some(victim_id) => {
+                    listings.remove(&victim_id);
+                }
+                None => break,
+            }
+        }
+        listings.insert(id, (game, now));
+    }
+
+    /// Drop joiners whose last verified Join is older than the soft-state
+    /// TTL, so a departed joiner cannot be baked into the Start roster.
+    pub(crate) fn prune_expired_joiners(joiners: &mut HashMap<String, Instant>, now: Instant) {
+        joiners.retain(|_, seen| now.saturating_duration_since(*seen) < SOFT_STATE_TTL);
+    }
+
+    /// The authoritative player count a host may bake into Start from its
+    /// verified joiner roster: host plus joiners, must land in
+    /// `1..=MAX_MULTIPLAYER_PLAYERS`. Anything else is an inconsistent
+    /// roster (a bug, or state a future change smuggled in) and is refused
+    /// rather than clamped into a session nobody agreed to.
+    pub(crate) fn host_expected_players(joiner_count: usize) -> Result<u32, String> {
+        let joiners = u32::try_from(joiner_count).map_err(|_| {
+            format!(
+                "verified joiner count {joiner_count} exceeds the maximum player count {}",
+                crate::multiplayer::MAX_MULTIPLAYER_PLAYERS
+            )
+        })?;
+        let expected = joiners.checked_add(1).ok_or_else(|| {
+            format!("verified joiner count {joiner_count} overflows the host player count")
+        })?;
+        if !(1..=crate::multiplayer::MAX_MULTIPLAYER_PLAYERS).contains(&expected) {
+            return Err(format!(
+                "host roster of 1 + {joiner_count} verified joiners = {expected} players is outside 1..={}",
+                crate::multiplayer::MAX_MULTIPLAYER_PLAYERS
+            ));
+        }
+        Ok(expected)
+    }
+
+    /// Apply a Join to the host roster only if it verifies. `Ok(true)` =
+    /// roster changed, `Ok(false)` = verified but not applicable (other
+    /// game, own peer, lobby full), `Err` = refused (unsigned or a
+    /// signature that does not verify under the claimed peer_id). The
+    /// roster key is the verified peer_id itself — never the nickname,
+    /// never a caller-claimed string standing in for an identity.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_verified_join(
+        joiners: &mut HashMap<String, Instant>,
+        local_peer_id: &str,
+        hosted_game_id: &str,
+        game_id: &str,
+        nickname: &str,
+        peer_id: &str,
+        signature: Option<&Signature64>,
+        now: Instant,
+    ) -> Result<bool, String> {
+        let signature = signature.ok_or_else(|| {
+            "unsigned join (legacy) refused: only a verified join may take a seat".to_owned()
+        })?;
+        verify_join(game_id, nickname, peer_id, signature)?;
+        if hosted_game_id != game_id || peer_id == local_peer_id {
+            return Ok(false);
+        }
+        let max_joiners = (crate::multiplayer::MAX_MULTIPLAYER_PLAYERS as usize).saturating_sub(1);
+        if !joiners.contains_key(peer_id) && joiners.len() >= max_joiners {
+            return Ok(false);
+        }
+        joiners.insert(peer_id.to_owned(), now);
+        Ok(true)
+    }
+
+    /// Apply a Leave to the host roster only if it verifies under the
+    /// claimed peer_id; see [`apply_verified_join`] for the contract.
+    /// Only the holder of the peer's ephemeral key can vacate its seat.
+    pub(crate) fn apply_verified_leave(
+        joiners: &mut HashMap<String, Instant>,
+        hosted_game_id: &str,
+        game_id: &str,
+        nickname: &str,
+        peer_id: &str,
+        signature: Option<&Signature64>,
+    ) -> Result<bool, String> {
+        let signature = signature.ok_or_else(|| {
+            "unsigned leave (legacy) refused: only a verified leave may vacate a seat".to_owned()
+        })?;
+        verify_leave(game_id, nickname, peer_id, signature)?;
+        if hosted_game_id != game_id {
+            return Ok(false);
+        }
+        Ok(joiners.remove(peer_id).is_some())
+    }
+
     /// The local player's current involvement.
     enum Role {
         Browsing,
         Hosting {
             game: GameListing,
-            /// Joiner nickname → last time their Join signal was seen.
+            /// Verified joiner peer_id → last time their signed Join was seen.
             joiners: HashMap<String, Instant>,
             /// Start is held briefly so a Join datagram already in flight is
             /// included in the authoritative player count.
@@ -579,6 +949,11 @@ mod native {
     struct Worker {
         nickname: String,
         local_peer_id: String,
+        /// Secret half of the ephemeral gossip endpoint key named by
+        /// `local_peer_id`; signs every Join/Leave this worker sends.
+        /// (`from_bytes(to_bytes())` copies the endpoint's key — the
+        /// endpoint itself stays owned by `run_worker` for shutdown.)
+        local_secret_key: iroh::SecretKey,
         role: Role,
         /// Live listings by game id, with the last refresh time.
         listings: HashMap<String, (GameListing, Instant)>,
@@ -613,6 +988,10 @@ mod native {
 
         let local_id = endpoint.secret_key().public();
         let local_peer_id = local_id.to_string();
+        // The ephemeral endpoint key *is* the Join/Leave signing identity:
+        // its public half is `local_peer_id`, exactly what peers verify
+        // the signature against.
+        let local_secret_key = iroh::SecretKey::from_bytes(&endpoint.secret_key().to_bytes());
         let rendezvous = match TopicRendezvous::new(TOPIC, *local_id.as_bytes()) {
             Ok(rendezvous) => rendezvous,
             Err(e) => {
@@ -666,6 +1045,7 @@ mod native {
         let mut worker = Worker {
             nickname,
             local_peer_id,
+            local_secret_key,
             role: Role::Browsing,
             listings: HashMap::new(),
             neighbors: 0,
@@ -717,13 +1097,17 @@ mod native {
         // Tell the swarm we're gone before dropping the endpoint so
         // the soft state clears faster than the TTL.
         if let Role::Joined { game_id } = &worker.role {
-            worker
-                .broadcast(&TopicMsg::Leave {
-                    game_id: game_id.clone(),
-                    nickname: worker.nickname.clone(),
-                    peer_id: worker.local_peer_id.clone(),
-                })
-                .await;
+            match signed_leave(
+                game_id,
+                &worker.nickname,
+                &worker.local_peer_id,
+                &worker.local_secret_key,
+            ) {
+                Ok(message) => worker.broadcast(&message).await,
+                Err(error) => {
+                    tracing::error!("sign matchmaking leave on shutdown: {error}");
+                }
+            }
         }
         let _ = router.shutdown().await;
         endpoint.close().await;
@@ -765,6 +1149,40 @@ mod native {
             }
         }
 
+        /// Sign and broadcast a Join with the ephemeral gossip key. A key
+        /// that cannot sign is reported instead of silently emitting an
+        /// unsigned Join no host will count.
+        async fn broadcast_join(&self, game_id: &str) {
+            match signed_join(
+                game_id,
+                &self.nickname,
+                &self.local_peer_id,
+                &self.local_secret_key,
+            ) {
+                Ok(message) => self.broadcast(&message).await,
+                Err(error) => {
+                    tracing::error!("sign matchmaking join: {error}");
+                    let _ = self.events.send(MatchmakingEvent::Error(error));
+                }
+            }
+        }
+
+        /// Sign and broadcast a Leave; see [`Self::broadcast_join`].
+        async fn broadcast_leave(&self, game_id: &str) {
+            match signed_leave(
+                game_id,
+                &self.nickname,
+                &self.local_peer_id,
+                &self.local_secret_key,
+            ) {
+                Ok(message) => self.broadcast(&message).await,
+                Err(error) => {
+                    tracing::error!("sign matchmaking leave: {error}");
+                    let _ = self.events.send(MatchmakingEvent::Error(error));
+                }
+            }
+        }
+
         async fn handle_gossip_event(&mut self, event: iroh_gossip::api::Event) {
             use iroh_gossip::api::Event;
             match event {
@@ -800,8 +1218,7 @@ mod native {
                     if !listing_is_launchable(&game) {
                         return;
                     }
-                    self.listings
-                        .insert(game.id.clone(), (game.clone(), Instant::now()));
+                    insert_listing(&mut self.listings, game.clone(), Instant::now());
                     self.listings_dirty = true;
                     match &self.role {
                         Role::Joined { game_id } if *game_id == game.id => {
@@ -823,38 +1240,68 @@ mod native {
                     game_id,
                     nickname,
                     peer_id,
+                    signature,
                 } => {
-                    let joiner_id = if peer_id.is_empty() {
-                        nickname
-                    } else {
-                        peer_id.clone()
-                    };
-                    if let Role::Hosting { game, joiners, .. } = &mut self.role
-                        && game.id == game_id
-                        && peer_id != self.local_peer_id
-                        && (joiners.contains_key(&joiner_id) || joiners.len() < 4)
-                    {
-                        joiners.insert(joiner_id, Instant::now());
-                        game.players = 1 + joiners.len() as u32;
-                        let _ = self
-                            .events
-                            .send(MatchmakingEvent::GameUpdated(game.clone()));
+                    // The gossip sender is not trusted as an identity:
+                    // only a Join whose signature verifies under the
+                    // claimed peer_id may touch the roster (the verified
+                    // decode path already refused forgeries; re-verifying
+                    // here keeps the roster safe for any caller). The
+                    // nickname is display data inside the signed claim,
+                    // never a roster key.
+                    if let Role::Hosting { game, joiners, .. } = &mut self.role {
+                        let hosted_game_id = game.id.clone();
+                        let local_peer_id = self.local_peer_id.clone();
+                        match apply_verified_join(
+                            joiners,
+                            &local_peer_id,
+                            &hosted_game_id,
+                            &game_id,
+                            &nickname,
+                            &peer_id,
+                            signature.as_ref(),
+                            Instant::now(),
+                        ) {
+                            Ok(true) => {
+                                game.players = 1 + joiners.len() as u32;
+                                let _ = self
+                                    .events
+                                    .send(MatchmakingEvent::GameUpdated(game.clone()));
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::warn!(
+                                    "rejected unverified matchmaking join for `{game_id}`: \
+                                     {error}"
+                                );
+                            }
+                        }
                     }
                 }
                 TopicMsg::Leave {
                     game_id,
                     nickname,
                     peer_id,
+                    signature,
                 } => {
-                    let joiner_id = if peer_id.is_empty() {
-                        nickname
-                    } else {
-                        peer_id
-                    };
-                    if let Role::Hosting { game, joiners, .. } = &mut self.role
-                        && game.id == game_id
-                    {
-                        joiners.remove(&joiner_id);
+                    if let Role::Hosting { game, joiners, .. } = &mut self.role {
+                        let hosted_game_id = game.id.clone();
+                        match apply_verified_leave(
+                            joiners,
+                            &hosted_game_id,
+                            &game_id,
+                            &nickname,
+                            &peer_id,
+                            signature.as_ref(),
+                        ) {
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::warn!(
+                                    "rejected unverified matchmaking leave for `{game_id}`: \
+                                     {error}"
+                                );
+                            }
+                        }
                     }
                 }
                 TopicMsg::Start { game, signature: _ } => {
@@ -925,23 +1372,14 @@ mod native {
                     self.role = Role::Joined {
                         game_id: game_id.clone(),
                     };
-                    self.broadcast(&TopicMsg::Join {
-                        game_id,
-                        nickname: self.nickname.clone(),
-                        peer_id: self.local_peer_id.clone(),
-                    })
-                    .await;
+                    self.broadcast_join(&game_id).await;
                     self.last_broadcast = Instant::now();
                     let _ = self.events.send(MatchmakingEvent::Joined(joined));
                 }
                 Command::Leave => {
                     if let Role::Joined { game_id } = &self.role {
-                        self.broadcast(&TopicMsg::Leave {
-                            game_id: game_id.clone(),
-                            nickname: self.nickname.clone(),
-                            peer_id: self.local_peer_id.clone(),
-                        })
-                        .await;
+                        let game_id = game_id.clone();
+                        self.broadcast_leave(&game_id).await;
                     }
                     // A host backing out simply stops announcing; the
                     // listing expires from every browser via the TTL.
@@ -979,6 +1417,24 @@ mod native {
                             return true;
                         };
                         *start_requested = None;
+                        // Roster safety net, independent of how the
+                        // joiners map was populated: drop ghosts whose
+                        // verified Join is past the TTL, then refuse to
+                        // bake a count outside 1..=max into the
+                        // authoritative Start instead of clamping it
+                        // into a session peers never agreed to.
+                        prune_expired_joiners(joiners, Instant::now());
+                        let expected_players = match host_expected_players(joiners.len()) {
+                            Ok(expected) => expected,
+                            Err(error) => {
+                                tracing::warn!(
+                                    "refusing to start matchmaking game with an \
+                                     inconsistent verified roster: {error}"
+                                );
+                                let _ = self.events.send(MatchmakingEvent::Error(error));
+                                return true;
+                            }
+                        };
                         let start_at_epoch_ms = match try_current_epoch_ms()
                             .map_err(crate::multiplayer::MultiplayerError::from)
                             .and_then(checked_start_epoch_ms)
@@ -992,7 +1448,7 @@ mod native {
                             }
                         };
                         let coop = robin_engine::coop::CoopRules {
-                            players: (1 + joiners.len()) as u8,
+                            players: expected_players as u8,
                             ..game.coop
                         };
                         if let Err(error) = coop.validate() {
@@ -1002,7 +1458,7 @@ mod native {
                         game.coop = coop;
                         game.state = "started".to_string();
                         game.start_at_epoch_ms = Some(start_at_epoch_ms);
-                        game.players = 1 + joiners.len() as u32;
+                        game.players = expected_players;
                         let joined = joined_from_listing(game, game.players);
                         *started = Some(joined.clone());
                         (joined, game.clone())
@@ -1055,7 +1511,7 @@ mod native {
                         start_requested: _,
                         started,
                     } => {
-                        joiners.retain(|_, seen| now.duration_since(*seen) < SOFT_STATE_TTL);
+                        prune_expired_joiners(joiners, now);
                         let players = 1 + joiners.len() as u32;
                         if players != game.players {
                             game.players = players;
@@ -1080,11 +1536,18 @@ mod native {
                         }
                     }
                     Role::Joined { game_id } => {
-                        outgoing.push(TopicMsg::Join {
-                            game_id: game_id.clone(),
-                            nickname: self.nickname.clone(),
-                            peer_id: self.local_peer_id.clone(),
-                        });
+                        match signed_join(
+                            game_id,
+                            &self.nickname,
+                            &self.local_peer_id,
+                            &self.local_secret_key,
+                        ) {
+                            Ok(message) => outgoing.push(message),
+                            Err(error) => {
+                                tracing::error!("sign matchmaking join: {error}");
+                                let _ = self.events.send(MatchmakingEvent::Error(error));
+                            }
+                        }
                     }
                 }
                 for msg in &outgoing {
@@ -1181,6 +1644,7 @@ mod tests {
             game_id: "host".into(),
             nickname: "Player".into(),
             peer_id: "peer".into(),
+            signature: None,
         };
         let first = encode_topic_broadcast(&message).unwrap();
         let second = encode_topic_broadcast(&message).unwrap();
@@ -1233,6 +1697,7 @@ mod tests {
             game_id: "host".into(),
             nickname: "Player".into(),
             peer_id: "peer".into(),
+            signature: None,
         };
         for fresh in [false, true] {
             let mut peers = [
@@ -1482,6 +1947,373 @@ mod tests {
             verified_decode(&bytes).is_err(),
             "a start signal redirecting a joined game was accepted"
         );
+    }
+
+    fn distinct_signing_key(index: usize) -> iroh::SecretKey {
+        let mut seed = [0xA5u8; 32];
+        seed[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        iroh::SecretKey::from_bytes(&seed)
+    }
+
+    #[test]
+    fn forged_join_with_victim_peer_id_does_not_increment_roster() {
+        use super::native::apply_verified_join;
+        use std::collections::HashMap;
+        use std::time::Instant;
+
+        let host = signing_key(0x11);
+        let victim = signing_key(0x22);
+        let attacker = signing_key(0x33);
+        let hosted_game_id = "game".to_string();
+        let local_peer_id = host.public().to_string();
+        let victim_peer_id = victim.public().to_string();
+        let now = Instant::now();
+        let mut joiners: HashMap<String, Instant> = HashMap::new();
+
+        // The victim's own signed Join takes a seat.
+        let victim_signature =
+            super::sign_join_with("game", "Victim", &victim_peer_id, &victim).expect("sign join");
+        assert!(
+            apply_verified_join(
+                &mut joiners,
+                &local_peer_id,
+                &hosted_game_id,
+                "game",
+                "Victim",
+                &victim_peer_id,
+                Some(&victim_signature),
+                now,
+            )
+            .expect("honest join applies")
+        );
+        assert_eq!(joiners.len(), 1);
+
+        // The attacker signs with its own key but claims the victim's
+        // peer_id: verification against the claimed key must fail and the
+        // roster must not change.
+        let forged_signature = super::sign_join_with("game", "Victim", &victim_peer_id, &attacker)
+            .expect("sign forged join");
+        assert!(
+            apply_verified_join(
+                &mut joiners,
+                &local_peer_id,
+                &hosted_game_id,
+                "game",
+                "Victim",
+                &victim_peer_id,
+                Some(&forged_signature),
+                now,
+            )
+            .is_err(),
+            "forged join claiming the victim peer_id was accepted"
+        );
+        assert_eq!(joiners.len(), 1);
+        assert!(joiners.contains_key(&victim_peer_id));
+
+        // The verified gossip decode path refuses the forged broadcast too.
+        let forged = TopicMsg::Join {
+            game_id: "game".into(),
+            nickname: "Victim".into(),
+            peer_id: victim_peer_id.clone(),
+            signature: Some(forged_signature),
+        };
+        let bytes = encode_topic_broadcast(&forged).expect("encode");
+        assert!(
+            verified_decode(&bytes).is_err(),
+            "forged join broadcast passed verified decode"
+        );
+    }
+
+    #[test]
+    fn forged_leave_with_victim_peer_id_does_not_decrement() {
+        use super::native::{apply_verified_join, apply_verified_leave};
+        use std::collections::HashMap;
+        use std::time::Instant;
+
+        let host = signing_key(0x11);
+        let victim = signing_key(0x22);
+        let attacker = signing_key(0x33);
+        let hosted_game_id = "game".to_string();
+        let local_peer_id = host.public().to_string();
+        let victim_peer_id = victim.public().to_string();
+        let now = Instant::now();
+        let mut joiners: HashMap<String, Instant> = HashMap::new();
+
+        let join_signature =
+            super::sign_join_with("game", "Victim", &victim_peer_id, &victim).expect("sign join");
+        assert!(
+            apply_verified_join(
+                &mut joiners,
+                &local_peer_id,
+                &hosted_game_id,
+                "game",
+                "Victim",
+                &victim_peer_id,
+                Some(&join_signature),
+                now,
+            )
+            .expect("honest join applies")
+        );
+        assert_eq!(joiners.len(), 1);
+
+        // The attacker signs a Leave with its own key while claiming the
+        // victim's peer_id; the victim must remain on the roster.
+        let forged_signature = super::sign_leave_with("game", "Victim", &victim_peer_id, &attacker)
+            .expect("sign forged leave");
+        assert!(
+            apply_verified_leave(
+                &mut joiners,
+                &hosted_game_id,
+                "game",
+                "Victim",
+                &victim_peer_id,
+                Some(&forged_signature),
+            )
+            .is_err(),
+            "forged leave claiming the victim peer_id was accepted"
+        );
+        assert_eq!(joiners.len(), 1);
+        assert!(joiners.contains_key(&victim_peer_id));
+
+        // The victim's own signed Leave removes exactly that seat.
+        let leave_signature =
+            super::sign_leave_with("game", "Victim", &victim_peer_id, &victim).expect("sign leave");
+        assert!(
+            apply_verified_leave(
+                &mut joiners,
+                &hosted_game_id,
+                "game",
+                "Victim",
+                &victim_peer_id,
+                Some(&leave_signature),
+            )
+            .expect("honest leave applies")
+        );
+        assert!(joiners.is_empty());
+    }
+
+    #[test]
+    fn signed_join_leave_roundtrip_verifies() {
+        let joiner = signing_key(0x44);
+        let peer_id = joiner.public().to_string();
+        let join_signature =
+            super::sign_join_with("game", "Player", &peer_id, &joiner).expect("sign join");
+        let leave_signature =
+            super::sign_leave_with("game", "Player", &peer_id, &joiner).expect("sign leave");
+
+        let join = TopicMsg::Join {
+            game_id: "game".into(),
+            nickname: "Player".into(),
+            peer_id: peer_id.clone(),
+            signature: Some(join_signature),
+        };
+        let bytes = encode_topic_broadcast(&join).expect("encode");
+        match verified_decode(&bytes).expect("honest signed join passes verification") {
+            TopicMsg::Join { signature, .. } => {
+                assert_eq!(signature, Some(join_signature));
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+        assert!(
+            super::verify_join("game", "Player", &peer_id, &join_signature).is_ok(),
+            "honest join signature did not verify"
+        );
+
+        let leave = TopicMsg::Leave {
+            game_id: "game".into(),
+            nickname: "Player".into(),
+            peer_id: peer_id.clone(),
+            signature: Some(leave_signature),
+        };
+        let bytes = encode_topic_broadcast(&leave).expect("encode");
+        assert!(
+            verified_decode(&bytes).is_ok(),
+            "honest signed leave was rejected"
+        );
+
+        // Altering a signed field, or reusing the Join signature in the
+        // Leave domain, must fail.
+        assert!(
+            super::verify_join("game", "Mallory", &peer_id, &join_signature).is_err(),
+            "join signature verified for a different nickname"
+        );
+        assert!(
+            super::verify_leave("game", "Player", &peer_id, &join_signature).is_err(),
+            "join signature verified in the leave domain"
+        );
+    }
+
+    #[test]
+    fn legacy_unsigned_join_does_not_count() {
+        use super::native::{apply_verified_join, apply_verified_leave};
+        use std::collections::HashMap;
+        use std::time::Instant;
+
+        let victim = signing_key(0x22);
+        let victim_peer_id = victim.public().to_string();
+        let now = Instant::now();
+        let mut joiners: HashMap<String, Instant> = HashMap::from([(victim_peer_id.clone(), now)]);
+
+        // A pre-signing peer's payload omits the signature field entirely
+        // (skip_serializing_if) and still decodes as plain JSON — the
+        // legacy wire shape is preserved at the serde layer.
+        let legacy_join = TopicMsg::Join {
+            game_id: "game".into(),
+            nickname: "Victim".into(),
+            peer_id: victim_peer_id.clone(),
+            signature: None,
+        };
+        let legacy_bytes = serde_json::to_vec(&legacy_join).expect("encode legacy");
+        let decoded: TopicMsg =
+            serde_json::from_slice(&legacy_bytes).expect("legacy join still decodes as JSON");
+        assert!(matches!(
+            decoded,
+            TopicMsg::Join {
+                signature: None,
+                ..
+            }
+        ));
+
+        // Compat stance (mirrors unsigned Announce/Start on this tree):
+        // the verified decode path hard-rejects unsigned messages, and
+        // the roster helpers refuse them independently — a legacy
+        // unsigned Join can never take a seat.
+        assert!(
+            verified_decode(&legacy_bytes).is_err(),
+            "unsigned legacy join passed verified decode"
+        );
+        assert!(
+            apply_verified_join(
+                &mut joiners,
+                "host-peer",
+                "game",
+                "game",
+                "Victim",
+                &victim_peer_id,
+                None,
+                now,
+            )
+            .is_err(),
+            "unsigned legacy join affected the roster"
+        );
+        assert_eq!(joiners.len(), 1);
+
+        assert!(
+            apply_verified_leave(
+                &mut joiners,
+                "game",
+                "game",
+                "Victim",
+                &victim_peer_id,
+                None
+            )
+            .is_err(),
+            "unsigned legacy leave affected the roster"
+        );
+        assert_eq!(joiners.len(), 1);
+        assert!(joiners.contains_key(&victim_peer_id));
+    }
+
+    #[test]
+    fn listings_table_stays_at_cap_under_flood() {
+        use super::native::{MAX_LISTINGS, insert_listing};
+        use std::collections::HashMap;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        // cap+1 distinct, validly-signed listings: the table must stay
+        // at the cap and evict the oldest-seen entry.
+        let mut listings: HashMap<String, (GameListing, Instant)> = HashMap::new();
+        let base = Instant::now();
+        let mut ids = Vec::new();
+        for index in 0..=MAX_LISTINGS {
+            let key = distinct_signing_key(index);
+            let game = listing_advertising(&key);
+            ids.push(game.id.clone());
+            let bytes = encode_topic_broadcast(&TopicMsg::Announce {
+                game: game.clone(),
+                signature: sign_listing(&game, &key),
+            })
+            .expect("encode announcement");
+            match verified_decode(&bytes).expect("honest announcement verifies") {
+                TopicMsg::Announce { game, .. } => {
+                    insert_listing(
+                        &mut listings,
+                        game,
+                        base + Duration::from_millis(index as u64),
+                    );
+                }
+                other => panic!("wrong variant {other:?}"),
+            }
+        }
+        assert_eq!(
+            listings.len(),
+            MAX_LISTINGS,
+            "listings table grew past its cap under flood"
+        );
+        assert!(
+            !listings.contains_key(&ids[0]),
+            "oldest listing was not the eviction victim"
+        );
+        assert!(listings.contains_key(&ids[1]));
+        assert!(listings.contains_key(ids.last().expect("last id")));
+
+        // Expired entries are evicted before fresh ones, even when the
+        // expired entry is not the insertion being refreshed.
+        let mut listings: HashMap<String, (GameListing, Instant)> = HashMap::new();
+        let mut ids = Vec::new();
+        for index in 0..MAX_LISTINGS {
+            let key = distinct_signing_key(1_000 + index);
+            let game = listing_advertising(&key);
+            ids.push(game.id.clone());
+            let seen_at = if index == 0 {
+                base
+            } else {
+                base + Duration::from_secs(50)
+            };
+            insert_listing(&mut listings, game, seen_at);
+        }
+        assert_eq!(listings.len(), MAX_LISTINGS);
+        let fresh_key = distinct_signing_key(2_000);
+        let fresh = listing_advertising(&fresh_key);
+        let fresh_id = fresh.id.clone();
+        insert_listing(&mut listings, fresh, base + Duration::from_secs(61));
+        assert_eq!(listings.len(), MAX_LISTINGS);
+        assert!(
+            !listings.contains_key(&ids[0]),
+            "expired listing was evicted after a fresh one"
+        );
+        assert!(listings.contains_key(&ids[1]));
+        assert!(listings.contains_key(&fresh_id));
+    }
+
+    #[test]
+    fn expired_joiners_do_not_count_at_start() {
+        use super::native::{host_expected_players, prune_expired_joiners};
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        let base = Instant::now();
+        let mut joiners: HashMap<String, Instant> = HashMap::from([
+            ("stale-peer".to_string(), base),
+            ("fresh-peer".to_string(), base + Duration::from_secs(50)),
+        ]);
+        prune_expired_joiners(&mut joiners, base + Duration::from_secs(61));
+        assert_eq!(joiners.len(), 1, "stale joiner survived the start prune");
+        assert!(joiners.contains_key("fresh-peer"));
+        assert_eq!(
+            host_expected_players(joiners.len()).expect("roster in range"),
+            2,
+            "host plus the one fresh verified joiner"
+        );
+
+        assert_eq!(host_expected_players(0).expect("solo host"), 1);
+        assert_eq!(host_expected_players(4).expect("full lobby"), 5);
+        assert!(
+            host_expected_players(5).is_err(),
+            "host baked a roster above five players"
+        );
+        assert!(host_expected_players(100).is_err());
     }
 
     #[test]
