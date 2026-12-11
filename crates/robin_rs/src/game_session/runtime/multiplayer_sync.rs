@@ -18,6 +18,21 @@ use serde::Serialize;
 /// one ready-barrier extension, so a healthy but slow peer is never cut off.
 pub(in crate::game_session) const ADMISSION_BUDGET_MS: u64 = 180_000;
 
+/// How far ahead of this peer's epoch clock a `BeginSim` start may lie and
+/// still be admitted. The honest mint is 500 ms after the barrier commits
+/// (100 ms for a seat connection's recomputed begin), so 30 s is sixty times
+/// the honest lead: it absorbs clock disagreement far beyond ordinary NTP
+/// error while staying a quarter of the host's 120 s ready budget and a
+/// sixth of the 180 s admission watchdog. Beyond it, the stored gate would
+/// freeze every client until that watchdog kills the session, so admission
+/// refuses loudly instead. Refusal, never clamping: rewriting the epoch
+/// locally would make peers open the gate on different frames.
+///
+/// Past epochs are deliberately not refused. They cannot freeze anyone —
+/// the gate opens on the first poll at or after receipt — and cached-begin
+/// replay legitimately carries the original (past) epoch.
+pub(in crate::game_session) const BEGIN_SIM_START_SKEW_WINDOW_MS: u64 = 30_000;
+
 #[derive(Debug, Serialize)]
 pub(in crate::game_session) struct MultiplayerSync {
     pub(super) admission: MultiplayerAdmission,
@@ -83,6 +98,39 @@ impl MultiplayerSync {
         self.last_rollback = Some(rollback);
     }
 
+    /// Refuse a `BeginSim` whose start epoch lies beyond
+    /// [`BEGIN_SIM_START_SKEW_WINDOW_MS`] ahead of `now_epoch_ms`. Called at
+    /// admission receipt (before the barrier is stored) and again from
+    /// [`Self::admission_paused`] as a backstop for a stored gate, so a
+    /// far-future start fails in the same drain instead of after the
+    /// 180 s watchdog. The error reuses the admission-ordering shape with
+    /// the barrier as the offending event.
+    pub(in crate::game_session) fn checked_begin_sim_start(
+        &self,
+        frame: u32,
+        start_epoch_ms: u64,
+        now_epoch_ms: u64,
+    ) -> Result<(), MultiplayerSessionError> {
+        if start_epoch_ms <= now_epoch_ms.saturating_add(BEGIN_SIM_START_SKEW_WINDOW_MS) {
+            return Ok(());
+        }
+        tracing::warn!(
+            frame,
+            start_epoch_ms,
+            now_epoch_ms,
+            window_ms = BEGIN_SIM_START_SKEW_WINDOW_MS,
+            "multiplayer: refused BeginSim with start epoch beyond skew window"
+        );
+        Err(SessionProtocolFailure::AdmissionOrdering {
+            state: self.admission,
+            event: MultiplayerAdmissionEvent::BeginSim {
+                frame,
+                start_epoch_ms,
+            },
+        }
+        .into())
+    }
+
     /// Advance the wall-clock release gate and report whether simulation must
     /// remain held for multiplayer admission.
     ///
@@ -94,6 +142,13 @@ impl MultiplayerSync {
         now_epoch_ms: u64,
         now_uptime_ms: u32,
     ) -> Result<bool, MultiplayerSessionError> {
+        if let MultiplayerAdmission::WaitingForStart {
+            frame,
+            start_epoch_ms,
+        } = self.admission
+        {
+            self.checked_begin_sim_start(frame, start_epoch_ms, now_epoch_ms)?;
+        }
         if let MultiplayerAdmission::WaitingForStart {
             frame,
             start_epoch_ms,
@@ -149,11 +204,17 @@ impl MultiplayerSync {
         local_frame: u32,
     ) {
         let now_ms = crate::window::process_uptime_ms();
-        if !self.timing.accept_schedule(frame, delay_ms, now_ms) {
+        if !self
+            .timing
+            .accept_schedule(frame, delay_ms, now_ms, local_frame)
+        {
+            // Window rejections are warned at the timing choke point; this
+            // trace covers every ignored sample without misnaming it stale.
             tracing::trace!(
                 clock_frame = frame,
                 current_sample_frame = self.timing.schedule_frame(),
-                "multiplayer: ignored stale host frame schedule"
+                local_frame,
+                "multiplayer: ignored host frame schedule"
             );
             return;
         }
@@ -301,6 +362,101 @@ mod tests {
             error.to_string().contains("peer waiting for BeginSim"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn beginsim_epoch_far_future_refused_at_admission() {
+        let now = 1_000_000_000_000u64;
+        let year_ms = 365 * 24 * 60 * 60 * 1_000u64;
+        // Stored raw, a start a year ahead freezes the peer in
+        // WaitingForStart until the 180 s watchdog kills the session.
+        let mut sync = MultiplayerSync::new(true, false);
+        sync.admission = MultiplayerAdmission::WaitingForStart {
+            frame: 10,
+            start_epoch_ms: now + year_ms,
+        };
+        let error = sync
+            .admission_paused(now, 0)
+            .expect_err("a start a year in the future must be refused immediately");
+        assert!(
+            matches!(
+                error,
+                MultiplayerSessionError::Protocol(SessionProtocolFailure::AdmissionOrdering { .. })
+            ),
+            "refused as {error:?}"
+        );
+
+        // At receipt the same start is refused before it is stored, naming
+        // the waiting phase, and admission does not advance.
+        for (start, admitted, label) in [
+            (now + 100, true, "honest +100 ms start"),
+            (now + 10_000, true, "moderate 10 s clock skew"),
+            (
+                now + BEGIN_SIM_START_SKEW_WINDOW_MS,
+                true,
+                "exactly at the skew window edge",
+            ),
+            (now - 10_000, true, "moderate skew into the past"),
+            (now + year_ms, false, "a year ahead"),
+            (
+                now + BEGIN_SIM_START_SKEW_WINDOW_MS + 1,
+                false,
+                "one millisecond beyond the window",
+            ),
+        ] {
+            let mut sync = MultiplayerSync::new(true, false);
+            sync.admission = MultiplayerAdmission::PeerWaitingForBegin { snapshot_frame: 10 };
+            let checked = sync.checked_begin_sim_start(10, start, now);
+            if admitted {
+                assert!(checked.is_ok(), "{label} must be admitted: {checked:?}");
+                sync.admission
+                    .apply(MultiplayerAdmissionEvent::BeginSim {
+                        frame: 10,
+                        start_epoch_ms: start,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    sync.admission,
+                    MultiplayerAdmission::WaitingForStart {
+                        frame: 10,
+                        start_epoch_ms: start,
+                    },
+                    "{label} must be stored as the gate"
+                );
+            } else {
+                let error = checked.expect_err(&format!("{label} must be refused at admission"));
+                assert!(
+                    matches!(
+                        error,
+                        MultiplayerSessionError::Protocol(
+                            SessionProtocolFailure::AdmissionOrdering { .. }
+                        )
+                    ),
+                    "{label} refused as {error:?}"
+                );
+                assert_eq!(
+                    sync.admission,
+                    MultiplayerAdmission::PeerWaitingForBegin { snapshot_frame: 10 },
+                    "{label} must not be stored"
+                );
+            }
+        }
+
+        // An honest start still opens its gate at the stored epoch, and a
+        // moderately past start opens on the first poll.
+        let mut sync = MultiplayerSync::new(true, false);
+        sync.admission = MultiplayerAdmission::WaitingForStart {
+            frame: 10,
+            start_epoch_ms: now + 100,
+        };
+        assert!(sync.admission_paused(now, 0).unwrap());
+        assert!(!sync.admission_paused(now + 100, 0).unwrap());
+        let mut sync = MultiplayerSync::new(true, false);
+        sync.admission = MultiplayerAdmission::WaitingForStart {
+            frame: 10,
+            start_epoch_ms: now - 10_000,
+        };
+        assert!(!sync.admission_paused(now, 0).unwrap());
     }
 
     /// A running session is never held, however long its uptime runs: the
