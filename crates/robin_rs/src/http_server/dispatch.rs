@@ -323,6 +323,21 @@ fn dispatch_command(
             if let Some(result) = command.mission_result() {
                 return end_mission(result, net, local_seat, frame_commands);
             }
+            // Same gate as the in-game console overlay: a sim-affecting
+            // cheat admitted here would advance only this seat's engine
+            // and desync every peer, so in multiplayer it is refused for
+            // every seat (host included) before any `advance_frame`
+            // admission. Presentation-only (`is_host_only`) commands are
+            // exempt by the shared classification and keep the local
+            // branch below; mission ends were diverted above.
+            if crate::console_overlay::multiplayer_console_command_refused(&command, net.is_some())
+            {
+                return Ok(ReplyBody::Json(frame_console_response_to_json(
+                    engine_api::FrameConsoleResponse::NotImplemented(
+                        crate::console_overlay::MULTIPLAYER_SIM_CONSOLE_REFUSAL.to_owned(),
+                    ),
+                )));
+            }
             if command.is_host_only() {
                 return Ok(ReplyBody::Json(frame_console_response_to_json(
                     engine_api::FrameConsoleResponse::NotImplemented(
@@ -514,4 +529,241 @@ pub(super) fn decode_load_replay(
         "paused": paused,
         "note": "pending — takes effect on next mission init (restart mission to apply)",
     })))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use robin_engine::console::ConsoleCommand;
+    use robin_engine::game_operation::{GameCode, MissionResult};
+    use robin_engine::multiplayer::NetOutbound;
+    use robin_engine::player_command::{PlayerCommand, PlayerId};
+
+    fn dispatch_console(
+        engine: &mut Engine,
+        assets: &LevelAssets,
+        command: &str,
+        net: Option<&crate::multiplayer::NetChannels>,
+        local_seat: Option<PlayerId>,
+    ) -> (Reply, FrameCommands, Vec<engine_api::ExternalAction>) {
+        let mut selected = None;
+        let mut frame_commands = FrameCommands::new();
+        let mut journal = Vec::new();
+        let reply = dispatch_command(
+            CommandRequest::Console(command.to_owned()),
+            engine,
+            assets,
+            &mut selected,
+            net,
+            local_seat,
+            &mut frame_commands,
+            &mut journal,
+        );
+        (reply, frame_commands, journal)
+    }
+
+    fn refused_document() -> serde_json::Value {
+        frame_console_response_to_json(engine_api::FrameConsoleResponse::NotImplemented(
+            crate::console_overlay::MULTIPLAYER_SIM_CONSOLE_REFUSAL.to_owned(),
+        ))
+    }
+
+    /// Mirror of the overlay gate: every multiplayer seat, host included,
+    /// is refused a sim-affecting cheat over HTTP — no `advance_frame`
+    /// admission, nothing journaled, engine untouched.
+    #[test]
+    fn http_console_sim_command_refused_in_multiplayer_without_admission() {
+        for seat in [PlayerId::HOST, PlayerId(1)] {
+            let (mut engine, assets) = robin_engine::test_support::fresh_engine_sized(640.0, 480.0);
+            let hash_before = robin_engine::replay::state_hash(&engine);
+            let (net, _incoming, _outgoing, _cursor, _snapshot) =
+                crate::multiplayer::NetChannels::new();
+            let (reply, frame_commands, journal) =
+                dispatch_console(&mut engine, &assets, "GOLDENEYE", Some(&net), Some(seat));
+            assert!(
+                matches!(reply, Ok(ReplyBody::Json(document)) if document == refused_document()),
+                "seat {seat:?}: the refusal keeps the console NotImplemented shape"
+            );
+            assert!(
+                journal.is_empty() && frame_commands.commands.is_empty(),
+                "seat {seat:?}: a refused cheat admits nothing"
+            );
+            assert_eq!(
+                robin_engine::replay::state_hash(&engine),
+                hash_before,
+                "seat {seat:?}: a refused cheat must not touch the local engine"
+            );
+            assert!(
+                !engine.mission().quit_won && !engine.mission().quit_lost,
+                "seat {seat:?}: a refused cheat must not end the mission locally"
+            );
+        }
+    }
+
+    /// Mission ends keep their routed behavior byte-identical: the host's
+    /// HTTP WIN is staged as the one authoritative `ForceMissionEnd` input
+    /// (not applied locally, not refused by the sim gate), and a peer's
+    /// copy keeps the existing host-only refusal.
+    #[test]
+    fn http_console_mission_end_keeps_routed_behavior_in_multiplayer() {
+        let (mut engine, assets) = robin_engine::test_support::fresh_engine_sized(640.0, 480.0);
+        let hash_before = robin_engine::replay::state_hash(&engine);
+        let (net, _incoming, outgoing, _cursor, _snapshot) = crate::multiplayer::NetChannels::new();
+        let (reply, frame_commands, journal) = dispatch_console(
+            &mut engine,
+            &assets,
+            "WIN",
+            Some(&net),
+            Some(PlayerId::HOST),
+        );
+        let Ok(ReplyBody::Json(document)) = reply else {
+            panic!("the host's console WIN keeps its admission document");
+        };
+        assert_eq!(document["ok"], true);
+        assert_eq!(document["result"], "won");
+        assert_eq!(document["operation"], GameCode::LevelInProgress.wire_name());
+        assert!(journal.is_empty() && frame_commands.commands.is_empty());
+        assert_eq!(
+            robin_engine::replay::state_hash(&engine),
+            hash_before,
+            "staging a mission end must not apply it locally"
+        );
+        assert!(
+            matches!(
+                outgoing.try_recv(),
+                Ok(NetOutbound::Input {
+                    command: PlayerCommand::ForceMissionEnd {
+                        result: MissionResult::Won
+                    },
+                    ..
+                })
+            ),
+            "the host stages one authoritative mission-end input"
+        );
+
+        let (mut engine, assets) = robin_engine::test_support::fresh_engine_sized(640.0, 480.0);
+        let (net, _incoming, _outgoing, _cursor, _snapshot) =
+            crate::multiplayer::NetChannels::new();
+        let (reply, frame_commands, journal) =
+            dispatch_console(&mut engine, &assets, "WIN", Some(&net), Some(PlayerId(1)));
+        assert!(
+            matches!(
+                reply,
+                Err(error)
+                    if error.kind == RpcErrorKind::UnavailableCapability
+                        && error.message
+                            == "only the multiplayer host can end the session's mission"
+            ),
+            "a peer's mission end keeps the existing host-only refusal"
+        );
+        assert!(journal.is_empty() && frame_commands.commands.is_empty());
+    }
+
+    /// Presentation-only commands (`is_host_only`) are exempt from the sim
+    /// gate and keep the existing HTTP answer byte-identical.
+    #[test]
+    fn http_console_presentation_only_command_keeps_existing_behavior_in_multiplayer() {
+        let (mut engine, assets) = robin_engine::test_support::fresh_engine_sized(640.0, 480.0);
+        let hash_before = robin_engine::replay::state_hash(&engine);
+        let (net, _incoming, _outgoing, _cursor, _snapshot) =
+            crate::multiplayer::NetChannels::new();
+        let (reply, frame_commands, journal) =
+            dispatch_console(&mut engine, &assets, "HELP", Some(&net), Some(PlayerId(1)));
+        assert!(
+            matches!(
+                reply,
+                Ok(ReplyBody::Json(document))
+                    if document == frame_console_response_to_json(
+                        engine_api::FrameConsoleResponse::NotImplemented(
+                            "host-only console command over HTTP".to_owned(),
+                        ),
+                    )
+            ),
+            "a presentation-only command keeps its existing HTTP response"
+        );
+        assert!(journal.is_empty() && frame_commands.commands.is_empty());
+        assert_eq!(robin_engine::replay::state_hash(&engine), hash_before);
+    }
+
+    /// Single-player (and headless-SP, where `net` is likewise `None`) is
+    /// unchanged: the cheat is admitted through `advance_frame` and
+    /// journaled exactly as before.
+    #[test]
+    fn http_console_sim_command_still_applies_in_single_player() {
+        let (mut engine, assets) = robin_engine::test_support::fresh_engine_sized(640.0, 480.0);
+        let hash_before = robin_engine::replay::state_hash(&engine);
+        let (reply, _frame_commands, journal) = dispatch_console(
+            &mut engine,
+            &assets,
+            "GOLDENEYE",
+            None,
+            Some(PlayerId::HOST),
+        );
+        assert!(
+            matches!(
+                reply,
+                Ok(ReplyBody::Json(document))
+                    if document == frame_console_response_to_json(
+                        engine_api::FrameConsoleResponse::Ok("Invisibility On.".to_owned()),
+                    )
+            ),
+            "single-player must report the cheat as before"
+        );
+        assert!(
+            matches!(
+                journal.as_slice(),
+                [engine_api::ExternalAction::ConsoleCommand {
+                    command: ConsoleCommand::Goldeneye,
+                    ..
+                }]
+            ),
+            "single-player must admit the cheat exactly as before: {journal:?}"
+        );
+        assert_ne!(
+            robin_engine::replay::state_hash(&engine),
+            hash_before,
+            "single-player must apply the cheat to the engine"
+        );
+    }
+
+    /// End-to-end through the ingress drain (the `http_server` test
+    /// harness): the drain derives `net` from the live transport, and a
+    /// multiplayer seat's HTTP sim cheat is refused there too.
+    #[cfg(feature = "script-rpc")]
+    #[test]
+    fn http_console_sim_command_refused_through_ingress_in_multiplayer() {
+        let (mut engine, assets) = robin_engine::test_support::fresh_engine_sized(640.0, 480.0);
+        let hash_before = robin_engine::replay::state_hash(&engine);
+        let mut host = crate::host::Host::scratch(640.0, 480.0);
+        let (net, _incoming, _outgoing, _cursor, _snapshot) =
+            crate::multiplayer::NetChannels::new();
+        host.transport = crate::host::HostTransport::test_session(net, PlayerId(1));
+        let mut ingress = SessionIngress::detached_for_test();
+        let reply = ingress.enqueue_for_test(HttpPayload::Console("GOLDENEYE".into()));
+        let mut commands = FrameCommands::new();
+        let external = ingress.drain(
+            &mut engine,
+            &mut host.frontend,
+            &host.transport,
+            &assets,
+            &mut commands,
+            SessionFacts {
+                admission: crate::game_session::MultiplayerAdmission::NotRequired,
+                begin_sim_frame: None,
+                last_compared_hash_frame: None,
+                desync_count: 0,
+                final_operation: GameCode::LevelInProgress,
+            },
+        );
+        assert!(
+            external.is_empty(),
+            "a refused cheat admits no external action"
+        );
+        assert!(commands.commands.is_empty());
+        assert!(
+            matches!(reply.try_recv().unwrap(), Ok(ReplyBody::Json(document)) if document == refused_document()),
+            "the ingress refusal keeps the console NotImplemented shape"
+        );
+        assert_eq!(robin_engine::replay::state_hash(&engine), hash_before);
+    }
 }
