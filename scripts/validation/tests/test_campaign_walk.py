@@ -296,6 +296,65 @@ class PseudoBlazonGateTest(unittest.TestCase):
         # No entry is ever bound for a level that never launched.
         self.assertEqual(run.choices, [])
 
+    def test_pseudo_selection_eaten_by_transition_is_reposted_and_proven(self):
+        # H39 at 92e2d80cb: the 30 selects were posted while the previous
+        # mission's snapshot transition was still in flight. The host
+        # replaced the session channels at install, so the whole burst
+        # vanished (`send_input` drops silently, HTTP still says ok), and
+        # msg-1000 read an empty selection — team [] forever. The Pseudo
+        # flow had no selection proof (required=[]), so nothing noticed.
+        # Model the eat: the first select per PC is recorded but never
+        # lands; the re-post (after the proof window) lands.
+        run, host = self.bare_run()
+        deployment = self.pseudo_deployment()
+        answer, track_post = self.tracking_answer(run, deployment)
+        run.answer = mock.Mock(side_effect=answer)
+        posts = []
+        eaten = set()
+
+        def post(peer, name, path, body, description):
+            if isinstance(body, dict) and "SelectPc" in body:
+                pc_id = body["SelectPc"]["pc_id"]["Pc"]
+                if pc_id not in eaten:
+                    eaten.add(pc_id)
+                    posts.append((name, path, body))
+                    return {"ok": True}
+            posts.append((name, path, body))
+            return track_post(peer, name, path, body, description)
+
+        run.post = mock.Mock(side_effect=post)
+        with mock.patch.object(suite.time, "sleep"):
+            run.compose_hq_mission_team(host, 2)
+        selected = [body["SelectPc"]["pc_id"]["Pc"]
+                    for _name, _path, body in posts
+                    if isinstance(body, dict) and "SelectPc" in body]
+        # Every convertible PC was posted twice: the eaten first burst
+        # and the proof-driven re-post into the live session.
+        self.assertEqual(selected,
+                         [52, 53, 54, 55, 56, 57, 58, 59, 60] * 2)
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_pseudo_select_reposted", names)
+        self.assertIn("hq_mission_team_selected", names)
+
+    def test_pseudo_selection_never_held_fails_before_deploy(self):
+        # If even the re-post never holds (a genuine engine reject), the
+        # composition must fail before any commit/blazon/deploy post —
+        # reaching msg-1000 with an unproven selection is the H39 hang.
+        run, host = self.bare_run()
+        deployment = self.pseudo_deployment()
+        answer, _track_post = self.tracking_answer(run, deployment)
+        run.answer = mock.Mock(side_effect=answer)
+        posts = []
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body))
+            return {"ok": True}
+
+        run.post = mock.Mock(side_effect=post)
+        with mock.patch.object(suite.time, "sleep"):
+            with self.assertRaises(suite.ScenarioDeadline):
+                run.compose_hq_mission_team(host, 2)
+
     def test_pseudo_without_published_facts_fails_closed_before_deploy(self):
         run, host = self.bare_run()
         deployment = self.pseudo_deployment(can_convert_merry_men=None)

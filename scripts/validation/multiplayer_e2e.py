@@ -3106,6 +3106,53 @@ class ScenarioRun:
                     f"selected in the engine readback after the driver "
                     f"selected them, so the deployment walk would never "
                     f"admit a satisfier — failing before deploy")
+        if is_pseudo:
+            # A Pseudo has no required list, so the loop above proved
+            # nothing — yet the burst above posted up to 30 selects, and a
+            # burst fired while the previous mission's snapshot transition
+            # is still in flight lands on the dying session: its channels
+            # are replaced at install and `send_input` drops commands the
+            # new session never sees, while the HTTP reply still says ok
+            # (H39 at 92e2d80cb: 30 ok selects, then blazon-on + msg-1000
+            # flushed into a session whose seat selection was empty, team []
+            # forever). Proof the conversion team exactly like a required
+            # satisfier: wait out the application window, re-post any PC
+            # the transition ate (the re-post lands in the live session),
+            # and fail before deploy if a convertible still does not hold
+            # — never reach msg-1000 with an unproven selection.
+            for pc_id in list(chosen):
+                post_frame, post_admission = host_frame_and_admission()
+                if post_frame is None:
+                    self.events.event(
+                        "hq_selection_proof_frame_unavailable",
+                        peer=host.name, mission_idx=index,
+                        pc_ids=[pc_id], admission=post_admission)
+                    raise ScenarioDeadline(
+                        f"{host.name}: Pseudo mission {index} conversion "
+                        f"team cannot be proof-read: `/state` published no "
+                        f"frame after posting PC {pc_id} (admission "
+                        f"{post_admission!r}), so the host selection cannot "
+                        f"be proved — failing before deploy")
+                if held_after_application(pc_id, post_frame):
+                    continue
+                # The first post never landed (consumed by the session
+                # transition, or a genuine engine reject). Re-post once
+                # into the now-running session and proof again from a
+                # fresh post-post frame; still unheld is a real reject.
+                self.events.event("hq_pseudo_select_reposted",
+                                  peer=host.name, mission_idx=index,
+                                  pc_ids=[pc_id])
+                post_select(pc_id)
+                post_frame, post_admission = host_frame_and_admission()
+                if post_frame is None or not held_after_application(
+                        pc_id, post_frame):
+                    raise ScenarioDeadline(
+                        f"{host.name}: Pseudo mission {index} convertible "
+                        f"PC {pc_id} is not held in the host selection "
+                        f"after the application window and a re-post "
+                        f"(frame past post + {INPUT_DELAY_FRAMES}): the "
+                        f"men-to-blazon walk would read an empty selection "
+                        f"and credit zero — failing before deploy")
         self.events.event("hq_mission_team_selected", peer=host.name,
                           mission_idx=index, pc_ids=chosen, required=required)
 
