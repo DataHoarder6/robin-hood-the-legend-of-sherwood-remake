@@ -415,7 +415,7 @@ build/release/CI audit; tick hotspot code audit.
   Integrated tree verified by coordinator: `cargo test -p robin_rs --lib
   --features multiplayer multiplayer` = **220 passed, 0 failed, 6 ignored**.
   Landed: headless live sound boundary (+120-frame twin hash test, failed
-  at frame 6 pre-fix) and same-drain stale-input clearing (3 tests);
+  at frame 6 pre-fix), same-drain stale-input clearing (3 tests),
   started-game structural pinning (expected==coop.players ∈1..=5,
   CoopRules::validate, ±5min start window), TS 5-player ticket bound,
   host ticket redacted from tracing; ReadyToSim snapshot-frame clamp +
@@ -428,3 +428,18 @@ build/release/CI audit; tick hotspot code audit.
   ModalProposal still fatal host-side, commit-path panics remain,
   duplicate BeginSim in Running still fatal, re-Prepare on live connection
   still rejected — all dispatched in batch 2.
+- **Campaign decisions (coordinator recommendations adopted 2026-12-11)**:
+  (D-a) **Invite-only when links are published**: when a host publishes
+  browser join links (`browser_join_enabled`), fresh seats require ticket
+  auth (browser proof or native ticket presentation); known-owner reconnects
+  unaffected. Direct-connect hosts that never publish links remain
+  open-connect by explicit configuration (documented in UI/docs as such).
+  (D-b) **Parked-seat TTL 15 minutes** post-disconnect (incl. across mission
+  continuation), then seat number reusable by a new owner; generation guards
+  already prevent stale-owner interference. Modal quorum already shrinks on
+  disconnect, so TTL bounds roster exhaustion, not page waits.
+  (D-c) **Host-only canonical recording enforced for browser peers**:
+  browser MP clients do not record (no competing canonical replay, no
+  per-frame IndexedDB writes); native diagnostic recording stays (documented
+  boundary replays). Docs corrected to match; pin with a test.
+  (D-d) All subagents on this campaign run model `meta/muse-ember-1.1`.
