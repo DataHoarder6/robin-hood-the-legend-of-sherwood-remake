@@ -586,6 +586,8 @@ Tag summary: v0.10.0
 
 ### Source commits
 
+- `8a5d31843` fix(H39/H40): consume the armed Pseudo after a peasant conversion credits its blazons
+- `8fa94d918` release: name the evidence keeper fix in the v0.10.0 manifest
 - `f944ac54b` fix(release): keep the e2e checkout alive for the whole evidence run
 - `7409dba8e` release: name the H39/H40 gate fixes in the v0.10.0 manifest
 - `5dfd89bcc` fix(H39): treat a retired mission session as a gone terminal page
