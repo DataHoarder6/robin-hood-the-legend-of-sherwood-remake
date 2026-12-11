@@ -2150,10 +2150,20 @@ fn find_group_move_gate_path(
         .iter()
         .any(|door| door.sector_out_index.is_some() || door.sector_in_index.is_some());
     if exact_graph {
-        assert!(
-            source_sector_index.is_some(),
-            "TODO(parity): cross-sector group move for {owner:?} lacks exact source arena identity"
-        );
+        if source_sector_index.is_none() {
+            // A number-only source cannot seed the exact graph: indexed
+            // endpoints require the arena identity, and the public number
+            // alone could name a duplicated sector. Refuse with the same
+            // authoritative failure the search reports for an unreachable
+            // route (callers bark and abandon the sequence) rather than
+            // fabricating an identity.
+            tracing::warn!(
+                ?owner,
+                source_sector = u16::from(source_sector),
+                "cross-sector group move lacks exact source arena identity"
+            );
+            return None;
+        }
         if goal_sector_index.is_none() {
             // Original-game group moves can retain a mission-patch sector as
             // goal sector. Those constructors participate in gate A* by
@@ -2164,17 +2174,21 @@ fn find_group_move_gate_path(
             // the search returns the same authoritative failure as Original.
             // A represented endpoint, on the other hand, must never lose its
             // exact identity and fall back to a potentially duplicated public
-            // number.
+            // number, so refuse the route here instead of letting a
+            // number-only endpoint match.
             let represented_exact_goal = doors.iter().any(|door| {
                 (door.sector_out == goal_sector && door.sector_out_index.is_some())
                     || (door.sector_in == goal_sector && door.sector_in_index.is_some())
             });
-            assert!(
-                !represented_exact_goal,
-                "TODO(parity): authoritative group-move goal sector {} on layer {} lacks exact arena provenance",
-                u16::from(goal_sector),
-                goal_layer
-            );
+            if represented_exact_goal {
+                tracing::warn!(
+                    ?owner,
+                    goal_sector = u16::from(goal_sector),
+                    goal_layer,
+                    "authoritative group-move goal lacks exact arena provenance"
+                );
+                return None;
+            }
         }
     }
     crate::gate::find_path_gates_with_sector_indices(

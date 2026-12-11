@@ -661,8 +661,7 @@ fn pc_group_move_routes_through_exact_gate_graph_and_retains_numeric_control() {
 }
 
 #[test]
-#[should_panic(expected = "goal sector 77 on layer 1 lacks exact arena provenance")]
-fn represented_group_move_goal_rejects_lost_exact_identity() {
+fn represented_group_move_goal_fails_authoritatively_on_lost_exact_identity() {
     let source_index = crate::fast_find_grid::SectorIndex::new(10).unwrap();
     let goal_index = crate::fast_find_grid::SectorIndex::new(77).unwrap();
     let source = crate::position_interface::SectorHandle::new(1)
@@ -678,18 +677,55 @@ fn represented_group_move_goal_rejects_lost_exact_identity() {
         ..crate::gate::Door::default()
     };
 
-    let _ = find_group_move_gate_path(
-        &[door],
-        EntityId::Pc(crate::entity_id::PcId(342)),
-        MapPoint::new(0.0, 0.0),
-        source,
-        MapPoint::new(10.0, 0.0),
-        crate::sector::SectorNumber::new(77),
+    assert_eq!(
+        find_group_move_gate_path(
+            &[door],
+            EntityId::Pc(crate::entity_id::PcId(342)),
+            MapPoint::new(0.0, 0.0),
+            source,
+            MapPoint::new(10.0, 0.0),
+            crate::sector::SectorNumber::new(77),
+            None,
+            1,
+            None,
+            &|_| true,
+            &|_| None,
+        ),
         None,
-        1,
+        "a represented goal without arena provenance must fail authoritatively, not match on its public number"
+    );
+}
+
+#[test]
+fn number_only_source_fails_in_exact_graph_without_fabricated_identity() {
+    let source_index = crate::fast_find_grid::SectorIndex::new(10).unwrap();
+    let goal_index = crate::fast_find_grid::SectorIndex::new(77).unwrap();
+    let door = crate::gate::Door {
+        sector_out: crate::sector::SectorNumber::new(1),
+        sector_in: crate::sector::SectorNumber::new(77),
+        sector_out_index: Some(source_index),
+        sector_in_index: Some(goal_index),
+        point_out: MapPoint::new(0.0, 0.0),
+        point_in: MapPoint::new(10.0, 0.0),
+        ..crate::gate::Door::default()
+    };
+
+    assert_eq!(
+        find_group_move_gate_path(
+            &[door],
+            EntityId::Pc(crate::entity_id::PcId(342)),
+            MapPoint::new(0.0, 0.0),
+            crate::position_interface::SectorHandle::new(1).unwrap(),
+            MapPoint::new(10.0, 0.0),
+            crate::sector::SectorNumber::new(77),
+            Some(goal_index),
+            1,
+            None,
+            &|_| true,
+            &|_| None,
+        ),
         None,
-        &|_| true,
-        &|_| None,
+        "a number-only source cannot seed the exact graph and must return its authoritative failure"
     );
 }
 
