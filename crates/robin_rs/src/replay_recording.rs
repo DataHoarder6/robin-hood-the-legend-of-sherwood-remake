@@ -244,7 +244,14 @@ impl SharedReplayRecorder {
             recording.archive = Some(opened);
         }
         let archive = recording.archive.as_mut().expect("checked archive");
-        archive.stage_continuation(ordinal, link.cloned())?;
+        // A repeated restore at the same ordinal with the same link (e.g. a
+        // second corrupt-link load before the first boundary committed)
+        // reuses the already-staged reservation instead of failing; a
+        // different ordinal/link still requires publication first.
+        let already_staged = archive.has_staged_continuation(ordinal, link);
+        if !already_staged {
+            archive.stage_continuation(ordinal, link.cloned())?;
+        }
         let primary = archive.writer()?;
         let mut mirror = control.begin_recording();
         // The mirror is best-effort: a prefix that no longer fits the spool

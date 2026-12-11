@@ -3044,19 +3044,15 @@ mod tests {
             } else {
                 link.marker = 1;
             }
-            let error = live
+            // A broken save link no longer hard-fails the load: restore falls
+            // back to the embedded tainted snapshot (marker discarded), so
+            // gameplay and the existing recorded history survive intact.
+            let boundary = live
                 .replay
                 .restore_archive(&serde_json::to_vec(&bad).unwrap())
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains(if corrupt_digest {
-                    "payload does not match"
-                } else {
-                    "missing replay marker"
-                }),
-                "{error}"
-            );
+                .expect("corrupt save links fall back to the embedded restore")
+                .expect("embedded fallback still yields a restore boundary");
+            assert_eq!(boundary.marker_ordinal, None);
             assert_eq!(
                 service
                     .exports()

@@ -119,6 +119,16 @@ impl MissionArchive {
         }
     }
 
+    pub(crate) fn has_staged_continuation(
+        &self,
+        first_ordinal: u32,
+        loaded_save: Option<&SaveReplayLink>,
+    ) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            pending.first_ordinal == first_ordinal && pending.loaded_save.as_ref() == loaded_save
+        })
+    }
+
     /// Reserve an unpublished continuation. Header and restore writes can fail
     /// without changing the last valid mission manifest.
     pub(crate) fn stage_continuation(
