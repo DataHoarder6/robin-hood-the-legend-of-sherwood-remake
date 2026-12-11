@@ -409,3 +409,22 @@ build/release/CI audit; tick hotspot code audit.
   Scope: engine tick only (excludes snapshot encode/clone/hash/render) —
   gate 4 not yet certifiable end-to-end until P0-1/P0-2 costs are included
   or separately budgeted.
+- **Fix batch 1 integrated** (workers `mp-bench5p`, `mp-headless-sound`,
+  `mp-lobby-pin`, `mp-peer-bounds`; cherry-picked `3edd44a54`, `9be379402`,
+  `423be4300`, `4ebc95c1f`; coordinator clock-helper dedupe on top).
+  Integrated tree verified by coordinator: `cargo test -p robin_rs --lib
+  --features multiplayer multiplayer` = **220 passed, 0 failed, 6 ignored**.
+  Landed: headless live sound boundary (+120-frame twin hash test, failed
+  at frame 6 pre-fix) and same-drain stale-input clearing (3 tests);
+  started-game structural pinning (expected==coop.players ∈1..=5,
+  CoopRules::validate, ±5min start window), TS 5-player ticket bound,
+  host ticket redacted from tracing; ReadyToSim snapshot-frame clamp +
+  non-sim exclusion, origin target clamped to now+delay+250, peer_hashes
+  capped 256 + far-future drops, pre-epoch clock no longer panics in frame
+  drivers, Welcome seat < coop.players decode check (players==1 legacy
+  exemption), BroadcastInput player_id < MAX_PLAYERS at decode + coop
+  window at admission. Known residuals from batch 1: StateHash schedule
+  window unclamped (far-future clock_frame spin / delay pause), bogus
+  ModalProposal still fatal host-side, commit-path panics remain,
+  duplicate BeginSim in Running still fatal, re-Prepare on live connection
+  still rejected — all dispatched in batch 2.

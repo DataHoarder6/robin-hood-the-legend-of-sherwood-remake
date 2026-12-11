@@ -1824,11 +1824,7 @@ fn validate_player_count_shape(
 /// menu, so read the same `web_time` clock here instead of the panicking
 /// `current_epoch_ms` wrapper.
 fn try_local_epoch_ms() -> Result<u64, String> {
-    let duration = web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
-        .map_err(|error| format!("system clock precedes the Unix epoch: {error}"))?;
-    u64::try_from(duration.as_millis())
-        .map_err(|_| "system clock timestamp exceeds the u64 Unix range".to_owned())
+    crate::multiplayer::try_current_epoch_ms().map_err(|error| error.to_string())
 }
 
 fn validate_started_game(selected: &JoinedGame, started: &JoinedGame) -> Result<(), String> {
