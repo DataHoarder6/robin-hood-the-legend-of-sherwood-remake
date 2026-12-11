@@ -463,6 +463,29 @@ build/release/CI audit; tick hotspot code audit.
   `get-replay` returns the empty-recording error); wasm target check passed;
   docs corrected. One merge conflict resolved by coordinator
   (`server_protocol.rs` constants, `replay_init.rs` recorder block).
+- **Menu ticket + DHT hardening + console gate integrated**
+  (`5f5d3b01e`→`169577c45` with coordinator dedupe, `c19cb9c0d`→`d9942e75a`,
+  `0dc255067`→`ec71e57af`; coordinator-verified menu 14, native_ticket 2,
+  session_setup 4, rendezvous 6, matchmaking 14, console 30 green):
+  Menu: native "Join with invite code" affordance (validate-before-dial,
+  typed errors in status line, code tail only in UI); route helper prefers
+  `--join`, else code-shaped connect; coordinator dedupe kept D-a's client
+  API (`connect_client_in_campaign_with_ticket`, ticket last param) and
+  resolved the dial-address gap in `session_setup` (code-as-address →
+  ticket's signed relay endpoint via `dial_addr_for_ticket_route`) — the
+  menu worker's duplicate client helpers/tests were dropped in favor of
+  D-a's (real-iroh E2E retained). DHT: seq window ±300s around slot minute
+  (i128 arithmetic), sorted strided sample capped at 64 ids (flood cannot
+  crowd out by arrival order; not Sybil resistance, documented), announce
+  write self-first + strided to 30, re-bootstrap every 4 ticks even with
+  neighbors (pure `should_rebootstrap` decision fn). Console: sim-affecting
+  commands (~35, incl. Ezekiel instakill) REFUSED in MP for host and client
+  alike with a visible message (no replicated PlayerCommand exists per
+  cheat; WIN/LOSE mission-end broadcast untouched; presentation-only kept
+  local; SP byte-identical). Residual: HTTP console dispatch
+  (`http_server/dispatch.rs:310-354`) has the same local-apply surface —
+  one-line follow-up applying the same predicate, owned by whoever edits
+  that file next.
 - **Perf batch integrated** (workers `mp-owner-walk` `5e868a065`,
   `mp-los-cull` `2cc86d2af`; coordinator-verified tick 128 + vision 66 +
   geometry reachable_3d 8 green):
