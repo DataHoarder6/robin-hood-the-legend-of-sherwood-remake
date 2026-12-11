@@ -12,7 +12,7 @@ const RILUA_SOURCE_SHA256: &str = env!("SPELLFORGE_RILUA_SOURCE_SHA256");
 const RUNTIME_SOURCE_SHA256: &str = env!("SPELLFORGE_RUNTIME_SOURCE_SHA256");
 const ENGINE_CONTRACT_SOURCE_SHA256: &str = env!("SPELLFORGE_ENGINE_CONTRACT_SOURCE_SHA256");
 const CONTRACT_SEMANTICS: &str = "replace-or-augment-before-or-after;missing-filter-ai-event=1;missing-other-event=0;result=nil-zero,bool-word,exact-i32;native-bool=true-false-or-numeric-zero-one-v1;f32-words=ieee754-le;native-yield=depth-first-flat-v1;random=engine-tape-v1;module-resolution=canonical-lowercase-exact-root-precedence-v2;journal=persistent-sha256-chain-v1";
-const SANDBOX_STDLIB: &str = "base,table,string,math,coroutine,debug-internal;hide=coroutine,debug,io,os,package,dofile,load,loadfile,loadstring,getfenv,setfenv,collectgarbage,_G;private-require-v1";
+const SANDBOX_STDLIB: &str = "base,table,string,math,coroutine,debug-internal;hide=coroutine,debug,io,os,package,dofile,load,loadfile,loadstring,getfenv,setfenv,collectgarbage,gcinfo,print,newproxy,_G;private-require-v1";
 
 /// Exact executable ABI digest used in package, save, replay, and peer
 /// identity. Any behavioral surface change must change an input below rather

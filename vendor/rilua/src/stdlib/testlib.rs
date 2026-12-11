@@ -1511,7 +1511,8 @@ pub fn t_doonnewstack(state: &mut LuaState) -> LuaResult<u32> {
                 Ok(_) => {
                     state.push(Val::Num(0.0));
                 }
-                Err(err) => {
+                Err(coroutine::ResumeError::Fatal(err)) => return Err(err),
+                Err(coroutine::ResumeError::Value(err)) => {
                     state.push(Val::Num(1.0));
                     state.push(err);
                     return Ok(2);
@@ -2220,7 +2221,8 @@ pub fn t_resume(state: &mut LuaState) -> LuaResult<u32> {
             state.top = base + 1;
             Ok(1)
         }
-        Err(error_val) => {
+        Err(coroutine::ResumeError::Fatal(err)) => Err(err),
+        Err(coroutine::ResumeError::Value(error_val)) => {
             let base = state.base;
             state.stack_set(base, Val::Bool(false));
             state.stack_set(base + 1, error_val);

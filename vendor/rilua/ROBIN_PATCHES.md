@@ -13,6 +13,23 @@ Local changes, recorded in [../rilua.patch](../rilua.patch):
   `stdlib/{base,math,string}.rs`: deterministic math in constant folding,
   runtime arithmetic, formatting, and standard-library functions. Host libm
   differences must not change simulation results across native and WASM.
+- `error.rs`, `vm/{state,execute}.rs`, `stdlib/{base,coroutine}.rs`:
+  non-catchable instruction budget. A per-thread cumulative counter
+  (`HookState::instruction_budget`, set by the embedder) raises the fatal
+  `LuaError::InstructionBudgetExceeded` in the execute loop; `pcall`,
+  `xpcall`, and coroutine resume/wrap re-raise it instead of converting
+  it to `(false, message)`, so a guest cannot reset its budget by
+  catching the error in a loop. Genuine guest `error()` stays catchable.
+- `vm/state.rs`, `vm/execute.rs`, `stdlib/{string,table,base}.rs`:
+  allocation-limit pre-checks. `Gc::check_alloc_limit_for` is consulted
+  on the computed output size *before* allocating in `string.rep`,
+  `string.format` (width/precision padding and each piece), `table.concat`
+  (exact precomputed total), `string.gsub` capture expansion, the `..`
+  operator coalescing path, and `unpack` stack growth; each returns
+  `LuaError::Memory` instead of allocating a guest-sized buffer first.
+  The execute loop also runs `gc_check` after Rust-closure calls return,
+  where post-call interned-string growth previously accumulated unchecked
+  until the next allocating opcode.
 - `platform.rs`: share locale-independent decimal parsing, bytewise string
   comparison, and ASCII character classification between native and WASM;
   preserve UTF-8 character boundaries when parsing numeric prefixes. Also

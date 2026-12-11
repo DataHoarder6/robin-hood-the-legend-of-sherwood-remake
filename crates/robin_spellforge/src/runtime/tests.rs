@@ -14,6 +14,25 @@ fn package(source: &str) -> SpellforgePackage {
     package
 }
 
+fn begin_error(
+    runtime: &SpellforgeRuntime51,
+    tape: &SpellforgeTape,
+    event: &str,
+) -> SpellforgeGuestError {
+    runtime
+        .begin(
+            SpellforgeInvocation {
+                target: SpellforgeTarget::Global,
+                event: event.to_owned(),
+                args: vec![],
+                script_this: 0,
+                current_scroll: 0,
+            },
+            tape,
+        )
+        .unwrap_err()
+}
+
 fn invoke(
     runtime: &SpellforgeRuntime51,
     tape: &mut SpellforgeTape,
@@ -341,6 +360,109 @@ fn package_require_random_bounds_and_resource_limits_are_enforced() {
 }
 
 #[test]
+fn pcall_loop_budget_exhaustion_terminates() {
+    // The budget error must not be catchable: previously the count hook
+    // raised an ordinary error that this pcall loop swallowed forever,
+    // with the hook count reset on every catch. The same must hold for
+    // xpcall, whose handler must not run for a fatal budget error.
+    for source in [
+        "function Timer() while true do pcall(function() while true do end end) end end",
+        "function Timer() while true do xpcall(function() while true do end end, function() return 1 end) end end",
+    ] {
+        let runtime = SpellforgeRuntime51::new(package(source)).unwrap();
+        let mut tape = SpellforgeTape::default();
+        tape.initialize(runtime.package().clone()).unwrap();
+        let error = begin_error(&runtime, &tape, "Timer");
+        assert_eq!(error.kind, SpellforgeGuestErrorKind::Budget, "{source}");
+        assert!(error.message.contains(BUDGET_ERROR), "{error}");
+    }
+}
+
+#[test]
+fn pcall_still_catches_genuine_guest_errors() {
+    let runtime = SpellforgeRuntime51::new(package(
+        "function Timer() local ok,msg=pcall(function() error('boom',0) end); if ok then return 100 end; if msg=='boom' then return 42 end; return 7 end; \
+         function Check() local ok,msg=xpcall(function() error('bang',0) end, function(e) return e end); if ok then return 100 end; if msg=='bang' then return 43 end; return 9 end",
+    ))
+    .unwrap();
+    let mut tape = SpellforgeTape::default();
+    tape.initialize(runtime.package().clone()).unwrap();
+    assert_eq!(invoke(&runtime, &mut tape, "Timer", vec![]), 42);
+    assert_eq!(invoke(&runtime, &mut tape, "Check", vec![]), 43);
+}
+
+#[test]
+fn string_rep_over_limit_returns_memory_error_fast() {
+    // 100M bytes against the 16MiB limit: the pre-allocation check must
+    // reject this before any buffer is built (the test completing
+    // promptly and returning Kind::Memory proves no 100MB allocation
+    // was attempted on the host).
+    let runtime = SpellforgeRuntime51::new(package(
+        "function Timer() return #string.rep('x',100000000) end",
+    ))
+    .unwrap();
+    let mut tape = SpellforgeTape::default();
+    tape.initialize(runtime.package().clone()).unwrap();
+    let error = begin_error(&runtime, &tape, "Timer");
+    assert_eq!(error.kind, SpellforgeGuestErrorKind::Memory, "{error}");
+}
+
+#[test]
+fn string_format_huge_width_returns_memory_error() {
+    for source in [
+        "function Timer() return #string.format('%100000000s','x') end",
+        "function Timer() return #string.format('%.100000000f',1.5) end",
+    ] {
+        let runtime = SpellforgeRuntime51::new(package(source)).unwrap();
+        let mut tape = SpellforgeTape::default();
+        tape.initialize(runtime.package().clone()).unwrap();
+        let error = begin_error(&runtime, &tape, "Timer");
+        assert_eq!(
+            error.kind,
+            SpellforgeGuestErrorKind::Memory,
+            "{source}: {error}"
+        );
+    }
+}
+
+#[test]
+fn table_concat_over_limit_returns_memory_error() {
+    // One interned 100KB string referenced 1000 times: counted memory
+    // stays small, but the concatenated output (100MB) must be rejected
+    // by the pre-computed size check.
+    let runtime = SpellforgeRuntime51::new(package(
+        "function Timer() local s=string.rep('x',100000); local t={}; for i=1,1000 do t[i]=s end; return #table.concat(t) end",
+    ))
+    .unwrap();
+    let mut tape = SpellforgeTape::default();
+    tape.initialize(runtime.package().clone()).unwrap();
+    let error = begin_error(&runtime, &tape, "Timer");
+    assert_eq!(error.kind, SpellforgeGuestErrorKind::Memory, "{error}");
+}
+
+#[test]
+fn unpack_concat_and_gsub_over_limit_return_memory_error() {
+    for source in [
+        // Guest-sized stack growth from a numeric range.
+        "function Timer() return select('#', unpack({},1,100000000)) end",
+        // The `..` operator coalescing the same string repeatedly.
+        "function Timer() local s=string.rep('x',100000); local r=''; for i=1,200 do r=r..s end; return #r end",
+        // Capture expansion synthesizing a huge replacement.
+        "function Timer() local s=string.rep('a',100000); local repl=string.rep('%0',10000); return #(string.gsub(s,'a+',repl)) end",
+    ] {
+        let runtime = SpellforgeRuntime51::new(package(source)).unwrap();
+        let mut tape = SpellforgeTape::default();
+        tape.initialize(runtime.package().clone()).unwrap();
+        let error = begin_error(&runtime, &tape, "Timer");
+        assert_eq!(
+            error.kind,
+            SpellforgeGuestErrorKind::Memory,
+            "{source}: {error}"
+        );
+    }
+}
+
+#[test]
 fn exact_root_module_wins_over_library_leaf_alias() {
     let mut with_modules = package(
         "require('lib/enums'); require('enums'); function Read() return animation_alerted end",
@@ -437,7 +559,8 @@ fn privileged_vm_capabilities_are_hidden_before_package_bootstrap() {
         if coroutine ~= nil or debug ~= nil or io ~= nil or os ~= nil or
            package ~= nil or dofile ~= nil or load ~= nil or loadfile ~= nil or
            loadstring ~= nil or getfenv ~= nil or setfenv ~= nil or
-           collectgarbage ~= nil then
+           collectgarbage ~= nil or gcinfo ~= nil or print ~= nil or
+           newproxy ~= nil then
             error("privileged capability leaked into package bootstrap")
         end
         function Timer() return 9 end

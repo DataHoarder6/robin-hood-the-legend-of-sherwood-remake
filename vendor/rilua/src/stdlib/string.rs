@@ -156,6 +156,9 @@ pub fn str_rep(state: &mut LuaState) -> LuaResult<u32> {
                 traceback: vec![],
             }));
         }
+        // Reject an over-limit result before allocating its buffer; the
+        // size is known exactly from the arguments.
+        state.gc.check_alloc_limit_for(total)?;
         let mut buf = Vec::with_capacity(total);
         for _ in 0..n {
             buf.extend_from_slice(&s);
@@ -223,6 +226,58 @@ pub fn str_upper(state: &mut LuaState) -> LuaResult<u32> {
 /// Maximum number of captures for pattern matching.
 const LUA_MAXCAPTURES: usize = 32;
 
+/// Parses a decimal digit run, saturating instead of overflowing, so a
+/// huge width/precision in a format spec is recognized as huge rather
+/// than wrapping to a small (or unparsable) value.
+fn parse_decimal_saturating(digits: &[u8]) -> usize {
+    digits.iter().fold(0usize, |acc, &d| {
+        acc.saturating_mul(10).saturating_add(usize::from(d - b'0'))
+    })
+}
+
+/// Extracts `(width, precision)` from a format spec like `%-10.3f`,
+/// saturating on overflow.
+fn format_spec_bounds(spec: &[u8]) -> (usize, usize) {
+    let mut idx = 1; // Skip '%'.
+    while idx < spec.len() && b"-+ #0".contains(&spec[idx]) {
+        idx += 1;
+    }
+    let width_start = idx;
+    while idx < spec.len() && spec[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    let width = parse_decimal_saturating(&spec[width_start..idx]);
+    let precision = if idx < spec.len() && spec[idx] == b'.' {
+        idx += 1;
+        let precision_start = idx;
+        while idx < spec.len() && spec[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        parse_decimal_saturating(&spec[precision_start..idx])
+    } else {
+        0
+    };
+    (width, precision)
+}
+
+/// Rejects a formatted piece that would push the output being built past
+/// the allocation limit. `current` is the output length so far.
+fn check_output_piece(state: &LuaState, current: usize, piece: usize) -> LuaResult<()> {
+    state
+        .gc
+        .check_alloc_limit_for(current.saturating_add(piece))
+}
+
+/// Rejects a piece that would push a replacement being built past the
+/// `allowance` its caller computed from the allocation limit.
+fn check_piece_within(current: usize, piece: usize, allowance: usize) -> LuaResult<()> {
+    if current.saturating_add(piece) > allowance {
+        Err(LuaError::Memory)
+    } else {
+        Ok(())
+    }
+}
+
 /// `string.format(formatstring, ...)` -- Formats values into a string.
 ///
 /// Supports: %d, %i, %u, %f, %e, %E, %g, %G, %o, %x, %X, %c, %s, %q, %%.
@@ -284,6 +339,28 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
         let spec = &fmt[spec_start..=i];
         i += 1;
 
+        // Reject specs whose width/precision padding alone would exceed
+        // the allocation limit before formatting allocates it. Width is
+        // a minimum output size (and the padded allocation size) for the
+        // conversions below; float precision sizes the intermediate
+        // `format!` output for %f/%e/%g alike.
+        {
+            let (width, precision) = format_spec_bounds(spec);
+            let mut bound = 0usize;
+            if matches!(
+                spec_char,
+                b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'f' | b'e' | b'E' | b'g' | b'G' | b's'
+            ) {
+                bound = width;
+            }
+            if matches!(spec_char, b'f' | b'e' | b'E' | b'g' | b'G') {
+                bound = bound.max(precision);
+            }
+            if bound > 0 {
+                check_output_piece(state, result.len(), bound)?;
+            }
+        }
+
         match spec_char {
             b'd' | b'i' => {
                 let val = arg(state, arg_idx);
@@ -292,6 +369,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
                 #[allow(clippy::cast_possible_truncation)]
                 let int_val = n as i64;
                 let formatted = format_with_spec(spec, &FormatArg::Int(int_val));
+                check_output_piece(state, result.len(), formatted.len())?;
                 result.extend_from_slice(formatted.as_bytes());
             }
             b'u' => {
@@ -301,6 +379,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let uint_val = n as u64;
                 let formatted = format_with_spec(spec, &FormatArg::Uint(uint_val));
+                check_output_piece(state, result.len(), formatted.len())?;
                 result.extend_from_slice(formatted.as_bytes());
             }
             b'o' => {
@@ -310,6 +389,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let uint_val = n as u64;
                 let formatted = format_with_spec(spec, &FormatArg::Oct(uint_val));
+                check_output_piece(state, result.len(), formatted.len())?;
                 result.extend_from_slice(formatted.as_bytes());
             }
             b'x' | b'X' => {
@@ -323,6 +403,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
                 } else {
                     format_with_spec(spec, &FormatArg::HexUpper(uint_val))
                 };
+                check_output_piece(state, result.len(), formatted.len())?;
                 result.extend_from_slice(formatted.as_bytes());
             }
             b'f' | b'e' | b'E' | b'g' | b'G' => {
@@ -330,6 +411,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
                 arg_idx += 1;
                 let n = coerce_to_number_err(state, val, "string.format", arg_idx)?;
                 let formatted = format_with_spec(spec, &FormatArg::Float(n));
+                check_output_piece(state, result.len(), formatted.len())?;
                 result.extend_from_slice(formatted.as_bytes());
             }
             b'c' => {
@@ -364,6 +446,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
                     _ => format!("{val}").into_bytes(),
                 };
                 let formatted = format_string_with_spec_bytes(spec, &s_bytes);
+                check_output_piece(state, result.len(), formatted.len())?;
                 result.extend_from_slice(&formatted);
             }
             b'q' => {
@@ -379,6 +462,15 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
                     .get(r)
                     .map(|s| s.data().to_vec())
                     .unwrap_or_default();
+                // Exact quoted length: escapes expand at most 4x (%\000).
+                let expanded = s.iter().fold(2usize, |acc, &byte| {
+                    acc.saturating_add(match byte {
+                        b'\\' | b'"' | b'\n' | b'\r' => 2,
+                        b'\0' => 4,
+                        _ => 1,
+                    })
+                });
+                check_output_piece(state, result.len(), expanded)?;
                 result.push(b'"');
                 for &byte in &s {
                     match byte {
@@ -407,6 +499,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
         }
     }
 
+    state.gc.check_alloc_limit_for(result.len())?;
     let r = state.gc.intern_string(&result);
     state.push(Val::Str(r));
     Ok(1)
@@ -1677,8 +1770,19 @@ pub fn str_gsub(state: &mut LuaState) -> LuaResult<u32> {
         if let Some(end_pos) = match_result {
             count += 1;
 
-            // Get the replacement.
-            let replacement = get_gsub_replacement(state, &ms, &s, pos, end_pos, repl_val)?;
+            // Get the replacement. Capture expansion (`%0` repeated) can
+            // synthesize a replacement far larger than any existing
+            // string, so bound it by the remaining allocation allowance
+            // before it is built, and bound the accumulated result too.
+            let allowance = state
+                .gc
+                .gc_state
+                .alloc_limit
+                .saturating_sub(state.gc.gc_state.total_bytes)
+                .saturating_sub(result.len());
+            let replacement =
+                get_gsub_replacement(state, &ms, &s, pos, end_pos, repl_val, allowance)?;
+            check_output_piece(state, result.len(), replacement.len())?;
             result.extend_from_slice(&replacement);
 
             // Advance past the match. For empty matches, advance by 1 char.
@@ -1704,6 +1808,7 @@ pub fn str_gsub(state: &mut LuaState) -> LuaResult<u32> {
 
     // Append remaining unmatched portion.
     if pos <= s.len() {
+        check_output_piece(state, result.len(), s.len() - pos)?;
         result.extend_from_slice(&s[pos..]);
     }
 
@@ -1722,6 +1827,7 @@ fn get_gsub_replacement(
     match_start: usize,
     match_end: usize,
     repl: Val,
+    allowance: usize,
 ) -> LuaResult<Vec<u8>> {
     match repl {
         Val::Str(r) => {
@@ -1742,6 +1848,7 @@ fn get_gsub_replacement(
                         let n = (next - b'0') as usize;
                         if n == 0 {
                             // %0 = whole match.
+                            check_piece_within(result.len(), match_end - match_start, allowance)?;
                             result.extend_from_slice(&src[match_start..match_end]);
                         } else {
                             // PUC-Rio push_onecapture: index = n-1
@@ -1750,6 +1857,11 @@ fn get_gsub_replacement(
                                 // i >= level: if i == 0 (cap_idx == 0 && no captures),
                                 // return whole match; otherwise error.
                                 if cap_idx == 0 && ms.captures.is_empty() {
+                                    check_piece_within(
+                                        result.len(),
+                                        match_end - match_start,
+                                        allowance,
+                                    )?;
                                     result.extend_from_slice(&src[match_start..match_end]);
                                 } else {
                                     return Err(LuaError::Runtime(RuntimeError {
@@ -1762,10 +1874,12 @@ fn get_gsub_replacement(
                                 let cap = ms.captures[cap_idx];
                                 match cap.len {
                                     CaptureLen::Finished(len) => {
+                                        check_piece_within(result.len(), len, allowance)?;
                                         result.extend_from_slice(&src[cap.start..cap.start + len]);
                                     }
                                     CaptureLen::Position => {
                                         let pos_str = format!("{}", cap.start + 1);
+                                        check_piece_within(result.len(), pos_str.len(), allowance)?;
                                         result.extend_from_slice(pos_str.as_bytes());
                                     }
                                     CaptureLen::Unfinished => {
@@ -1781,11 +1895,13 @@ fn get_gsub_replacement(
                         i += 2;
                         continue;
                     } else if next == b'%' {
+                        check_piece_within(result.len(), 1, allowance)?;
                         result.push(b'%');
                         i += 2;
                         continue;
                     }
                 }
+                check_piece_within(result.len(), 1, allowance)?;
                 result.push(repl_bytes[i]);
                 i += 1;
             }

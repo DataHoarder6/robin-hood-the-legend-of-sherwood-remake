@@ -444,6 +444,13 @@ pub fn lua_pcall(state: &mut LuaState) -> LuaResult<u32> {
             // Close upvalues opened during the failed call.
             state.close_upvalues(func_pos);
 
+            // A fatal budget error is not catchable: restore the saved
+            // state above and re-raise instead of returning (false, msg).
+            if matches!(err, LuaError::InstructionBudgetExceeded) {
+                state.error_object = None;
+                return Err(err);
+            }
+
             // Get the error value. Prefer the stored error object (from error()),
             // falling back to the error message string.
             let error_val = state.error_object.take().unwrap_or_else(|| {
@@ -511,6 +518,21 @@ pub fn lua_xpcall(state: &mut LuaState) -> LuaResult<u32> {
             Ok((1 + n_results) as u32)
         }
         Err(err) => {
+            // A fatal budget error is not catchable: do not run the error
+            // handler; restore the saved state and re-raise instead.
+            if matches!(err, LuaError::InstructionBudgetExceeded) {
+                state.ci = saved_ci;
+                state.base = state.call_stack[state.ci].base;
+                state.n_ccalls = saved_n_ccalls;
+                state.call_depth = saved_call_depth;
+                if state.ci < crate::vm::state::MAXCALLS {
+                    state.ci_overflow = false;
+                }
+                state.close_upvalues(func_pos);
+                state.error_object = None;
+                return Err(err);
+            }
+
             // Get the error value before modifying state.
             let error_val = state.error_object.take().unwrap_or_else(|| {
                 let r = state.gc.intern_string(err.to_string().as_bytes());
@@ -820,6 +842,13 @@ pub fn lua_unpack(state: &mut LuaState) -> LuaResult<u32> {
 
     #[allow(clippy::cast_sign_loss)]
     let n_usize = n as usize;
+    // `ensure_stack` resizes the value stack to `n` slots; reject a
+    // guest-sized `j - i` range that exceeds the allocation limit before
+    // growing the stack by it.
+    let stack_bytes = n_usize
+        .checked_mul(std::mem::size_of::<Val>())
+        .unwrap_or(usize::MAX);
+    state.gc.check_alloc_limit_for(stack_bytes)?;
     state.ensure_stack(state.top + n_usize);
 
     for k in i..=j {
