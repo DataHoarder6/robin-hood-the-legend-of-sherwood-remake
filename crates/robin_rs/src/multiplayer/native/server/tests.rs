@@ -47,6 +47,7 @@ fn dispatch_test_context() -> (super::ServerContext, Receiver<NetEvent>) {
         frame_cursor: Arc::new(AtomicU32::new(10)),
         initial_snapshot: Arc::new(StdMutex::new(None)),
         initial_snapshot_signal: Default::default(),
+        assets_digest: Arc::new(StdMutex::new(None)),
         session_seats: Default::default(),
         content: None,
         cancellation: Arc::new(super::AtomicBool::new(false)),
@@ -553,6 +554,10 @@ fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
         .initial_snapshot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
+    *context
+        .assets_digest
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some([3; 32]);
 
     let before = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
     let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer", false).unwrap();
@@ -619,6 +624,10 @@ fn active_replacement_queues_cached_begin_from_the_opening_path() {
         .initial_snapshot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
+    *context
+        .assets_digest
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some([3; 32]);
 
     let before = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
     let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer", false).unwrap();
@@ -694,6 +703,10 @@ fn evicted_owner_reclaim_sends_exactly_one_cached_begin() {
         .initial_snapshot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
+    *context
+        .assets_digest
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some([3; 32]);
 
     let before = crate::multiplayer::clock::try_current_epoch_ms().unwrap();
     let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer", false).unwrap();
@@ -726,6 +739,45 @@ fn evicted_owner_reclaim_sends_exactly_one_cached_begin() {
         epoch >= earliest && epoch <= latest,
         "the one cached BeginSim carries a single freshly computed epoch {epoch}, \
          expected within [{earliest}, {latest}]"
+    );
+}
+
+/// An opening snapshot must carry the host's sealed assets digest. With a
+/// cached snapshot but no seal, the opening fails loudly and the claimed
+/// seat is released rather than left held by a peer that never got in.
+#[test]
+fn opening_snapshot_without_sealed_assets_digest_is_refused_and_seat_released() {
+    let (context, _events) = dispatch_test_context();
+    let owner = PeerOwner::Native([24; 32]);
+    *context
+        .initial_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((54, vec![1, 2, 3]));
+    // The assets_digest slot deliberately stays unsealed (`None`).
+
+    let error = super::prepare_peer_session(&context, owner, "peer", false)
+        .expect_err("unsealed opening snapshot must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("has not sealed its level assets digest"),
+        "unexpected refusal: {error}"
+    );
+    // The refusal releases the claimed writer (the seat stays parked for
+    // an authenticated reconnect, per the existing release semantics);
+    // nothing may remain connected in simulation for this owner.
+    let peers = context.peers.lock();
+    let seat = peers
+        .sessions
+        .owner_seat(owner)
+        .expect("parked owner reservation is retained for reconnect");
+    assert!(
+        peers.sessions.sender(&seat).is_none(),
+        "refused opening must detach the claimed writer"
+    );
+    assert!(
+        !peers.sessions.is_sim_connected(&seat),
+        "refused opening must not connect the seat into simulation"
     );
 }
 
@@ -1738,6 +1790,7 @@ fn real_iroh_seat_connects_and_ready_begins_gameplay() {
             frame_cursor: Arc::new(AtomicU32::new(0)),
             initial_snapshot: Arc::new(StdMutex::new(None)),
             initial_snapshot_signal: Default::default(),
+            assets_digest: Arc::new(StdMutex::new(None)),
             session_seats: Default::default(),
         },
         None,
@@ -1812,6 +1865,7 @@ fn native_ticket_client_joins_real_iroh_host() {
             frame_cursor: Arc::new(AtomicU32::new(0)),
             initial_snapshot: Arc::new(StdMutex::new(None)),
             initial_snapshot_signal: Default::default(),
+            assets_digest: Arc::new(StdMutex::new(None)),
             session_seats: Default::default(),
         },
         None,
@@ -1882,6 +1936,7 @@ fn five_player_coop_routes_chat_and_peer_latency() {
             frame_cursor: Arc::new(AtomicU32::new(0)),
             initial_snapshot: Arc::new(StdMutex::new(None)),
             initial_snapshot_signal: Default::default(),
+            assets_digest: Arc::new(StdMutex::new(None)),
             session_seats: Default::default(),
         },
         None,
@@ -2270,6 +2325,7 @@ fn campaign_endpoint_survives_mission_rotation_and_frozen_addr_reconnects() {
             frame_cursor: Arc::new(AtomicU32::new(0)),
             initial_snapshot: Arc::new(StdMutex::new(None)),
             initial_snapshot_signal: Default::default(),
+            assets_digest: Arc::new(StdMutex::new(None)),
             session_seats: Default::default(),
         },
         None,
@@ -2304,6 +2360,7 @@ fn campaign_endpoint_survives_mission_rotation_and_frozen_addr_reconnects() {
             frame_cursor: Arc::new(AtomicU32::new(0)),
             initial_snapshot: Arc::new(StdMutex::new(None)),
             initial_snapshot_signal: Default::default(),
+            assets_digest: Arc::new(StdMutex::new(None)),
             session_seats: Default::default(),
         },
         None,

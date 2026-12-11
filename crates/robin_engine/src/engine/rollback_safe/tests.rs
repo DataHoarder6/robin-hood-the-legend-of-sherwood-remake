@@ -1232,6 +1232,7 @@ fn network_initial_snapshot_round_trips_typed_slot_zero_and_spatial_provenance_i
     let message = crate::multiplayer::NetMsg::InitialSnapshot {
         frame: 37,
         engine_bytes: engine.encode_native_snapshot(),
+        assets_digest: [9; 32],
     };
 
     let decoded_message = crate::multiplayer::decode_msg(&crate::multiplayer::encode_msg(&message))
@@ -1239,11 +1240,13 @@ fn network_initial_snapshot_round_trips_typed_slot_zero_and_spatial_provenance_i
     let crate::multiplayer::NetMsg::InitialSnapshot {
         frame,
         engine_bytes,
+        assets_digest,
     } = decoded_message
     else {
         panic!("network message changed variant")
     };
     assert_eq!(frame, 37);
+    assert_eq!(assets_digest, [9; 32]);
     let decoded = Engine::decode_native_snapshot(&engine_bytes)
         .expect("decode network-carried engine snapshot");
     assert_typed_sentinel_snapshot(&decoded, id);

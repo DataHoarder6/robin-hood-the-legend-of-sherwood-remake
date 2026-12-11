@@ -286,6 +286,7 @@ impl Link {
             .send(NetEvent::InitialSnapshot {
                 frame: RESTORED_FRAME,
                 engine_bytes: host.manager.engine.encode_native_snapshot(),
+                assets_digest: host.assets.assets_digest(None),
             })
             .unwrap();
         for message in self.recovery.messages() {
@@ -308,6 +309,7 @@ fn pair() -> (Peer, Peer, Link) {
         .send(NetEvent::InitialSnapshot {
             frame: RESTORED_FRAME,
             engine_bytes: host.manager.engine.encode_native_snapshot(),
+            assets_digest: host.assets.assets_digest(None),
         })
         .unwrap();
     // Model slow mission construction: the host cannot leave its start barrier.
@@ -728,6 +730,7 @@ fn a_lost_commit_cannot_suppress_the_replacement_missions_begin_sim() {
         .send(NetEvent::InitialSnapshot {
             frame: 0,
             engine_bytes: replacement.manager.engine.encode_native_snapshot(),
+            assets_digest: replacement.assets.assets_digest(None),
         })
         .unwrap();
     client.drain();
@@ -772,6 +775,7 @@ fn a_page_never_awaits_a_seat_that_is_still_waiting_for_begin_sim() {
         .send(NetEvent::InitialSnapshot {
             frame: 0,
             engine_bytes: host.manager.engine.encode_native_snapshot(),
+            assets_digest: host.assets.assets_digest(None),
         })
         .unwrap();
     client.drain();
@@ -964,6 +968,12 @@ fn one_robin_startup_scroll_reaches_both_players_in_authored_missions() {
             .send(NetEvent::InitialSnapshot {
                 frame: 0,
                 engine_bytes: host.manager.engine.encode_native_snapshot(),
+                assets_digest: assets.assets_digest(
+                    host.manager
+                        .engine
+                        .spellforge_package()
+                        .map(|package| package.sha256),
+                ),
             })
             .unwrap();
         let mut link = Link::default();

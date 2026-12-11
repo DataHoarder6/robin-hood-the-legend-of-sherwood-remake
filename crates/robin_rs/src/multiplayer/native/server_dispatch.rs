@@ -142,6 +142,7 @@ pub(super) async fn run_server_outgoing_pump(
             NetOutbound::InitialSnapshot {
                 frame,
                 engine_bytes,
+                assets_digest,
             } => {
                 // A peer can complete the handshake before mission
                 // setup has produced the frame-0 snapshot.  Push the
@@ -153,6 +154,7 @@ pub(super) async fn run_server_outgoing_pump(
                     NetMsg::InitialSnapshot {
                         frame,
                         engine_bytes,
+                        assets_digest,
                     },
                 );
             }
@@ -751,7 +753,8 @@ mod tests {
         assert_eq!(
             Delivery::for_message(&NetMsg::InitialSnapshot {
                 frame: 2,
-                engine_bytes: vec![1]
+                engine_bytes: vec![1],
+                assets_digest: [3; 32]
             }),
             Delivery::ReconnectRecoverable
         );

@@ -3238,6 +3238,7 @@ mod tests {
         assert!(saved_frame > 0);
         assert_eq!(startup.frame_number(), saved_frame);
         let (net, _incoming, outgoing, _, _) = robin_engine::multiplayer::NetChannels::new();
+        net.seal_level_assets(&assets);
         net.publish_startup_snapshot(startup.frame_number(), &engine)
             .unwrap();
         assert_eq!(net.current_frame(), saved_frame);
