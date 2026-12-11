@@ -39,6 +39,25 @@ pub use recorder::{ReplayRecorder, coherent_jsonl_prefix};
 /// rejecting an unterminated or hostile header before unbounded allocation.
 pub const REPLAY_HEADER_JSON_BYTE_LIMIT: u64 = 96 * 1024 * 1024;
 
+/// Per-line bound for JSONL frame records, sized by the same JSON-expansion
+/// arithmetic as the header: a frame line embeds at most one binary payload
+/// (a saved-game or native-engine snapshot byte array), and the formats that
+/// admit such payloads locally bound that binary at the same 16-MiB class as
+/// the Spellforge package (snapshot/package lanes), which expands to at most
+/// roughly 64 MiB as a JSON byte array. 96 MiB therefore covers a legitimate
+/// embedded snapshot plus metadata while still rejecting hostile lines
+/// before allocation. The in-memory replay spool mirrors this bound for its
+/// incomplete-line remainder.
+pub const REPLAY_FRAME_LINE_JSON_BYTE_LIMIT: u64 = 96 * 1024 * 1024;
+
+/// Total JSONL bound for the local reader: the 96 MiB header allowance above
+/// plus a 64 MiB record lane. The record lane matches the existing 64 MiB
+/// aggregate the mission-archive assembler already enforces when reading
+/// chunks back (`MAX_BYTES` in `replay_archive`) and the local compact
+/// lane's 64 MiB decompressed bound, so every replay those lanes accept is
+/// also accepted here. The in-memory spool's total cap mirrors this value.
+pub const REPLAY_JSONL_TOTAL_BYTE_LIMIT: u64 = REPLAY_HEADER_JSON_BYTE_LIMIT + 64 * 1024 * 1024;
+
 /// Header metadata for a replay file.
 #[derive(
     Clone,
@@ -683,19 +702,42 @@ impl ReplayData {
     }
 
     /// Load a replay from a JSONL reader.
-    pub fn from_reader(mut reader: impl BufRead) -> Result<Self, String> {
+    pub fn from_reader(reader: impl BufRead) -> Result<Self, String> {
+        Self::from_reader_capped(
+            reader,
+            REPLAY_HEADER_JSON_BYTE_LIMIT,
+            REPLAY_FRAME_LINE_JSON_BYTE_LIMIT,
+            REPLAY_JSONL_TOTAL_BYTE_LIMIT,
+        )
+    }
+
+    /// Bounded JSONL reader behind [`Self::from_reader`]; the explicit caps
+    /// let tests exercise the rejection paths without allocating hundreds of
+    /// megabytes. `total_limit` counts every byte read, header included,
+    /// while `line_limit` bounds each frame line's content (newline excluded).
+    fn from_reader_capped(
+        mut reader: impl BufRead,
+        header_limit: u64,
+        line_limit: u64,
+        total_limit: u64,
+    ) -> Result<Self, String> {
+        let mut total_bytes: u64 = 0;
         let mut header_bytes = Vec::new();
         let read = reader
             .by_ref()
-            .take(REPLAY_HEADER_JSON_BYTE_LIMIT.saturating_add(1))
+            .take(header_limit.saturating_add(1))
             .read_until(b'\n', &mut header_bytes)
             .map_err(|e| format!("read error: {e}"))?;
         if read == 0 {
             return Err("empty replay file".to_owned());
         }
-        if read as u64 > REPLAY_HEADER_JSON_BYTE_LIMIT {
+        total_bytes = total_bytes.saturating_add(read as u64);
+        if read as u64 > header_limit {
+            return Err(format!("replay header exceeds {header_limit} bytes"));
+        }
+        if total_bytes > total_limit {
             return Err(format!(
-                "replay header exceeds {REPLAY_HEADER_JSON_BYTE_LIMIT} bytes"
+                "replay JSONL exceeds {total_limit} bytes (at line 1)"
             ));
         }
         while matches!(header_bytes.last(), Some(b'\n' | b'\r')) {
@@ -720,20 +762,66 @@ impl ReplayData {
         let mut save_markers = BTreeMap::new();
         let mut load_backs = BTreeMap::new();
         let mut max_frame: u32 = 0;
-        let lines = reader.lines();
-        for (i, line) in lines.enumerate() {
-            let line = line.map_err(|e| format!("read error at line {}: {e}", i + 2))?;
-            if line.is_empty() {
+        // Read frame lines with explicit caps instead of `lines()`: each read
+        // is bounded by the per-line limit (plus its newline), and the running
+        // total is bounded by `total_limit`, so a hostile or corrupt local
+        // file cannot force unbounded allocation before it is rejected.
+        let mut line_number = 2usize;
+        loop {
+            let mut raw = Vec::new();
+            let read = reader
+                .by_ref()
+                .take(line_limit.saturating_add(2))
+                .read_until(b'\n', &mut raw)
+                .map_err(|e| format!("read error at line {line_number}: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(read as u64);
+            if total_bytes > total_limit {
+                return Err(format!(
+                    "replay JSONL exceeds {total_limit} bytes (at line {line_number})"
+                ));
+            }
+            let mut content = raw.as_slice();
+            if content.last() == Some(&b'\n') {
+                content = &content[..content.len() - 1];
+            }
+            if content.len() as u64 > line_limit {
+                return Err(format!(
+                    "bad line {line_number}: replay frame line exceeds {line_limit} bytes"
+                ));
+            }
+            if content.last() == Some(&b'\r') {
+                content = &content[..content.len() - 1];
+            }
+            if content.is_empty() {
+                line_number += 1;
                 continue;
             }
+            let line = std::str::from_utf8(content)
+                .map_err(|e| format!("bad line {line_number}: invalid UTF-8: {e}"))?;
             let rec: FrameRecord =
-                serde_json::from_str(&line).map_err(|e| format!("bad line {}: {e}", i + 2))?;
+                serde_json::from_str(line).map_err(|e| format!("bad line {line_number}: {e}"))?;
             max_frame = max_frame.max(rec.f + 1);
-            if let Some(h) = rec.h {
-                hashes.insert(rec.f, h);
+            // Duplicate h/sv/lb metadata is rejected like duplicate inputs:
+            // compact admission already refuses ambiguous metadata, so the
+            // JSONL lane must not silently keep the last value either.
+            if let Some(h) = rec.h
+                && hashes.insert(rec.f, h).is_some()
+            {
+                return Err(format!(
+                    "bad line {line_number}: duplicate hash for frame {}",
+                    rec.f
+                ));
             }
-            if let Some(sv) = rec.sv {
-                save_markers.insert(rec.f, sv);
+            if let Some(sv) = rec.sv
+                && save_markers.insert(rec.f, sv).is_some()
+            {
+                return Err(format!(
+                    "bad line {line_number}: duplicate save marker for frame {}",
+                    rec.f
+                ));
             }
             if let Some(lb) = rec.lb {
                 let pristine_restart = rec.f == 0
@@ -743,13 +831,16 @@ impl ReplayData {
                         .is_some_and(|marker| marker.timeline_frame == 0);
                 if lb.snapshot.is_none() && lb.to_frame >= rec.f && !pristine_restart {
                     return Err(format!(
-                        "bad line {}: load-back target {} is not before frame {}",
-                        i + 2,
-                        lb.to_frame,
+                        "bad line {line_number}: load-back target {} is not before frame {}",
+                        lb.to_frame, rec.f
+                    ));
+                }
+                if load_backs.insert(rec.f, lb).is_some() {
+                    return Err(format!(
+                        "bad line {line_number}: duplicate load-back for frame {}",
                         rec.f
                     ));
                 }
-                load_backs.insert(rec.f, lb);
             }
             for taint in rec.t {
                 header.rankability.include(taint);
@@ -758,11 +849,11 @@ impl ReplayData {
                 && frames.insert(rec.f, recorded_frame).is_some()
             {
                 return Err(format!(
-                    "bad line {}: duplicate simulation input for frame {}",
-                    i + 2,
+                    "bad line {line_number}: duplicate simulation input for frame {}",
                     rec.f
                 ));
             }
+            line_number += 1;
         }
         // Every load-back must reference a save marker recorded earlier in
         // this same file — playback pins engine state at marker frames and
@@ -1291,6 +1382,176 @@ mod tests {
         let error = ReplayData::from_reader(std::io::Cursor::new(input))
             .expect_err("current load-backs must identify Continue-slot behavior");
         assert!(error.contains("missing field `is_continue`"), "{error}");
+    }
+
+    fn jsonl_test_header(mission: &str) -> String {
+        serde_json::json!({
+            "mission_id": mission,
+            "mission_assets": test_mission_assets(mission),
+            "rng_seed": 7,
+            "sim_config": crate::engine::SimConfig::default(),
+            "spellforge_package": null,
+            "version": REPLAY_SCHEMA_VERSION,
+            "total_frames": 0,
+            "rankability": ReplayRankability::rankable(),
+            "campaign": bitcode::encode(&crate::campaign::Campaign::default()),
+        })
+        .to_string()
+    }
+
+    fn jsonl_frame_line(f: u32, timeline_before: u32) -> String {
+        serde_json::to_string(&FrameRecord {
+            f,
+            i: Some(ReplayFrame {
+                timeline_before,
+                timeline_after: timeline_before + 1,
+                input: SimulationFrameInput::default(),
+                host_controls: Vec::new(),
+            }),
+            h: None,
+            sv: None,
+            lb: None,
+            t: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    fn jsonl_record_line(rec: &FrameRecord) -> String {
+        serde_json::to_string(rec).unwrap()
+    }
+
+    #[test]
+    fn duplicate_lb_line_rejected() {
+        let mission = "duplicate-lb";
+        let marker = jsonl_record_line(&FrameRecord {
+            f: 0,
+            i: None,
+            h: None,
+            sv: Some(ReplaySaveMarker {
+                state_hash: 9,
+                timeline_frame: 0,
+            }),
+            lb: None,
+            t: Vec::new(),
+        });
+        let load_back = jsonl_record_line(&FrameRecord {
+            f: 1,
+            i: None,
+            h: None,
+            sv: None,
+            lb: Some(ReplayLoadBack {
+                snapshot: None,
+                to_frame: 0,
+                is_continue: false,
+            }),
+            t: Vec::new(),
+        });
+        let input = format!(
+            "{}\n{marker}\n{}\n{load_back}\n{load_back}\n{}\n",
+            jsonl_test_header(mission),
+            jsonl_frame_line(0, 0),
+            jsonl_frame_line(1, 0),
+        );
+        let error = ReplayData::from_reader(std::io::Cursor::new(input))
+            .expect_err("duplicate load-back lines must be rejected, not last-wins");
+        assert!(error.contains("duplicate load-back"), "{error}");
+    }
+
+    #[test]
+    fn oversized_frame_line_rejected_at_cap() {
+        // The public caps are tied to the header/archive lanes documented on
+        // the constants; the capped reader exercises the same rejection path
+        // `from_reader` delegates to, without allocating the full 96 MiB.
+        assert_eq!(REPLAY_FRAME_LINE_JSON_BYTE_LIMIT, 96 * 1024 * 1024);
+        assert_eq!(
+            REPLAY_JSONL_TOTAL_BYTE_LIMIT,
+            REPLAY_HEADER_JSON_BYTE_LIMIT + 64 * 1024 * 1024
+        );
+        let mission = "oversized-frame";
+        let input = format!(
+            "{}\n{{\"f\":0,\"pad\":\"{}\"}}\n",
+            jsonl_test_header(mission),
+            "x".repeat(64)
+        );
+        let error = ReplayData::from_reader_capped(
+            std::io::Cursor::new(input),
+            REPLAY_HEADER_JSON_BYTE_LIMIT,
+            32,
+            REPLAY_JSONL_TOTAL_BYTE_LIMIT,
+        )
+        .expect_err("a frame line over the cap must be rejected before parsing");
+        assert!(error.contains("exceeds"), "{error}");
+        assert!(error.contains("frame line"), "{error}");
+    }
+
+    #[test]
+    fn oversized_total_jsonl_rejected_at_cap() {
+        let mission = "oversized-total";
+        let input = format!(
+            "{}\n{}\n{}\n",
+            jsonl_test_header(mission),
+            jsonl_frame_line(0, 0),
+            jsonl_frame_line(1, 1),
+        );
+        let header_len = jsonl_test_header(mission).len() as u64 + 1;
+        let error = ReplayData::from_reader_capped(
+            std::io::Cursor::new(input),
+            REPLAY_HEADER_JSON_BYTE_LIMIT,
+            REPLAY_FRAME_LINE_JSON_BYTE_LIMIT,
+            header_len + 8,
+        )
+        .expect_err("total JSONL bytes over the cap must be rejected");
+        assert!(error.contains("exceeds"), "{error}");
+        assert!(error.contains("replay JSONL"), "{error}");
+    }
+
+    #[test]
+    fn duplicate_hash_and_save_marker_lines_rejected() {
+        let mission = "duplicate-metadata";
+        let marker = |hash| {
+            jsonl_record_line(&FrameRecord {
+                f: 0,
+                i: None,
+                h: None,
+                sv: Some(ReplaySaveMarker {
+                    state_hash: hash,
+                    timeline_frame: 0,
+                }),
+                lb: None,
+                t: Vec::new(),
+            })
+        };
+        let hash = |value| {
+            jsonl_record_line(&FrameRecord {
+                f: 0,
+                i: None,
+                h: Some(value),
+                sv: None,
+                lb: None,
+                t: Vec::new(),
+            })
+        };
+        let duplicate_marker = format!(
+            "{}\n{}\n{}\n{}\n",
+            jsonl_test_header(mission),
+            marker(1),
+            marker(2),
+            jsonl_frame_line(0, 0),
+        );
+        let error = ReplayData::from_reader(std::io::Cursor::new(duplicate_marker))
+            .expect_err("duplicate save markers must be rejected, not last-wins");
+        assert!(error.contains("duplicate save marker"), "{error}");
+
+        let duplicate_hash = format!(
+            "{}\n{}\n{}\n{}\n",
+            jsonl_test_header(mission),
+            hash(1),
+            hash(2),
+            jsonl_frame_line(0, 0),
+        );
+        let error = ReplayData::from_reader(std::io::Cursor::new(duplicate_hash))
+            .expect_err("duplicate hashes must be rejected, not last-wins");
+        assert!(error.contains("duplicate hash"), "{error}");
     }
 
     #[test]
