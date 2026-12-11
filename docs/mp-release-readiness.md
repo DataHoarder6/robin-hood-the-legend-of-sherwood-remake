@@ -463,6 +463,16 @@ build/release/CI audit; tick hotspot code audit.
   `get-replay` returns the empty-recording error); wasm target check passed;
   docs corrected. One merge conflict resolved by coordinator
   (`server_protocol.rs` constants, `replay_init.rs` recorder block).
+- **StateHash/BeginSim clock windows integrated** (`6c34ca3c2`→`19d6bd2b0`;
+  coordinator-verified multiplayer 262 + timing 20 green):
+  `accept_schedule` now bounds host clock samples at the single timing
+  choke point — future frame ≤ local+25 (STATE_HASH_INTERVAL, the existing
+  prediction horizon), delay ≤400ms (slow-motion frame, the provable
+  honest maximum — the brief's suggested 80ms would have rejected honest
+  slow-mo) — rejected samples warn and leave last-good schedule untouched.
+  BeginSim start >30s in the future refused at admission (never clamped:
+  local rewrite would split start frames); distant-past starts still
+  admitted (cannot freeze; cached-begin replay legitimately carries them).
 - **Lazy encode + presentation refresh integrated**
   (`95f6f4686`→`30e51a48d`, `96145cc1f`→`c6047407f`; coordinator-verified
   multiplayer 244, rollback 106, interactive 14 green):
