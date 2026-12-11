@@ -102,10 +102,10 @@ fn create_and_sync_ancestors(
         // `missing` is deepest-first; create shallowest-first. A level a
         // concurrent creator already made is not an error.
         for dir in missing.iter().rev() {
-            if let Err(error) = fs::create_dir(dir) {
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(error);
-                }
+            if let Err(error) = fs::create_dir(dir)
+                && error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(error);
             }
             let owner = dir
                 .parent()
