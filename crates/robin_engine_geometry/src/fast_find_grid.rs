@@ -3405,6 +3405,36 @@ impl FastFindGrid {
     /// Motion-grid lines are deliberately not consulted here. They belong to
     /// the separate 2D movement paths; the original game's 3D path gathers
     /// only sight obstacles of `type_filter` and tests the ray against them.
+    ///
+    /// Candidate selection: every obstacle registered in the grid blocks
+    /// overlapping the segment's ground-plane bounding box, across **all**
+    /// layers (non-projection obstacles live in layer-0 blocks, projection
+    /// areas in their own layer's blocks — see [`Self::add_obstacle_index`]),
+    /// plus every dynamic obstacle, which is never grid-registered.
+    /// [`crate::sight_obstacle::SightObstacle::is_blocking_ray_3d`] then
+    /// runs the exact test on each candidate.
+    ///
+    /// Why the segment bbox is a conservative superset: an obstacle can
+    /// only block the ray if `is_blocking_ray_3d` does not trivially
+    /// reject it, i.e. the segment's endpoints are not both strictly on
+    /// one side of its `box_ground` — which means the segment bbox and
+    /// `box_ground` intersect (closed boxes, so a boundary touch counts).
+    /// Registration puts an obstacle in every cell its `box_ground`
+    /// overlaps and the query walks every cell the segment bbox overlaps;
+    /// because cell ranges are inclusive `floor(coord / 64)` ranges, any
+    /// intersection point inside the grid lies in a cell both ranges share.
+    ///
+    /// Caller invariant: the static obstacles in `obstacles` must be the
+    /// ones registered in this grid (level loading registers the full
+    /// static list). Dynamic obstacles need no registration.
+    ///
+    /// Fallback: when the grid cannot carry that invariant — unloaded or
+    /// unsized grid, missing layer/block storage, a non-finite segment, or
+    /// a segment extending outside the grid extent — this delegates to
+    /// the brute-force [`crate::sight_obstacle::is_reachable_3d`] scan so
+    /// the result is unchanged. The boolean result is order-independent,
+    /// and the candidate-restricted helper applies the same active/type
+    /// filtering, ground-crossing rejection, and parity capture.
     #[track_caller]
     pub fn is_reachable_3d(
         &self,
@@ -3415,7 +3445,67 @@ impl FastFindGrid {
     ) -> bool {
         let origin_arr = [origin.x, origin.y, origin.z];
         let dest_arr = [destination.x, destination.y, destination.z];
-        crate::sight_obstacle::is_reachable_3d(obstacles, origin_arr, dest_arr, type_filter)
+
+        let layer_count = self.level.layers.len();
+        let expected_blocks =
+            layer_count * self.level.grid_width as usize * self.level.grid_height as usize;
+        let grid_width = self.level.grid_width as f32 * GRID_CELL_SIZE_F;
+        let grid_height = self.level.grid_height as f32 * GRID_CELL_SIZE_F;
+        let segment_inside_grid = [
+            origin.x,
+            origin.y,
+            origin.z,
+            destination.x,
+            destination.y,
+            destination.z,
+        ]
+        .iter()
+        .all(|value| value.is_finite())
+            && origin.x >= 0.0
+            && destination.x >= 0.0
+            && origin.y >= 0.0
+            && destination.y >= 0.0
+            && origin.x <= grid_width
+            && destination.x <= grid_width
+            && origin.y <= grid_height
+            && destination.y <= grid_height;
+        if layer_count == 0
+            || self.level.grid_width == 0
+            || self.level.grid_height == 0
+            || self.level.blocks.len() < expected_blocks
+            || !segment_inside_grid
+        {
+            return crate::sight_obstacle::is_reachable_3d(
+                obstacles,
+                origin_arr,
+                dest_arr,
+                type_filter,
+            );
+        }
+
+        let segment_bbox = GroundBBox::from_coords(
+            origin.x.min(destination.x),
+            origin.y.min(destination.y),
+            origin.x.max(destination.x),
+            origin.y.max(destination.y),
+        );
+        let mut candidates: Vec<usize> = Vec::new();
+        for layer in 0..layer_count {
+            for idx in self.get_obstacle_indices(layer as u16, &segment_bbox) {
+                let idx = usize::from(idx);
+                if !candidates.contains(&idx) {
+                    candidates.push(idx);
+                }
+            }
+        }
+
+        crate::sight_obstacle::is_reachable_3d_with_candidates(
+            obstacles,
+            origin_arr,
+            dest_arr,
+            type_filter,
+            &candidates,
+        )
     }
 
     /// Find the earliest intersection ratio along a trajectory segment
@@ -5420,5 +5510,523 @@ mod tests {
         );
         assert!(clear_high, "ray above the top plane should pass");
         assert!(impact_high.is_none());
+    }
+
+    // ── Grid-culled 3D sight reachability (segment-bbox candidates) ──
+
+    fn los_cull_box_obstacle(
+        id: u32,
+        x_min: f32,
+        y_min: f32,
+        x_max: f32,
+        y_max: f32,
+        z_bottom: f32,
+        z_top: f32,
+        obstacle_type: u32,
+    ) -> crate::sight_obstacle::SightObstacle {
+        use crate::sight_obstacle::{ObstaclePoint, SightObstacle};
+
+        let mut obs = SightObstacle::new(id, obstacle_type);
+        obs.obstacle_points = [
+            (x_min, y_min),
+            (x_max, y_min),
+            (x_max, y_max),
+            (x_min, y_max),
+        ]
+        .into_iter()
+        .map(|(x, y)| ObstaclePoint {
+            x,
+            y,
+            z_top,
+            z_bottom,
+        })
+        .collect();
+        obs.top_plane_points = [
+            [x_min, y_min, z_top],
+            [x_max, y_min, z_top],
+            [x_min, y_max, z_top],
+        ];
+        obs.bottom_plane_points = [
+            [x_min, y_min, z_bottom],
+            [x_max, y_min, z_bottom],
+            [x_min, y_max, z_bottom],
+        ];
+        obs.rebuild_geometry();
+        obs
+    }
+
+    fn los_cull_grid() -> FastFindGrid {
+        let mut grid = FastFindGrid::new();
+        // 16x16 cells of map area (1024x1024) plus the +4-row pad.
+        grid.size_map(16, 16);
+        grid.allocate_layers(3);
+        grid
+    }
+
+    /// Register statics exactly the way level loading does; dynamics are
+    /// deliberately left unregistered.
+    fn register_los_cull_statics(
+        grid: &mut FastFindGrid,
+        statics: &[crate::sight_obstacle::SightObstacle],
+    ) {
+        for (idx, obs) in statics.iter().enumerate() {
+            grid.add_obstacle_index(
+                crate::sight_obstacle::SightObstacleIndex::new(idx as u32)
+                    .expect("los-cull fixture index"),
+                obs.projection_area_ref().map(|area| area.layer),
+                &obs.box_ground,
+            );
+        }
+    }
+
+    fn assert_los_cull_matches_brute_force(
+        grid: &FastFindGrid,
+        obstacles: crate::sight_obstacle::ObstacleList<'_>,
+        origin: crate::coordinates::WorldPoint3D,
+        destination: crate::coordinates::WorldPoint3D,
+        type_mask: u32,
+    ) -> bool {
+        let expected = crate::sight_obstacle::is_reachable_3d(
+            obstacles,
+            [origin.x, origin.y, origin.z],
+            [destination.x, destination.y, destination.z],
+            type_mask,
+        );
+        let actual = grid.is_reachable_3d(origin, destination, type_mask, obstacles);
+        assert_eq!(
+            actual, expected,
+            "culled result differs from brute force: origin={origin:?} destination={destination:?} mask={type_mask:#x}"
+        );
+        actual
+    }
+
+    struct LosCullRng(u64);
+
+    impl LosCullRng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 32) as u32
+        }
+
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * (self.next_u32() as f32 / u32::MAX as f32)
+        }
+    }
+
+    #[test]
+    fn reachable_3d_grid_cull_matches_brute_force_on_random_fixtures() {
+        use crate::coordinates::WorldPoint3D;
+        use crate::sight_obstacle::{
+            ObstacleList, SIGHTOBSTACLE_OPAQUE, SIGHTOBSTACLE_PROJECTION_AREA,
+            SIGHTOBSTACLE_SHIELD, SIGHTOBSTACLE_SOLID,
+        };
+
+        let mut rng = LosCullRng(0x5eed_1234_5678_9abc);
+        let mut statics = Vec::new();
+        for i in 0..36_u32 {
+            let x_min = rng.range(0.0, 880.0);
+            let y_min = rng.range(0.0, 880.0);
+            let z_bottom = if i % 4 == 0 { 5.0 } else { 0.0 };
+            let obstacle_type = match i % 4 {
+                0 => SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_OPAQUE,
+                1 => SIGHTOBSTACLE_SOLID,
+                2 => SIGHTOBSTACLE_OPAQUE,
+                _ => SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_OPAQUE | SIGHTOBSTACLE_SHIELD,
+            };
+            statics.push(los_cull_box_obstacle(
+                i,
+                x_min,
+                y_min,
+                x_min + rng.range(8.0, 180.0),
+                y_min + rng.range(8.0, 180.0),
+                z_bottom,
+                z_bottom + rng.range(2.0, 40.0),
+                obstacle_type,
+            ));
+        }
+        // A projection-area obstacle registered only on layer 1: a cull
+        // that only walks layer 0 would miss it.
+        let mut projection = los_cull_box_obstacle(
+            100,
+            300.0,
+            300.0,
+            520.0,
+            520.0,
+            0.0,
+            25.0,
+            SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_OPAQUE | SIGHTOBSTACLE_PROJECTION_AREA,
+        );
+        projection.set_projection_area_ref(
+            crate::position_interface::Layer::new(1).expect("projection layer 1"),
+            SectorIndex::new(0).expect("projection sector 0"),
+        );
+        statics.push(projection);
+
+        // Dynamics are not registered in the grid (mirroring level load);
+        // the culled path must still consider every one of them.
+        let dynamics = vec![
+            los_cull_box_obstacle(
+                200,
+                700.0,
+                100.0,
+                820.0,
+                220.0,
+                0.0,
+                30.0,
+                SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_OPAQUE,
+            ),
+            los_cull_box_obstacle(
+                201,
+                100.0,
+                700.0,
+                220.0,
+                820.0,
+                10.0,
+                40.0,
+                SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_SHIELD,
+            ),
+        ];
+        let static_active: Vec<bool> = statics
+            .iter()
+            .enumerate()
+            .map(|(i, _)| i % 5 != 0)
+            .collect();
+        let obstacles = ObstacleList {
+            static_obstacles: &statics,
+            dynamic_obstacles: &dynamics,
+            static_active: &static_active,
+        };
+
+        let mut grid = los_cull_grid();
+        register_los_cull_statics(&mut grid, &statics);
+
+        let mut blocked = 0_usize;
+        let mut clear = 0_usize;
+        for case in 0..240_u32 {
+            let origin = WorldPoint3D::new(
+                rng.range(0.0, 1024.0),
+                rng.range(0.0, 1024.0),
+                rng.range(0.0, 50.0),
+            );
+            let mut destination = WorldPoint3D::new(
+                rng.range(0.0, 1024.0),
+                rng.range(0.0, 1024.0),
+                rng.range(0.0, 50.0),
+            );
+            if case % 10 == 0 {
+                destination = origin;
+            } else if case % 17 == 0 {
+                destination.y = origin.y;
+            } else if case % 23 == 0 {
+                // Ground-crossing segment: brute force rejects outright.
+                destination.z = -5.0;
+            }
+            for mask in [
+                SIGHTOBSTACLE_OPAQUE,
+                SIGHTOBSTACLE_SOLID,
+                SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_OPAQUE,
+            ] {
+                let reachable = assert_los_cull_matches_brute_force(
+                    &grid,
+                    obstacles,
+                    origin,
+                    destination,
+                    mask,
+                );
+                if reachable {
+                    clear += 1;
+                } else {
+                    blocked += 1;
+                }
+            }
+        }
+        assert!(
+            blocked > 0 && clear > 0,
+            "fixture must exercise both outcomes (blocked={blocked}, clear={clear})"
+        );
+    }
+
+    #[test]
+    fn reachable_3d_grid_cull_edge_cases_match_brute_force() {
+        use crate::coordinates::WorldPoint3D;
+        use crate::sight_obstacle::{
+            ObstacleList, SIGHTOBSTACLE_OPAQUE, SIGHTOBSTACLE_PROJECTION_AREA,
+            SIGHTOBSTACLE_SHIELD, SIGHTOBSTACLE_SOLID,
+        };
+        let solid_opaque = SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_OPAQUE;
+
+        // Segment bbox exactly touching the obstacle AABB at a cell
+        // boundary (x=64): segment and obstacle share only cell column 1.
+        {
+            let statics = [los_cull_box_obstacle(
+                0,
+                64.0,
+                64.0,
+                128.0,
+                128.0,
+                0.0,
+                10.0,
+                solid_opaque,
+            )];
+            let obstacles = ObstacleList::from_slice_all_active(&statics);
+            let mut grid = los_cull_grid();
+            register_los_cull_statics(&mut grid, &statics);
+
+            let reached = assert_los_cull_matches_brute_force(
+                &grid,
+                obstacles,
+                WorldPoint3D::new(0.0, 96.0, 2.5),
+                WorldPoint3D::new(64.0, 96.0, 2.5),
+                solid_opaque,
+            );
+            assert!(!reached, "endpoint on the obstacle edge must block");
+            let reached = assert_los_cull_matches_brute_force(
+                &grid,
+                obstacles,
+                WorldPoint3D::new(192.0, 96.0, 2.5),
+                WorldPoint3D::new(128.0, 96.0, 2.5),
+                solid_opaque,
+            );
+            assert!(!reached, "endpoint on the far edge must block");
+
+            // Zero-length segments: inside (below top: still clear, no
+            // edge is crossed), on the edge, above the obstacle, outside.
+            for point in [
+                WorldPoint3D::new(96.0, 96.0, 2.5),
+                WorldPoint3D::new(64.0, 96.0, 2.5),
+                WorldPoint3D::new(96.0, 96.0, 20.0),
+                WorldPoint3D::new(10.0, 10.0, 2.5),
+            ] {
+                assert_los_cull_matches_brute_force(&grid, obstacles, point, point, solid_opaque);
+            }
+        }
+
+        // Obstacle AABB overlaps the segment bbox but the segment itself
+        // misses the polygon, and a segment over the top plane: candidates
+        // are exact-tested, so neither may false-block.
+        {
+            let statics = [los_cull_box_obstacle(
+                0,
+                70.0,
+                10.0,
+                90.0,
+                30.0,
+                0.0,
+                10.0,
+                solid_opaque,
+            )];
+            let obstacles = ObstacleList::from_slice_all_active(&statics);
+            let mut grid = los_cull_grid();
+            register_los_cull_statics(&mut grid, &statics);
+
+            let reached = assert_los_cull_matches_brute_force(
+                &grid,
+                obstacles,
+                WorldPoint3D::new(0.0, 0.0, 2.5),
+                WorldPoint3D::new(200.0, 200.0, 2.5),
+                solid_opaque,
+            );
+            assert!(reached, "diagonal missing the box must stay clear");
+            let reached = assert_los_cull_matches_brute_force(
+                &grid,
+                obstacles,
+                WorldPoint3D::new(0.0, 20.0, 20.0),
+                WorldPoint3D::new(200.0, 20.0, 20.0),
+                solid_opaque,
+            );
+            assert!(reached, "ray over the top plane must stay clear");
+        }
+
+        // Dynamics are always considered even though never registered;
+        // the type mask still filters them exactly as brute force does.
+        {
+            let statics = [los_cull_box_obstacle(
+                0,
+                800.0,
+                800.0,
+                900.0,
+                900.0,
+                0.0,
+                10.0,
+                solid_opaque,
+            )];
+            let dynamics = [
+                los_cull_box_obstacle(1, 100.0, 100.0, 200.0, 200.0, 0.0, 10.0, solid_opaque),
+                los_cull_box_obstacle(
+                    2,
+                    300.0,
+                    300.0,
+                    400.0,
+                    400.0,
+                    0.0,
+                    10.0,
+                    SIGHTOBSTACLE_SOLID | SIGHTOBSTACLE_SHIELD,
+                ),
+            ];
+            let obstacles = ObstacleList {
+                static_obstacles: &statics,
+                dynamic_obstacles: &dynamics,
+                static_active: &[true],
+            };
+            let mut grid = los_cull_grid();
+            register_los_cull_statics(&mut grid, &statics);
+
+            let reached = assert_los_cull_matches_brute_force(
+                &grid,
+                obstacles,
+                WorldPoint3D::new(50.0, 150.0, 2.5),
+                WorldPoint3D::new(250.0, 150.0, 2.5),
+                SIGHTOBSTACLE_OPAQUE,
+            );
+            assert!(!reached, "unregistered dynamic must still block");
+            for (mask, expected) in [(SIGHTOBSTACLE_OPAQUE, true), (SIGHTOBSTACLE_SOLID, false)] {
+                let reached = assert_los_cull_matches_brute_force(
+                    &grid,
+                    obstacles,
+                    WorldPoint3D::new(250.0, 350.0, 2.5),
+                    WorldPoint3D::new(450.0, 350.0, 2.5),
+                    mask,
+                );
+                assert_eq!(reached, expected);
+            }
+        }
+
+        // Inactive statics and type filtering behave exactly as brute force.
+        {
+            let statics = [los_cull_box_obstacle(
+                0,
+                100.0,
+                40.0,
+                200.0,
+                160.0,
+                0.0,
+                10.0,
+                SIGHTOBSTACLE_SOLID,
+            )];
+            let mut grid = los_cull_grid();
+            register_los_cull_statics(&mut grid, &statics);
+            let origin = WorldPoint3D::new(50.0, 100.0, 2.5);
+            let destination = WorldPoint3D::new(250.0, 100.0, 2.5);
+
+            let inactive = ObstacleList {
+                static_obstacles: &statics,
+                dynamic_obstacles: &[],
+                static_active: &[false],
+            };
+            let reached = assert_los_cull_matches_brute_force(
+                &grid,
+                inactive,
+                origin,
+                destination,
+                SIGHTOBSTACLE_SOLID,
+            );
+            assert!(reached, "inactive obstacle must not block");
+
+            let active = ObstacleList::from_slice_all_active(&statics);
+            let reached = assert_los_cull_matches_brute_force(
+                &grid,
+                active,
+                origin,
+                destination,
+                solid_opaque,
+            );
+            assert!(reached, "solid-only obstacle must not block opaque query");
+            let reached = assert_los_cull_matches_brute_force(
+                &grid,
+                active,
+                origin,
+                destination,
+                SIGHTOBSTACLE_SOLID,
+            );
+            assert!(!reached, "solid obstacle must block solid query");
+        }
+
+        // Projection-area obstacle registered only on its own layer.
+        {
+            let mut projection = los_cull_box_obstacle(
+                0,
+                100.0,
+                100.0,
+                200.0,
+                200.0,
+                0.0,
+                10.0,
+                solid_opaque | SIGHTOBSTACLE_PROJECTION_AREA,
+            );
+            projection.set_projection_area_ref(
+                crate::position_interface::Layer::new(1).expect("projection layer 1"),
+                SectorIndex::new(0).expect("projection sector 0"),
+            );
+            let statics = [projection];
+            let obstacles = ObstacleList::from_slice_all_active(&statics);
+            let mut grid = los_cull_grid();
+            register_los_cull_statics(&mut grid, &statics);
+
+            let reached = assert_los_cull_matches_brute_force(
+                &grid,
+                obstacles,
+                WorldPoint3D::new(50.0, 150.0, 2.5),
+                WorldPoint3D::new(250.0, 150.0, 2.5),
+                SIGHTOBSTACLE_OPAQUE,
+            );
+            assert!(!reached, "layer-1 projection obstacle must block");
+        }
+
+        // Fallbacks must reproduce brute force exactly: unloaded grid,
+        // segment partly off-grid, non-finite segment, ground crossing.
+        {
+            let statics = [los_cull_box_obstacle(
+                0,
+                100.0,
+                100.0,
+                200.0,
+                200.0,
+                0.0,
+                10.0,
+                solid_opaque,
+            )];
+            let obstacles = ObstacleList::from_slice_all_active(&statics);
+            let origin = WorldPoint3D::new(50.0, 150.0, 2.5);
+            let destination = WorldPoint3D::new(250.0, 150.0, 2.5);
+
+            let reached = assert_los_cull_matches_brute_force(
+                &FastFindGrid::new(),
+                obstacles,
+                origin,
+                destination,
+                solid_opaque,
+            );
+            assert!(!reached, "unloaded grid must fall back to the full scan");
+
+            let mut grid = los_cull_grid();
+            register_los_cull_statics(&mut grid, &statics);
+            let reached = assert_los_cull_matches_brute_force(
+                &grid,
+                obstacles,
+                WorldPoint3D::new(-50.0, 150.0, 2.5),
+                destination,
+                solid_opaque,
+            );
+            assert!(!reached, "off-grid segment must fall back to the full scan");
+
+            assert_los_cull_matches_brute_force(
+                &grid,
+                obstacles,
+                WorldPoint3D::new(f32::NAN, 150.0, 2.5),
+                destination,
+                solid_opaque,
+            );
+            let reached = assert_los_cull_matches_brute_force(
+                &grid,
+                obstacles,
+                WorldPoint3D::new(50.0, 150.0, 5.0),
+                WorldPoint3D::new(250.0, 150.0, -5.0),
+                solid_opaque,
+            );
+            assert!(!reached, "ground-crossing ray must be rejected");
+        }
     }
 }
