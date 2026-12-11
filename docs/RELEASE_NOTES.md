@@ -525,6 +525,64 @@ Tag summary: v0.10.0
 
 ### What's new
 
+- **Non-lethal Merry Men.** A new `Unhorse` command (default key `U`, applied
+  to the hovered soldier) dismounts a live rider without spending life points,
+  causing unconsciousness, or leaving a corpse. Two opt-in gameplay options
+  also spare lethal blows: “Knock out instead of kill” leaves a hostile NPC
+  alive but unconscious, and “Unhorse instead of kill” dismounts a rider and
+  leaves them conscious. Both default off, so original-parity sessions and
+  existing profiles keep every shipped death; they are authoritative
+  simulation settings and travel in commands, snapshots, replays and peer
+  snapshots. The HUD shows a small outline-coloured badge while either option
+  is active.
+- **Authored delayed patch triggers.** Level descriptors may declare
+  `DelayedPatchTrigger` metadata on a patch (target handle, callback name and
+  authored frame delay). With reversible background patches enabled, level
+  loading records that metadata as the patch's remembered activation target,
+  so a delayed `ApplyPatch` callback replays only the patch effect instead of
+  re-running mission-only messages and one-shot variables. Existing binary
+  levels without the metadata keep dynamic discovery unchanged.
+- **Player-configurable outline colour.** Options → Gameplay offers a
+  presentation-only outline palette (Classic green, Amber, Cyan, Violet), also
+  used by the new HUD badge. Every palette entry is checked with a WCAG 2.1
+  contrast calculation against the shipped in-game background colours and must
+  reach 3:1; a colour failing that check falls back to the native green in the
+  renderer. This changes no engine state, save, replay or state hash.
+- **Freely walkable world-space Hall of Deeds:** the campaign manager's Walk
+  the Hall action (or `H`) replaces the modal exhibit grid with projected
+  world-space alcoves. WASD or arrow keys move a visitor, the camera follows,
+  and Enter inspects the nearby exhibit; clicking and double-clicking also
+  select or open exhibits. It is browse-only from every entry point and never
+  commits a mission or touches campaign rewards. The original modal grid keeps
+  its keyboard and pointer flow. See [campaign history](slop/CAMPAIGN_HISTORY.md#freely-walkable-world-space-hall-of-deeds).
+- **Localized campaign manager and save recovery:** campaign tabs, mission
+  status and kind words, history captions, outcomes, recording states, hall
+  hints, and the save-store recovery sentence come from the port text
+  catalogue. German translations are embedded for the shipped German locale;
+  other untranslated locales use the catalogue's complete English rows. The
+  recovery guidance keeps the exact backend diagnostic and its no-files-reset
+  guarantee in every language.
+- **VQ sprite context-model codec** (`robin_assets::sprite_codec`, re-exported
+  from `robin_asset_codecs`). Adaptive PPM + range coder over tile-index grids
+  with cross-variant base and second-hub contexts. It is **wired into the
+  shipping schema**: `convert_datadir` writes one blob per RHS chunk, mission
+  install materializes the exact tile grids, and variant chunks declare their
+  family-hub chunks as explicit dependencies. Shipped since datadir/mission
+  schema v9/v10 (star-2), with the match-gated bitstream in v17; today's wire
+  is datadir v25 / mission v16. Measures the full character corpus at roughly
+  2.3x smaller than zstd-19, and family variants at ~3.9x. Frozen
+  blob/wire/pixel/simulation-hash contracts live in
+  `crates/robin_assets/src/shipping_v18_contract.rs`; measurements and history
+  are in `docs/COMPRESSION.md`.
+- **Signed matchmaking announcements.** A host signs every lobby announcement
+  and start signal with the persistent game identity key whose public half is
+  the advertised endpoint id. Peers verify that signature against the id in
+  the listing before the game ever appears in the browser: unsigned, altered,
+  or wrong-key announcements are dropped with a warning, so a gossip peer can
+  neither advertise a game under another endpoint nor redirect a joined seat's
+  connect address. The signature binds the mission, rules, player count, host
+  content and network protocol version as well as the id. The wire protocol
+  moves to version 77; older clients cannot join a newer session.
 
 ### Source commits
 

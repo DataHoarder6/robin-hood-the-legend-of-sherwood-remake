@@ -359,7 +359,15 @@
       "70ca63ab8f8b",
       "de9537930645"
     ],
-    "new_features": []
+    "new_features": [
+      "Non-lethal Merry Men.",
+      "Authored delayed patch triggers.",
+      "Player-configurable outline colour.",
+      "Freely walkable world-space Hall of Deeds:",
+      "Localized campaign manager and save recovery:",
+      "VQ sprite context-model codec",
+      "Signed matchmaking announcements."
+    ]
   },
   "v0.2.0": {
     "commits": [
