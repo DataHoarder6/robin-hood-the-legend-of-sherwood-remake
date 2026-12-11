@@ -1600,6 +1600,23 @@ pub(super) fn drain_mission_network(
         }
         drain.admission_events = filtered;
     }
+    // Refuse a BeginSim whose start epoch is beyond the skew window before
+    // it is stored: stored raw, it would hold this peer at the gate until
+    // the admission watchdog kills the session. Runs on the filtered list,
+    // so dropped duplicate cached begins are never skew-checked.
+    for event in &drain.admission_events {
+        if let MultiplayerAdmissionEvent::BeginSim {
+            frame,
+            start_epoch_ms,
+        } = event
+        {
+            timeline.multiplayer().checked_begin_sim_start(
+                *frame,
+                *start_epoch_ms,
+                now_epoch_ms,
+            )?;
+        }
+    }
     timeline.apply_multiplayer_admission_events(&drain.admission_events)?;
     if let Some(frame) = drain.adopted_frame {
         timeline.adopt_frame(super::runtime::TimelineFrame::from_wire(frame));
