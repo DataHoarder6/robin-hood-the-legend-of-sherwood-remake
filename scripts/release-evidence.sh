@@ -98,14 +98,20 @@ gate_log=${TMPDIR:-/tmp}/robin-release-gate-$short.log
 # The hourly prune keeps only build copies whose name matches a live local
 # worktree. Without one, it deletes this script's private copy mid-compile
 # (observed 2026-11-24: "No such file or directory" while building robin_rs).
-# Register the copy's name as a worktree for the run's lifetime, then remove it.
-keep_worktree=$repository/.worktrees/$copy_name
-created_keep=0
-if [ ! -d "$keep_worktree/.git" ]; then
-    git -C "$repository" worktree add --detach --quiet "$keep_worktree" "$candidate" ||
-        die 'keep-worktree-failed'
-    created_keep=1
-fi
+# Register each copy name this run syncs as a worktree for the run's
+# lifetime, then remove it: gate-shared for the release build, and the
+# e2e checkout the release gate runs the corpus in. The e2e copy was
+# unowned, and the prune deleted it between its sync and the first rows
+# (2026-12-11: 21 rows failed on the missing checkout).
+keep_worktrees=()
+for keep_name in "$copy_name" e2e; do
+    keep_path=$repository/.worktrees/$keep_name
+    if [ ! -d "$keep_path/.git" ]; then
+        git -C "$repository" worktree add --detach --quiet "$keep_path" "$candidate" ||
+            die 'keep-worktree-failed'
+        keep_worktrees+=("$keep_path")
+    fi
+done
 cleanup() {
     # The logs are scratch on every path. The summary is scratch only until
     # the hand-over point below: after it, the printed path must stay valid
@@ -114,9 +120,9 @@ cleanup() {
     if [ "$summary_preserved" -eq 0 ]; then
         rm -f -- "$summary_file"
     fi
-    if [ "$created_keep" -eq 1 ]; then
-        git -C "$repository" worktree remove --force "$keep_worktree" >/dev/null 2>&1 || true
-    fi
+    for keep_path in "${keep_worktrees[@]}"; do
+        git -C "$repository" worktree remove --force "$keep_path" >/dev/null 2>&1 || true
+    done
 }
 trap cleanup EXIT
 
