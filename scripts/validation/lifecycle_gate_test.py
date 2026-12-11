@@ -230,40 +230,60 @@ class LifecycleGateTests(unittest.TestCase):
         artifact.write_bytes(b"fixture wasm")
         event = {"reason": "compiler-artifact", "target": {"name": "robin_rs"},
                  "profile": {"test": True}, "executable": str(artifact)}
+        engine_event = {"reason": "compiler-artifact", "target": {"name": "robin_engine"},
+                        "profile": {"test": True}, "executable": str(artifact)}
         cases = ["web_audio_backend::ownership", "multiplayer::transport::client_protocol::tests::admission",
                  *sorted(gate.BROWSER_IDENTITY_CASES)]
+        det_cases = sorted(gate.ENGINE_DETERMINISM_CASES)
         for count in (0, len(cases)):
             def fake_run(argv, **kwargs):
                 if "log" in kwargs:
                     options = json.loads(Path(kwargs["env"]["WASM_BINDGEN_TEST_WEBDRIVER_JSON"]).read_text())
                     args = options["goog:chromeOptions"]["args"]
                     self.assertTrue(any(x.startswith("--user-data-dir=") for x in args))
-                    kwargs["log"].write_text("\n".join(f"test {name} ... ok" for name in cases)
-                                             + f"\ntest result: ok. {count} passed; 0 failed")
+                    if any("engine-tests.wasm" in str(arg) for arg in argv):
+                        kwargs["log"].write_text(
+                            "\n".join(f"test {name} ... ok" for name in det_cases)
+                            + f"\ntest result: ok. {len(det_cases)} passed; 0 failed")
+                    else:
+                        kwargs["log"].write_text("\n".join(f"test {name} ... ok" for name in cases)
+                                                 + f"\ntest result: ok. {count} passed; 0 failed")
                 else:
                     self.assertIn("audio", argv[argv.index("--features") + 1].split(","))
                     self.assertIn("check", argv)
                     self.assertNotIn("timeout", kwargs)
+
+            def fake_popen(argv, **kwargs):
+                from unittest.mock import MagicMock
+                child = MagicMock()
+                child.stdout = [json.dumps(engine_event if "robin_engine" in argv else event)]
+                child.wait.return_value = 0
+                manager = MagicMock()
+                manager.__enter__.return_value = child
+                manager.__exit__.return_value = False
+                return manager
+
             with patch.dict(os.environ, CHROME="chrome", CHROMEDRIVER="driver",
                             WASM_BINDGEN_TEST_RUNNER="runner"), \
                     patch.object(gate, "executable", side_effect=lambda x: x), \
                     patch.object(gate.subprocess, "check_output", side_effect=[
                         "runner " + gate.lock_bindgen_version(), "Chrome 152.1", "Driver 152.1"]), \
                     patch.object(gate, "run", side_effect=fake_run) as run, \
-                    patch.object(gate.subprocess, "Popen") as popen:
-                child = popen.return_value.__enter__.return_value
-                child.stdout = [json.dumps(event)]
-                child.wait.return_value = 0
+                    patch.object(gate.subprocess, "Popen", side_effect=fake_popen) as popen:
                 if count:
                     summary = {}
                     gate.browser(self.evidence, summary)
                     self.assertEqual(summary["browser_tests_passed"], count)
                     self.assertEqual(set(summary["browser_passed_cases"]), set(gate.BROWSER_GROUPS))
                     self.assertEqual(summary["browser_test_features"], "audio,multiplayer")
+                    self.assertEqual(summary["engine_browser_tests_passed"], len(det_cases))
+                    self.assertEqual(set(summary["engine_browser_passed_cases"]),
+                                     set(gate.ENGINE_BROWSER_GROUPS))
                 else:
                     with self.assertRaisesRegex(RuntimeError, "nonempty"):
                         gate.browser(self.evidence, {})
-                command = popen.call_args.args[0]
+                command = next(call.args[0] for call in popen.call_args_list
+                               if "robin_rs" in call.args[0])
                 checked_features = [call.args[0][call.args[0].index("--features") + 1]
                                     for call in run.call_args_list[:2]]
                 self.assertEqual(checked_features, ["audio", "audio,multiplayer"])

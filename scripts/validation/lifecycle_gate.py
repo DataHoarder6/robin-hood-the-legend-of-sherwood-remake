@@ -31,24 +31,41 @@ BROWSER_IDENTITY_CASES = {
     BROWSER_GROUPS["identity"] + "connect_addr_roundtrips_json_and_id",
     BROWSER_GROUPS["identity"] + "browser_refuses_a_second_durable_transport_identity",
 }
+# Tier-1 determinism gate (robin_engine): the same pinned state-hash chains
+# that pass natively must pass under wasm32 libm in Chrome.
+ENGINE_BROWSER_GROUPS = {
+    "determinism": "engine::tests::determinism::determinism_gate_",
+}
+ENGINE_DETERMINISM_CASES = {
+    ENGINE_BROWSER_GROUPS["determinism"] + name
+    for name in (
+        "group_move_formation",
+        "melee_push_strike",
+        "bow_shot_elevation",
+        "drunk_vision_cone",
+        "fog_of_war_circles",
+    )
+}
 
 
-def verify_browser_tests(output):
+def verify_browser_tests(output, groups=None, required_cases=None):
+    groups = BROWSER_GROUPS if groups is None else groups
+    required_cases = BROWSER_IDENTITY_CASES if required_cases is None else required_cases
     result = re.search(r"^test result: ok\. (\d+) passed; (\d+) failed", output, re.MULTILINE)
     if not result or int(result[1]) == 0 or int(result[2]) != 0:
         raise RuntimeError("browser runner did not report a nonempty passing test suite")
     passed = set(re.findall(r"^test ([\w:]+) \.\.\. ok\s*$", output, re.MULTILINE))
     if len(passed) != int(result[1]):
         raise RuntimeError("browser passing count does not match distinct executed cases")
-    groups = {group: sorted(name for name in passed if name.startswith(prefix))
-              for group, prefix in BROWSER_GROUPS.items()}
-    for group, cases in groups.items():
+    found = {group: sorted(name for name in passed if name.startswith(prefix))
+             for group, prefix in groups.items()}
+    for group, cases in found.items():
         if not cases:
             raise RuntimeError(f"browser runner did not execute {group} tests")
-    missing = BROWSER_IDENTITY_CASES - passed
+    missing = set(required_cases) - passed
     if missing:
-        raise RuntimeError(f"browser runner did not execute required identity cases: {sorted(missing)}")
-    return int(result[1]), groups
+        raise RuntimeError(f"browser runner did not execute required cases: {sorted(missing)}")
+    return int(result[1]), found
 
 
 def digest(path):
@@ -178,9 +195,43 @@ def browser(evidence, summary):
         count, groups = verify_browser_tests(log.read_text())
         summary.update(browser_tests_passed=count, browser_passed_cases=groups,
                        browser_test_features="audio,multiplayer")
+        # Tier-1 determinism gate: build the robin_engine test module for
+        # wasm32 and run its pinned state-hash chains in the same browser.
+        # Equality with the native goldens is the cross-target libm verdict.
+        engine_argv = [cargo[0], "test", cargo[1], "--profile", "wasm-dev",
+                       "--target", "wasm32-unknown-unknown", "-p", "robin_engine",
+                       "--lib", "--no-run", "--message-format=json-render-diagnostics"]
+        engine_artifacts = []
+        with subprocess.Popen(engine_argv, cwd=ROOT, stdout=subprocess.PIPE, text=True) as child:
+            for line in child.stdout:
+                print(line, end="", flush=True)  # Preserve every Cargo output line.
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if (event.get("reason") == "compiler-artifact"
+                        and event.get("target", {}).get("name") == "robin_engine"
+                        and event.get("profile", {}).get("test")
+                        and event.get("executable")):
+                    engine_artifacts.append(Path(event["executable"]))
+            if child.wait():
+                raise RuntimeError("engine WASM test-module link failed")
+        if len(engine_artifacts) != 1:
+            raise RuntimeError(f"expected one linked engine test module, got {engine_artifacts}")
+        engine_module = evidence / "engine-tests.wasm"
+        shutil.copyfile(engine_artifacts[0], engine_module)
+        summary["engine_wasm_sha256"] = digest(engine_module)
+        engine_log = evidence / "engine-browser-tests.log"
+        run([runner, engine_module], env=env, timeout=240, log=engine_log)
+        engine_count, engine_groups = verify_browser_tests(
+            engine_log.read_text(), groups=ENGINE_BROWSER_GROUPS,
+            required_cases=ENGINE_DETERMINISM_CASES)
+        summary.update(engine_browser_tests_passed=engine_count,
+                       engine_browser_passed_cases=engine_groups)
     summary["checks"] = {"audio_target_check": True, "audio_multiplayer_target_check": True,
                          "test_module_link": True,
-                         "real_browser_tests": True}
+                         "real_browser_tests": True,
+                         "engine_determinism_wasm_tests": True}
 
 
 def require_game_data(data):

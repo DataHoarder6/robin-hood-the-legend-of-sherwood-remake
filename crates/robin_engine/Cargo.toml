@@ -65,6 +65,9 @@ smart-default = "0.7"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = "1"
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
 [dev-dependencies]
 rstest.workspace = true
 robin_test_support.workspace = true
