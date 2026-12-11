@@ -625,7 +625,7 @@ fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
 fn mid_generation_replacement_does_not_rebegin_the_running_host() {
     let (context, mut events) = dispatch_test_context();
     let owner = PeerOwner::Native([24; 32]);
-    let (first_writer, _first_rx) = unbounded_channel();
+    let (first_writer, _first_rx) = writer_pair();
     let first = {
         let mut peers = context.peers.lock();
         let claim = peers
@@ -643,13 +643,17 @@ fn mid_generation_replacement_does_not_rebegin_the_running_host() {
     *context
         .initial_snapshot
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((1, vec![1, 2, 3]));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InitialSnapshotData {
+        frame: 1,
+        state_hash: 0,
+        engine_bytes: vec![1, 2, 3],
+    });
 
     let (claim, mut writer) = super::prepare_peer_session(&context, owner, "peer").unwrap();
     assert_eq!(claim.kind, super::SeatClaimKind::ActiveReplacement);
     assert_eq!(claim.seat, first.seat);
     let begins = std::iter::from_fn(|| writer.try_recv().ok())
-        .filter_map(|message| match message {
+        .filter_map(|frame| match frame.msg {
             NetMsg::BeginSim { frame, .. } => Some(frame),
             _ => None,
         })
@@ -1717,7 +1721,7 @@ fn snapshot_transition_commit_resets_readiness_for_next_mission() {
     let mut peers = ServerPeers::new(3);
     let mut generations = HashMap::new();
     for seat in [1u8, 2] {
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _receiver) = writer_pair();
         let claim = peers
             .sessions
             .claim_seat(PeerOwner::Native([seat; 32]), "test peer", sender)
@@ -1730,9 +1734,10 @@ fn snapshot_transition_commit_resets_readiness_for_next_mission() {
     // Mission 1: both peers ready, host ready -> barrier releases.
     peers.readiness.host_frame = Some(0);
     for seat in [1u8, 2] {
+        peers.sessions.record_snapshot_sent(seat, 0);
         peers
             .sessions
-            .record_ready(seat, generations[&seat], 0)
+            .record_ready(seat, generations[&seat], 0, Some(0))
             .unwrap();
     }
     let begin = super::maybe_begin_sim_locked(&mut peers, 1_000).unwrap();
@@ -1748,6 +1753,7 @@ fn snapshot_transition_commit_resets_readiness_for_next_mission() {
         payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
             mission_id: 7,
             save_bytes: vec![1, 2, 3],
+            state_hash: 0,
         },
         awaiting: HashSet::from([1, 2]),
         answered: HashSet::new(),
@@ -1781,16 +1787,17 @@ fn snapshot_transition_commit_resets_readiness_for_next_mission() {
     // Mission 2: peers reconnect (fresh writers) and host sends ReadyToSim again.
     let mut generations2 = HashMap::new();
     for seat in [1u8, 2] {
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _receiver) = writer_pair();
         let claim = peers
             .sessions
             .claim_seat(PeerOwner::Native([seat; 32]), "test peer", sender)
             .unwrap();
         generations2.insert(claim.seat, claim.generation);
         peers.sessions.connect_sim_seat(claim.seat);
+        peers.sessions.record_snapshot_sent(claim.seat, 0);
         peers
             .sessions
-            .record_ready(claim.seat, claim.generation, 0)
+            .record_ready(claim.seat, claim.generation, 0, Some(0))
             .unwrap();
     }
     peers.readiness.host_frame = Some(0);
@@ -2564,7 +2571,7 @@ fn campaign_endpoint_survives_mission_rotation_and_frozen_addr_reconnects() {
 fn in_flight_peer_handler_from_a_finished_mission_does_not_block_the_next_mission() {
     let campaign = super::MultiplayerCampaignSession::default();
     let key = iroh::SecretKey::from_bytes(&[11; 32]);
-    let (first_in_tx, _first_in_rx) = channel();
+    let (first_in_tx, _first_in_rx) = event_channel();
     let (_first_out_tx, first_out_rx) = channel();
     let mut first = super::start_server_inner(
         &campaign,
@@ -2594,7 +2601,7 @@ fn in_flight_peer_handler_from_a_finished_mission_does_not_block_the_next_missio
     first.shutdown();
     drop(first);
 
-    let (_second_in_tx, _second_in_rx) = channel();
+    let (_second_in_tx, _second_in_rx) = event_channel();
     let (_second_out_tx, second_out_rx) = channel();
     let mut second = super::start_server_inner(
         &campaign,
@@ -2918,7 +2925,7 @@ fn mid_campaign_rejoin_adopts_host_mission_and_reaches_admitted_running_frame() 
     // and is mid-mission at frame 17 when the client rejoins.
     let mp_campaign = super::MultiplayerCampaignSession::default();
     let key = iroh::SecretKey::from_bytes(&[12; 32]);
-    let (first_in_tx, _first_in_rx) = channel();
+    let (first_in_tx, _first_in_rx) = event_channel();
     let (_first_out_tx, first_out_rx) = channel();
     let mut first = super::start_server_inner(
         &mp_campaign,
@@ -2947,9 +2954,13 @@ fn mid_campaign_rejoin_adopts_host_mission_and_reaches_admitted_running_frame() 
     first.shutdown();
     drop(first);
 
-    let (second_in_tx, second_in_rx) = channel();
+    let (second_in_tx, second_in_rx) = event_channel();
     let (second_out_tx, second_out_rx) = channel();
-    let initial_snapshot = Arc::new(StdMutex::new(Some((17, vec![1, 2, 3]))));
+    let initial_snapshot = Arc::new(StdMutex::new(Some(InitialSnapshotData {
+        frame: 17,
+        state_hash: 0,
+        engine_bytes: vec![1, 2, 3],
+    })));
     let session_seats = robin_engine::multiplayer::SessionSeats::default();
     let mut second = super::start_server_inner(
         &mp_campaign,
@@ -2974,7 +2985,7 @@ fn mid_campaign_rejoin_adopts_host_mission_and_reaches_admitted_running_frame() 
     )
     .expect("start mission 2 host on the same campaign endpoint");
 
-    let (client_in_tx, client_in_rx) = channel();
+    let (client_in_tx, client_in_rx) = event_channel();
     let (client_out_tx, client_out_rx) = channel();
     let mut client = connect_client_with_key(
         iroh::SecretKey::from_bytes(&[13; 32]),
@@ -3445,6 +3456,7 @@ fn a_committed_transition_refuses_late_admission() {
             payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
                 mission_id: 3,
                 save_bytes: vec![4, 5],
+                state_hash: 0,
             },
             awaiting: HashSet::new(),
             answered: HashSet::new(),
@@ -3476,7 +3488,7 @@ fn hq_return_replacement_mission_delivers_begin_sim_to_host_and_peer() {
         sequence: 9,
     };
     // Mission 1: one peer ready, host ready -> barrier releases.
-    let (peer1_tx, mut peer1_rx) = unbounded_channel();
+    let (peer1_tx, mut peer1_rx) = writer_pair();
     {
         let mut peers = context.peers.lock();
         let claim = peers
@@ -3485,6 +3497,7 @@ fn hq_return_replacement_mission_delivers_begin_sim_to_host_and_peer() {
             .unwrap();
         peers.sessions.connect_sim_seat(1);
         peers.readiness.host_frame = Some(0);
+        peers.sessions.record_snapshot_sent(1, 0);
         peers
             .sessions
             .record_ready(1, claim.generation, 0, None)
@@ -3498,7 +3511,7 @@ fn hq_return_replacement_mission_delivers_begin_sim_to_host_and_peer() {
     let peer_begin1 = peer1_rx
         .try_recv()
         .expect("peer must receive mission 1 BeginSim");
-    assert!(matches!(peer_begin1, NetMsg::BeginSim { frame: 0, .. }));
+    assert!(matches!(peer_begin1.msg, NetMsg::BeginSim { frame: 0, .. }));
 
     // HQ return / replacement mission: snapshot transition commits.
     {
@@ -3508,6 +3521,7 @@ fn hq_return_replacement_mission_delivers_begin_sim_to_host_and_peer() {
             payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
                 mission_id: 7,
                 save_bytes: vec![1, 2, 3],
+                state_hash: 0,
             },
             awaiting: HashSet::from([1]),
             answered: HashSet::new(),
@@ -3520,7 +3534,7 @@ fn hq_return_replacement_mission_delivers_begin_sim_to_host_and_peer() {
     }
 
     // Mission 2: peer reconnects with fresh writer and becomes ready.
-    let (peer1_tx2, mut peer1_rx2) = unbounded_channel();
+    let (peer1_tx2, mut peer1_rx2) = writer_pair();
     let generation2 = {
         let mut peers = context.peers.lock();
         let claim = peers
@@ -3528,6 +3542,7 @@ fn hq_return_replacement_mission_delivers_begin_sim_to_host_and_peer() {
             .claim_seat(PeerOwner::Native([1; 32]), "peer1", peer1_tx2)
             .unwrap();
         peers.sessions.connect_sim_seat(1);
+        peers.sessions.record_snapshot_sent(1, 0);
         claim.generation
     };
     // Host sends ReadyToSim for mission 2.
@@ -3541,6 +3556,7 @@ fn hq_return_replacement_mission_delivers_begin_sim_to_host_and_peer() {
         PlayerId(1),
         generation2,
         NetMsg::ReadyToSim { frame: 0 },
+        0,
     )
     .unwrap();
 
@@ -3551,5 +3567,5 @@ fn hq_return_replacement_mission_delivers_begin_sim_to_host_and_peer() {
     let peer_begin2 = peer1_rx2
         .try_recv()
         .expect("peer must receive mission 2 BeginSim");
-    assert!(matches!(peer_begin2, NetMsg::BeginSim { frame: 0, .. }));
+    assert!(matches!(peer_begin2.msg, NetMsg::BeginSim { frame: 0, .. }));
 }
