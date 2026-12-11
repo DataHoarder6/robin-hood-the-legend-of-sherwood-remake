@@ -404,11 +404,17 @@ running and the other waiting for `BeginSim` (#43).
   ticket in its `Hello`, signed with the client transport key, which is how
   an invite-required host admits a fresh native seat.
 
-Only the host records the canonical server-ordered multiplayer replay. A
-connecting peer cannot select `--record`, and the browser peer's replay RPC
-fails with `no active replay recording` instead of publishing a competing
-history. Native diagnostic recordings preserve snapshot adoption and late-input
-reconstruction as explicit exact-state boundaries. Replay schema 66 distinguishes
+Only the host records the canonical server-ordered multiplayer replay, and
+that is enforced at recorder setup (`init_recording`): a browser (wasm32)
+multiplayer client — local seat not `HOST` — installs no recorder at all, so
+it writes no per-frame browser-storage replay and publishes no competing
+history. Browser single-player sessions still record. A connecting peer
+cannot select `--record`. Because a browser peer's replay spool is never fed,
+`get-replay` on it returns the empty-recording error (`no active replay
+recording`, the empty-spool error) instead of replay bytes. Native peers —
+host and client alike — keep recording: their diagnostic recordings preserve
+snapshot adoption and late-input reconstruction as explicit exact-state
+boundaries. Replay schema 66 distinguishes
 these network corrections from saved-game loads, verifies their state hashes,
 and excludes them from ranked submission. Playback adopts the recorded engine
 state without applying saved-game load fixups.
@@ -493,8 +499,10 @@ namespace. What follows is what the matrix deliberately does not cover yet.
 
 ## What each seat records
 
-Every seat records, into its own install directory (see the harness doc's
-isolation rule):
+Every native seat records, into its own install directory (see the harness
+doc's isolation rule). The one exception is a browser multiplayer client,
+which records no replay at all (see the recording policy under **CLI**);
+browser single-player sessions record as native ones do:
 
 - a local mission replay of every mission it plays (`replays/`), produced by the
   same recorder single-player uses — a peer is not a spectator, it owns a
@@ -528,7 +536,8 @@ carries the inputs and hash chain, the run log carries everything traced, and
 numbers. A failing seat's directory is the whole report.
 
 The **host's** replay is the shared record: it carries every seat's input and the
-authoritative hash chain, and a bug report is reproduced from it. A peer's replay
-is a local witness: comparing the two per-25-frame hash chains is the desync
-oracle. No seat ever writes another seat's files, and no peer records on behalf of
-the host.
+authoritative hash chain, and a bug report is reproduced from it. A native peer's
+replay is a local witness: comparing the two per-25-frame hash chains is the
+desync oracle. A browser peer has no local replay to compare — its hash chain is
+checked live against the host's `StateHash` samples instead. No seat ever writes
+another seat's files, and no peer records on behalf of the host.
