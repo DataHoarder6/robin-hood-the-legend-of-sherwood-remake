@@ -1162,11 +1162,99 @@ impl NetDrain<'_> {
                     save.header.mission_id == mission_id,
                     "snapshot transition wire mission differs from its exact payload",
                 )?;
-                // Do not consult the active mission's profile graph at
-                // this network boundary. Once every peer commits, the
-                // session exits, drops its old mount, restores the
-                // exact descriptor, and only then validates/rebuilds
-                // the saved profile before constructing an Engine.
+                // Pre-ack validation: everything decidable without
+                // mounting must pass before this peer acknowledges, so
+                // an ack means "will load" (mirroring CampaignExit,
+                // which fully decodes/adopts before acking). The
+                // campaign-history schema is not part of
+                // `validate_current_schema`, so check it here.
+                save.engine
+                    .campaign()
+                    .validate_history_schema()
+                    .map_err(|error| {
+                        SessionProtocolFailure::TransitionSchema(anyhow::Error::msg(error))
+                    })?;
+                // Saved catalog compatibility against a clone of the
+                // local profile manager (the `validated_save_reload_target`
+                // restore pattern, minus its reload-target shortcut:
+                // a committed Save always rebuilds the catalog
+                // post-commit, so a conflict here strands the peer).
+                {
+                    let mut restored_profiles = (*assets.profile_manager).clone();
+                    save.header
+                        .restore_mission_profiles(&mut restored_profiles)
+                        .map_err(SessionProtocolFailure::TransitionSchema)?;
+                }
+                // The exact mission-assets descriptor must resolve
+                // locally (installed archive by hash or durable cache)
+                // reusing the cold-load resolvers. The validation
+                // mount is throwaway so this check cannot disturb the
+                // live mission's overlays; the committed cold load
+                // re-resolves into the live filesystem.
+                match &save.header.mission_assets.source {
+                    robin_engine::mission_assets::MissionAssetSource::BuiltIn => {
+                        let resolved =
+                            crate::mission_asset_restore::resolve_built_in_mission_assets(
+                                &save.header.mission_assets,
+                                save.engine.spellforge_package().as_deref(),
+                            )
+                            .map_err(|error| {
+                                SessionProtocolFailure::TransitionSchema(anyhow::Error::msg(error))
+                            })?;
+                        drop(resolved);
+                    }
+                    robin_engine::mission_assets::MissionAssetSource::Archive(_) => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let descriptor = save.header.mission_assets.clone();
+                            let package = save.engine.spellforge_package();
+                            let roots = crate::mission_asset_restore::MissionAssetRoots::discover();
+                            let files = Arc::new(robin_engine::sbfile::SbFileSystem::new(
+                                Arc::new(robin_util::asset_fs::AssetVfs::new()),
+                            ));
+                            let with_cache = host
+                                .application_context()
+                                .with_distributed_mod_cache_mut(|cache| {
+                                    crate::mission_asset_restore::resolve_native_mission_assets(
+                                        &descriptor,
+                                        package.as_deref(),
+                                        &roots,
+                                        Some(cache),
+                                        files.clone(),
+                                    )
+                                    .map_err(|error| error.to_string())
+                                });
+                            let resolved = match with_cache {
+                                Ok(resolved) => resolved,
+                                Err(cache_error) => crate::mission_asset_restore::resolve_native_mission_assets(
+                                    &descriptor,
+                                    package.as_deref(),
+                                    &roots,
+                                    None,
+                                    files,
+                                )
+                                .map_err(|error| {
+                                    SessionProtocolFailure::TransitionSchema(
+                                        anyhow::Error::msg(format!(
+                                            "restore save mission assets without cache: {error}; cache attempt: {cache_error}"
+                                        )),
+                                    )
+                                })?,
+                            };
+                            drop(resolved);
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            // The descriptor shape was already validated
+                            // by `validate_current_schema`. Acquiring the
+                            // browser durable cache is asynchronous (see
+                            // the cold-load resolver), so existence by
+                            // hash cannot be decided in this synchronous
+                            // drain on wasm; the committed cold load
+                            // revalidates before constructing an Engine.
+                        }
+                    }
+                }
                 // Typed decoding preserves the received values. Property maps
                 // have no canonical wire order, so re-encoding is not a valid
                 // identity check for the immutable payload just validated.
@@ -2329,6 +2417,150 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn prepare_save_with_conflicting_catalog_is_rejected_before_ack() {
+        use robin_engine::multiplayer::{
+            MultiplayerSessionId, SnapshotTransitionId, SnapshotTransitionPayload,
+        };
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        let session_id = MultiplayerSessionId([41; 32]);
+        host.transport
+            .net()
+            .unwrap()
+            .install_session_id(session_id)
+            .unwrap();
+        let id = SnapshotTransitionId {
+            session_id,
+            sequence: 1,
+        };
+        let engine_before = robin_engine::replay::state_hash(&manager.engine);
+        let mut save =
+            crate::save_file::GameSaveFile::capture(&manager.engine, &host, 1, "Checkpoint".into());
+        // The local catalog holds the fixture's default profile; a saved
+        // catalog whose prefix differs cannot be restored on this peer.
+        save.header.mission_profiles = Some(vec![robin_engine::profiles::MissionProfile {
+            mission_name: "Foreign catalog".into(),
+            ..Default::default()
+        }]);
+        let payload = SnapshotTransitionPayload::Save {
+            mission_id: 1,
+            save_bytes: serde_json::to_vec(&save).unwrap(),
+        };
+        incoming
+            .send(NetEvent::PrepareSnapshotTransition { id, payload })
+            .unwrap();
+        let mut network = super::super::runtime::reconciliation::NetworkReconciliation::default();
+        let mut rewind = RewindBuffer::new();
+        let error = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            0,
+            &mut network,
+            &mut assets,
+            &mut rewind,
+        )
+        .err()
+        .expect("a conflicting saved catalog must be rejected at Prepare");
+        assert!(
+            error.to_string().contains("saved mission catalog differs"),
+            "{error}"
+        );
+        assert!(
+            matches!(
+                outgoing.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "no SnapshotTransitionReady ack may be sent for a rejected Prepare"
+        );
+        assert!(
+            !host.transport.has_snapshot_transition(),
+            "the peer must not park a transition it cannot load"
+        );
+        assert_eq!(
+            robin_engine::replay::state_hash(&manager.engine),
+            engine_before,
+            "the peer stays in its old mission"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn prepare_save_with_absent_archive_descriptor_is_rejected_before_ack() {
+        use robin_engine::mission_assets::{
+            ArchiveIdentity, ArchiveMissionAssets, InstalledArchiveLocator, InstalledModsRoot,
+            MissionAssetDescriptor,
+        };
+        use robin_engine::multiplayer::{
+            MultiplayerSessionId, SnapshotTransitionId, SnapshotTransitionPayload,
+        };
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        let session_id = MultiplayerSessionId([41; 32]);
+        host.transport
+            .net()
+            .unwrap()
+            .install_session_id(session_id)
+            .unwrap();
+        let id = SnapshotTransitionId {
+            session_id,
+            sequence: 1,
+        };
+        let mut save =
+            crate::save_file::GameSaveFile::capture(&manager.engine, &host, 1, "Checkpoint".into());
+        save.header.mission_assets = MissionAssetDescriptor::archive(
+            "AbsentMission",
+            "AbsentMap",
+            "AbsentMap",
+            ArchiveMissionAssets {
+                mission_archive: ArchiveIdentity {
+                    sha256: [7; 32],
+                    bytes: 1234,
+                },
+                selected_rhm_entry: "AbsentMission.rhm".into(),
+                shared_archive: None,
+                installed: Some(InstalledArchiveLocator {
+                    root: InstalledModsRoot::ConfiguredMods,
+                    mission_relative_path: "mp-save-transition-absent/v1.zip".into(),
+                    shared_relative_path: None,
+                }),
+                distributed_cache: None,
+            },
+        )
+        .unwrap();
+        let payload = SnapshotTransitionPayload::Save {
+            mission_id: 1,
+            save_bytes: serde_json::to_vec(&save).unwrap(),
+        };
+        incoming
+            .send(NetEvent::PrepareSnapshotTransition { id, payload })
+            .unwrap();
+        let mut network = super::super::runtime::reconciliation::NetworkReconciliation::default();
+        let mut rewind = RewindBuffer::new();
+        let error = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            0,
+            &mut network,
+            &mut assets,
+            &mut rewind,
+        )
+        .err()
+        .expect("an absent distributed archive must be rejected at Prepare");
+        assert!(
+            error
+                .to_string()
+                .contains("restore save mission assets without cache"),
+            "{error}"
+        );
+        assert!(
+            matches!(
+                outgoing.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "no SnapshotTransitionReady ack may be sent for a rejected Prepare"
+        );
+        assert!(!host.transport.has_snapshot_transition());
     }
 
     #[test]

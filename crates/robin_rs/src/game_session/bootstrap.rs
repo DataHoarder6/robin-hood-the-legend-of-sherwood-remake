@@ -1138,6 +1138,31 @@ pub(super) struct BuiltInteractiveMission {
     startup_audio_pause: Option<crate::web_audio_backend::StartupWarmupPause>,
 }
 
+/// Whether an interactive mission finish may preserve the multiplayer
+/// session for the next mission.
+///
+/// Only codes the outer session loop continues from preserve: the
+/// campaign exits and the in-process reloads (restart/load). `Quit`
+/// ends the application or returns to the menu, so preserving would
+/// publish a continuation no process serves and suppress the server
+/// shutdown's host-left close — clients would reconnect forever
+/// instead of receiving the fatal "host has left". Genuine snapshot
+/// transitions already settled into one of the continuing codes.
+fn interactive_finish_preserves_session(
+    result: &Result<GameCode, MissionError>,
+    preserve_session: bool,
+) -> bool {
+    preserve_session
+        && matches!(
+            result,
+            Ok(GameCode::LevelSucceeded
+                | GameCode::LevelFailed
+                | GameCode::LevelInterrupted
+                | GameCode::LevelRestart
+                | GameCode::LevelLoad)
+        )
+}
+
 impl BuiltInteractiveMission {
     pub(super) async fn run(
         &mut self,
@@ -1164,7 +1189,9 @@ impl BuiltInteractiveMission {
     /// instead of announcing that the host left. Peers cannot tell a preserved
     /// session whose process then exits from a live one, so the caller decides
     /// it from the same fact the outer session loop does
-    /// (`preserves_multiplayer_session`).
+    /// (`preserves_multiplayer_session`), narrowed here to the codes that
+    /// loop actually continues from (`interactive_finish_preserves_session`):
+    /// a `Quit` must reach shutdown unpreserved so peers get host-left.
     pub(super) fn finish(
         mut self,
         result: Result<GameCode, MissionError>,
@@ -1177,6 +1204,7 @@ impl BuiltInteractiveMission {
             .host
             .frontend
             .retire_mission(&mut self.mission.frontend.presentation.renderer);
+        let preserve_session = interactive_finish_preserves_session(&result, preserve_session);
         if preserve_session {
             self.mission
                 .runtime
@@ -1727,6 +1755,7 @@ mod tests {
     use super::{
         AudioPreparedBootstrap, MissionFrontendKind, MissionSpec, MultiplayerSetupFailurePolicy,
         RestartSaveState, built_in_mission_assets_for_loaded_level,
+        interactive_finish_preserves_session,
     };
     use robin_engine::campaign::{Campaign, CampaignValue};
     use robin_engine::game_operation::GameCode;
@@ -1781,6 +1810,149 @@ mod tests {
 
         assert_eq!((spec.screen_width, spec.screen_height), (1024.0, 768.0));
         assert_eq!(spec.frontend, MissionFrontendKind::Headless);
+    }
+
+    #[test]
+    fn interactive_finish_preserves_only_continuing_mission_codes() {
+        for code in [
+            GameCode::LevelSucceeded,
+            GameCode::LevelFailed,
+            GameCode::LevelInterrupted,
+            GameCode::LevelRestart,
+            GameCode::LevelLoad,
+        ] {
+            assert!(
+                interactive_finish_preserves_session(&Ok(code), true),
+                "{code:?} continues the outer loop and must preserve"
+            );
+            assert!(
+                !interactive_finish_preserves_session(&Ok(code), false),
+                "{code:?} must not override a caller verdict to stop"
+            );
+        }
+        for code in [
+            GameCode::Quit,
+            GameCode::LevelInProgress,
+            GameCode::LevelNext,
+            GameCode::LevelSave,
+        ] {
+            assert!(
+                !interactive_finish_preserves_session(&Ok(code), true),
+                "{code:?} does not continue the outer loop and must not preserve"
+            );
+        }
+        assert!(!interactive_finish_preserves_session(
+            &Err(crate::game_session::MissionError::replay(
+                "boom".to_string()
+            )),
+            true
+        ));
+    }
+
+    /// A host mission ending in `Quit` must not preserve its session:
+    /// server shutdown then takes the host-left branch and closes the
+    /// connected client with the fatal "host has left" the existing
+    /// real-iroh server test pins for the non-preserve path.
+    #[cfg(all(feature = "multiplayer", not(target_arch = "wasm32")))]
+    #[test]
+    fn host_quit_sends_host_left_fatal_to_clients() {
+        use crate::multiplayer::{
+            MultiplayerCampaignSession, NetChannels, NetEvent, NetOutbound, ServerConfig,
+            connect_client_in_campaign, start_server_in_campaign,
+        };
+        use robin_engine::player_command::PlayerId;
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        let _guard = crate::install_home::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var_os("ROBINHOOD_INSTALL_HOME");
+        let home = tempfile::tempdir().unwrap();
+        // Safety: ENV_LOCK is held for the whole identity-deriving section.
+        unsafe { std::env::set_var("ROBINHOOD_INSTALL_HOME", home.path()) };
+
+        let campaign = MultiplayerCampaignSession::default();
+        let (mut host_channels, server_channels) = NetChannels::new_server();
+        let server = start_server_in_campaign(
+            &campaign,
+            ServerConfig {
+                host_nickname: "host".into(),
+                mission_id: "Dem_Lei_MP".into(),
+                mission_seed: 7,
+                sim_config: robin_engine::engine::SimConfig::default(),
+                speech_timing_locale: None,
+                expected_players: 2,
+                browser_join_enabled: false,
+            },
+            server_channels,
+            None,
+        )
+        .expect("start host");
+        let connect_string = server.connect_string();
+        host_channels.attach_runtime(server);
+
+        let (client_in_tx, client_in_rx) = channel::<NetEvent>();
+        let (_client_out_tx, client_out_rx) = channel::<NetOutbound>();
+        let client_campaign = MultiplayerCampaignSession::default();
+        let mut client = connect_client_in_campaign(
+            &client_campaign,
+            connect_string,
+            "alice".into(),
+            client_in_tx,
+            client_out_rx,
+        )
+        .expect("connect client");
+        // Both transport keys were derived above; restore the install
+        // home before releasing the lock at the end of the test.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("ROBINHOOD_INSTALL_HOME", value),
+                None => std::env::remove_var("ROBINHOOD_INSTALL_HOME"),
+            }
+        }
+
+        let wait_until = Instant::now() + Duration::from_secs(10);
+        let mut seat_assigned = false;
+        while !seat_assigned {
+            let remaining = wait_until.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "client never received its seat");
+            match client_in_rx.recv_timeout(remaining) {
+                Ok(NetEvent::AssignedLocalSeat(PlayerId(1))) => seat_assigned = true,
+                Ok(_) => {}
+                Err(error) => panic!("waiting for the client seat: {error}"),
+            }
+        }
+
+        // The exact preservation decision `finish` makes for this
+        // result, with the caller's verdict overridden to preserve.
+        let preserve = interactive_finish_preserves_session(&Ok(GameCode::Quit), true);
+        assert!(!preserve, "Quit must never preserve the host session");
+        if preserve {
+            host_channels.preserve_session_for_next_mission();
+        }
+        host_channels.shutdown();
+
+        let wait_until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = wait_until.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "client never received the host-left fatal"
+            );
+            match client_in_rx.recv_timeout(remaining) {
+                Ok(NetEvent::Fatal(error)) => {
+                    assert!(
+                        error.to_string().contains("The host has left the game."),
+                        "{error}"
+                    );
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => panic!("waiting for the host-left fatal: {error}"),
+            }
+        }
+        client.shutdown();
     }
 
     fn scratch_bootstrap_fixture() -> super::MissionBootstrap {
