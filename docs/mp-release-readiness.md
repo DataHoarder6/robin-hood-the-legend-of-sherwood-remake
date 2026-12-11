@@ -443,3 +443,32 @@ build/release/CI audit; tick hotspot code audit.
   per-frame IndexedDB writes); native diagnostic recording stays (documented
   boundary replays). Docs corrected to match; pin with a test.
   (D-d) All subagents on this campaign run model `meta/muse-ember-1.1`.
+- **Determinism design (read-only worker, `meta/muse-ember-1.1`)**:
+  Item A (LevelAssets digest): 16 un-hashed runtime tables inventoried
+  (profiles, speech catalog/durations, mission programs, script names,
+  sprite caches, level grid — explicitly `#[state_hash(skip)]`, pathfinder
+  graph, hiking/passage/water/material/ambience, entity prototypes).
+  Recommended: canonical SHA-256 domain-separated digest reusing StateHash
+  byte streams, computed once per mission at asset seal, carried on
+  `InitialSnapshot` (NOT Hello — client hasn't loaded the mission;
+  NOT Welcome — host advertises before load), gated in
+  `on_initial_snapshot` before both the frame-0 hash-equal skip and
+  mid-mission adoption. Steps: A1 digest fn + derives (no wire change,
+  twin-asset tests), A2 wire + gate + `NET_PROTOCOL_VERSION 78→79` +
+  runtime-contract, A3 `AssetsReject` UX (seat released host-side).
+  Replay schema untouched by A alone. Risks: tick-time sprite-cache
+  insertions vs seal-time hash; browser-vs-loose sprite representation
+  false-rejects (must exercise via Item B gate before A2 ships).
+  Item B (float determinism): ~15 tick-reachable transcendental sites +
+  load-time `hypot` sites inventoried. Recommended: promote already-locked
+  `libm 0.2.16` to a direct `robin_util::det_math` wrapper
+  (`force-soft-floats`, zero new crates), swap all tick + load-time sites;
+  hand-rolled polynomials rejected. Gate-first: Tier-1 synthetic
+  wasm↔native hash-chain test in hosted CI (fixtures exist), Tier-2 extend
+  `parity-cross` to 3 legs (linux/windows-wine/wasm) with bow/fog/formation/
+  drunk corpus cases. Migration: transcendentals swap changes results vs
+  current builds ⇒ single coordinated window: NET 79 (shared with A2,
+  bump once) + REPLAY_SCHEMA 82→83, parity corpus re-recorded, `to_bits`
+  goldens re-pinned. Order: B1 gate evidence → B2 swap → A1 digest →
+  combined A2+B3 release window. Actual 1-ulp divergence today remains
+  UNCONFIRMED until B1 runs.
