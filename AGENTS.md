@@ -40,6 +40,10 @@
   a raw `nix develop --command cargo build` is not a way around the build-host
   rule. `cargo run --example …` and `cargo metadata` still run locally, and any
   other host is untouched. Host detection is `${ROBIN_TEST_HOSTNAME:-$(hostname)}`.
+- Per-change evidence loop: `just evidence-case CASE CANDIDATE` (or
+  `scripts/release-evidence.sh --case CASE CANDIDATE`) builds and runs that
+  one process row only. Hypothesis first at one case; full evidence
+  (`scripts/release-evidence.sh CANDIDATE`) only at land.
 - `scripts/check-quality.sh SUITE` is the only test entry point; `docs/TESTING.md`
   maps every crate to its suite (`format` is the whole-tree rustfmt gate). Bare
   `cargo test` selects only the two default members, never a gate. The

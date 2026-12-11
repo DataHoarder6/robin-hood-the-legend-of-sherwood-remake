@@ -18,6 +18,11 @@ prune-worktrees *args:
 check suite="tooling":
     bash scripts/check-quality.sh {{suite}}
 
+# Narrow release-evidence lane: build, then run one process row (e.g. H39).
+# Hypothesis first at one case; full evidence only at land.
+evidence-case case candidate:
+    bash scripts/release-evidence.sh --case {{case}} {{candidate}}
+
 # Fixture regression: quality entry points refuse to run on the runtime.
 test-no-local-build:
     bash scripts/tests/no-local-build.sh

@@ -217,10 +217,17 @@ case "$1" in
         # dir and ports. Two leaves room for their game clients on 12 cores;
         # higher widths are unmeasured and may turn core starvation into a
         # timing artefact reported as a defect.
+        # The narrow evidence lane (release-evidence.sh --case) names one
+        # row here; unset runs the full corpus. Validated fail-closed in
+        # release-evidence.sh against the corpus; this suite only forwards.
+        only_args=()
+        if [ -n "${ROBIN_E2E_ONLY_CASE:-}" ]; then
+            only_args=(--only "$ROBIN_E2E_ONLY_CASE")
+        fi
         exec python3 scripts/validation/multiplayer_e2e.py \
             --binary "$ROBIN_E2E_BINARY" --data "$ROBINHOOD_DATA_DIR" \
             --snapshot "$(git rev-parse HEAD)" --evidence "$evidence" \
-            --jobs "${ROBIN_E2E_JOBS:-2}"
+            --jobs "${ROBIN_E2E_JOBS:-2}" "${only_args[@]}"
         ;;
     parity-cross)
         # Linux x Windows replay-hash parity: every recording in the tracked
@@ -272,6 +279,11 @@ case "$1" in
         # The scripts index is generated from every header under scripts/, so
         # any scripts change can stale it; the check is fast and fixture-free.
         python3 scripts/generate_scripts_readme.py --check
+        # The maintained doc surface (docs-check) resolves its relative
+        # links and backticked repo paths; a dangling path there fails this
+        # fast suite instead of waiting for a docs landing. The
+        # defect-ledger suite below is likewise fixture-free and in-suite.
+        bash scripts/docs-check.sh
         # Curated fixture-free tests: never discover arbitrary scripts that may
         # capture real game sessions or operate a deployed service. They run
         # concurrently, and a landing runs only the ones its diff can affect

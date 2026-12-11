@@ -2,6 +2,14 @@
 # Produce the release evidence the autonomous DIRECTOR cannot produce today.
 #
 #   scripts/release-evidence.sh <candidate-commit> [version]
+#   scripts/release-evidence.sh --case <ID> <candidate-commit> [version]
+#
+# `--case <ID>` is the narrow per-change lane: build, then run that one
+# process row only (`--only <ID>`), skipping the corpus re-record, the
+# Windows exe/parity-cross stage and the full release gate, and print the
+# same machine-readable verdict lines for that case. An unknown case id
+# fails closed naming the valid process-row ids. Full evidence at land
+# stays the default (no `--case`), byte-identical behaviour.
 #
 # Steps, each of which fails closed with a named reason:
 #   1. build the Linux release binary from the candidate on the build host;
@@ -25,6 +33,7 @@ cd -- "$repository"
 
 usage() {
     printf 'usage: scripts/release-evidence.sh <candidate-commit> [version]\n' >&2
+    printf '       scripts/release-evidence.sh --case <ID> <candidate-commit> [version]\n' >&2
     exit 2
 }
 
@@ -35,6 +44,12 @@ refused() { # REASON
 }
 die() { refused "$1"; }
 
+case_id=
+if [[ ${1:-} == --case ]]; then
+    [ $# -ge 3 ] || usage
+    case_id=$2
+    shift 2
+fi
 [ $# -ge 1 ] || usage
 [ $# -le 2 ] || usage
 candidate_input=$1
@@ -51,6 +66,32 @@ fixture_sherwood=crates/robin_app/tests/fixtures/scenario_spec_sherwood_hq.json
 for tool in git jq python3 ssh scp; do
     command -v "$tool" >/dev/null || die "missing-tool:$tool"
 done
+
+# The valid `--case` ids are the corpus's process rows — the same source
+# the full gate validates against, so an unknown id fails here naming
+# them rather than deep in a build. Resolved before any build.
+process_rows() {
+    python3 -B - "$repository/scripts/validation" <<'PY'
+import json
+import sys
+sys.path.insert(0, sys.argv[1])
+import scenario_corpus
+_, scenarios = scenario_corpus.load_corpus()
+rows = sorted(identifier for identifier, (_, document) in scenarios.items()
+              if (document.get("proves") or {}).get("layer") == "process")
+if not rows:
+    print("no process-layer rows", file=sys.stderr)
+    raise SystemExit(1)
+print(" ".join(rows))
+PY
+}
+if [ -n "$case_id" ]; then
+    valid_cases=$(process_rows) || die 'gate-process-rows-unavailable'
+    case " $valid_cases " in
+        *" $case_id "*) ;;
+        *) die "unknown-case:$case_id valid:$valid_cases" ;;
+    esac
+fi
 
 # The candidate must be the checked-out commit: release-gate.sh enforces the
 # same equality, and a binary built from a different tree would carry a sha
@@ -79,9 +120,14 @@ for item in "$data_dir"; do
     case $item in *[!A-Za-z0-9._/~+-]*) die "unsupported-remote-path:$item" ;; esac
 done
 
-# gate-shared is the one name the build-host prune timer always keeps. A
-# per-sha copy is deleted mid-build when the timer fires during a long build.
-copy_name=gate-shared
+# The prune keep-names are defined once in gate-copy-name.sh
+# (gate-shared, e2e): the names the build-host prune timer always keeps.
+# A per-sha copy is deleted mid-build when the timer fires during a long
+# build, so this script builds in the keeper copy and registers both
+# keepers as worktrees for the run's lifetime (below).
+mapfile -t prune_keep_names < <(bash "$scripts/gate-copy-name.sh" --keep-names)
+copy_name=${prune_keep_names[0]}
+printf 'release-evidence: prune keep-names: %s\n' "${prune_keep_names[*]}" >&2
 binary=''
 win_exe_host=''
 gate_candidate=$candidate
@@ -104,7 +150,7 @@ gate_log=${TMPDIR:-/tmp}/robin-release-gate-$short.log
 # unowned, and the prune deleted it between its sync and the first rows
 # (2026-12-11: 21 rows failed on the missing checkout).
 keep_worktrees=()
-for keep_name in "$copy_name" e2e; do
+for keep_name in "${prune_keep_names[@]}"; do
     keep_path=$repository/.worktrees/$keep_name
     if [ ! -d "$keep_path/.git" ]; then
         git -C "$repository" worktree add --detach --quiet "$keep_path" "$candidate" ||
@@ -169,6 +215,66 @@ EOF
 if ! build_linux "$short" >"$gate_log" 2>&1; then
     cat -- "$gate_log" >&2
     die 'linux-build-failed'
+fi
+
+# ---- Narrow lane: one case only. The build above is shared with the full
+# run; everything below it (corpus re-record, Windows exe, parity-cross,
+# full release gate, note commit) is the full run's. Here the same binary
+# drives the one row through the e2e runner's `--only`, and the verdict
+# lines carry `case=<ID>` so a consumer cannot mistake a single row for
+# full evidence.
+if [ -n "$case_id" ]; then
+    case_short=${candidate:0:12}
+    case_evidence=${ROBIN_E2E_EVIDENCE:-"~/e2e-gate/case-$case_id-$case_short"}
+    case $case_evidence in '~/'* | /*) ;; *) die "evidence-bad-path:$case_evidence" ;; esac
+    case $case_evidence in *[!A-Za-z0-9._/~+-]*) die "evidence-bad-path:$case_evidence" ;; esac
+    case_checkout=${ROBIN_RELEASE_CHECKOUT_DIR:-"~/build/robin/e2e"}
+    case $case_checkout in '~/'* | /*) ;; *) die "checkout-bad-path:$case_checkout" ;; esac
+    case $case_checkout in *[!A-Za-z0-9._/~+-]*) die "checkout-bad-path:$case_checkout" ;; esac
+    if ! bash "$scripts/remote-check.sh" --sync e2e >/dev/null 2>&1; then
+        die 'e2e-checkout-sync-failed'
+    fi
+    case_log=${TMPDIR:-/tmp}/robin-release-case-$short.log
+    if ! ssh "$host" bash -s >"$case_log" 2>&1 <<EOF
+set -euo pipefail
+case_checkout_dir=${case_checkout/#\~/\$HOME/}
+cd -- "\$case_checkout_dir"
+if [ -d "$case_evidence" ] && [ -n "\$(find "$case_evidence" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    printf 'release-evidence: evidence dir %s is not empty\n' "$case_evidence" >&2
+    exit 1
+fi
+mkdir -p -- "$case_evidence"
+export ROBIN_E2E_BINARY="$binary"
+export ROBINHOOD_DATA_DIR="$data_abs"
+export ROBIN_E2E_EVIDENCE="$case_evidence"
+export ROBIN_E2E_ONLY_CASE="$case_id"
+nix develop --command bash scripts/check-quality.sh multiplayer-e2e
+EOF
+    then
+        cat -- "$case_log" >&2
+        rm -f -- "$case_log"
+        die "case-refused:$case_id"
+    fi
+    rm -f -- "$case_log"
+    mkdir -p -- "$summary_dir" || die 'summary-dir-create-failed'
+    ssh "$host" "cat -- $case_evidence/summary.json" >"$summary_file" ||
+        die 'summary-fetch-failed'
+    case_verdict=$(jq -r --arg case_id "$case_id" '.verdicts[$case_id] // "missing"' "$summary_file" 2>/dev/null) ||
+        die 'summary-unreadable'
+    summary_preserved=1
+    printf 'ROBIN_RELEASE_BINARY=%s\n' "$binary"
+    printf 'ROBIN_RELEASE_SUMMARY=%s\n' "$summary_file"
+    printf 'ROBIN_RELEASE_CANDIDATE=%s\n' "$candidate"
+    printf 'VERDICT %s candidate=%s version=%s case=%s\n' \
+        "$case_verdict" "$candidate" "$version" "$case_id"
+    # A single-case lane is evidence only when the row says so; anything
+    # else (hang/failed/refused/missing) stays a refusal for automation.
+    if [ "$case_verdict" != observed ]; then
+        printf 'release-evidence: case %s verdict is %s, not observed\n' \
+            "$case_id" "$case_verdict" >&2
+        exit 1
+    fi
+    exit 0
 fi
 
 # ---- 5. Release gate, summary fetch, generated note and its commit.

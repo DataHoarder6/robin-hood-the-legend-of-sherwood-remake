@@ -39,7 +39,14 @@ case $* in
         exit 0
         ;;
     cat\ --*)
-        cat "$FAKE_SUMMARY_FILE"
+        # Serve the path actually asked for (~/... on the emulated host):
+        # the full gate's summary and a narrow case's summary live at
+        # different evidence dirs, and answering both from one file would
+        # let a case lane read the full run's verdict.
+        # The caller passes the whole remote command as one ssh argument.
+        asked=${1##* }
+        asked=${asked/#\~/$HOME}
+        if [ -f "$asked" ]; then cat "$asked"; else cat "$FAKE_SUMMARY_FILE"; fi
         exit 0
         ;;
     rm\ -rf\ *)
@@ -83,6 +90,23 @@ if grep -q 'cargo build' "$script"; then
     mkdir -p "$(dirname "$bin")"
     printf '#!/usr/bin/env bash\nprintf "robin 0.5.0+%s\\n" "%s"\n' "$sha" "$sha" >"$bin"
     chmod +x "$bin"
+    exit 0
+fi
+if grep -q 'ROBIN_E2E_ONLY_CASE' "$script"; then
+    # The narrow lane: materialise the one row's summary where the script
+    # will fetch it, exactly as the real runner leaves it.
+    ev=$(sed -n 's/^export ROBIN_E2E_EVIDENCE="\(.*\)"$/\1/p' "$script" | head -1)
+    row=$(sed -n 's/^export ROBIN_E2E_ONLY_CASE="\(.*\)"$/\1/p' "$script" | head -1)
+    [ -n "$ev" ] && [ -n "$row" ] || { echo "stub: no case evidence/row" >&2; exit 1; }
+    ev=${ev/#\~/$HOME}
+    # A fresh row run writes into an empty evidence dir (the real script
+    # refuses a non-empty one remotely); clear any earlier row's summary
+    # at this same path so the verdict read back is this run's.
+    rm -rf -- "$ev"
+    mkdir -p "$ev"
+    verdict=${FAKE_CASE_VERDICT:-observed}
+    printf '{"suite":"multiplayer-e2e","verdict":"%s","verdicts":{"%s":"%s"},"selected":["%s"]}\n' \
+        "$verdict" "$row" "$verdict" "$row" >"$ev/summary.json"
     exit 0
 fi
 if grep -q -- '--record' "$script"; then
@@ -180,6 +204,7 @@ mkdir -p "$repo/scripts/validation/scenarios" \
     "$repo/crates/robin_app/tests/fixtures" \
     "$repo/crates/robin_run_types/src"
 cp -- "$source_root/scripts/release-evidence.sh" "$repo/scripts/release-evidence.sh"
+cp -- "$source_root/scripts/gate-copy-name.sh" "$repo/scripts/gate-copy-name.sh"
 cp -- "$source_root/scripts/validation/scenario_corpus.py" "$repo/scripts/validation/scenario_corpus.py"
 printf '{}\n' >"$repo/scripts/validation/scenarios/defaults.json"
 for row in H01 H23; do
@@ -275,7 +300,7 @@ expect_contains() {
 fixture() {
     : >"$SSH_CALLS"; : >"$GH_CALLS"; : >"$RC_CALLS"; : >"$PARITY_CALLS"
     : >"$GATE_CALLS"; : >"$NOTES_CALLS"
-    unset FAKE_BUILD_FAIL FAKE_GATE_FAIL FAKE_PARITY_FAIL FAKE_WIN_SHA FAKE_CORPUS_VERSION
+    unset FAKE_BUILD_FAIL FAKE_GATE_FAIL FAKE_PARITY_FAIL FAKE_WIN_SHA FAKE_CORPUS_VERSION FAKE_CASE_VERDICT
     printf '12345\n' >"$GH_RUN_SEQ_FILE"
     rm -rf -- "$repo"
     cp -a -- "$work/template" "$repo"
@@ -388,8 +413,8 @@ fi
 
 # The private build copy must have a live worktree of the same name, or the
 # hourly prune deletes it mid-compile.
-if grep -qF 'worktree add --detach --quiet "$keep_worktree"' "$source_root/scripts/release-evidence.sh" &&
-   grep -qF 'worktree remove --force "$keep_worktree"' "$source_root/scripts/release-evidence.sh"; then
+if grep -qF 'worktree add --detach --quiet "$keep_path" "$candidate"' "$source_root/scripts/release-evidence.sh" &&
+   grep -qF 'worktree remove --force "$keep_path"' "$source_root/scripts/release-evidence.sh"; then
     pass 'evidence copy is registered with the prune keep set'
 else
     fail 'evidence copy can be pruned mid-build'
@@ -432,6 +457,54 @@ expect_contains 'the parity reason is named' 'parity-cross-red'
 # What matters is that a red parity never reaches VERDICT observed or a note.
 [ -f docs/releases/0.5.0.md ] && fail 'a note was written after red parity' \
     || pass 'no note after red parity'
+
+# 8. The narrow `--case` lane: one known row builds and runs alone —
+# no corpus re-record, no Windows dispatch, no parity, no full gate, no
+# note — and an unknown id refuses before any build, naming the valid
+# ids. The fixture corpus has H01 and H23 as its process rows.
+fixture 78
+: >"$GATE_CALLS"; : >"$GH_CALLS"; : >"$PARITY_CALLS"
+run_evidence --case H23 "$head" 0.5.0
+expect_status 0 'a known --case runs the narrow lane'
+expect_contains 'the case verdict names the case' 'VERDICT observed'
+expect_contains 'the case is named in the verdict' 'case=H23'
+expect_contains 'the binary path is printed for the case' 'ROBIN_RELEASE_BINARY='
+if [ "$(corpus_version "$recording")" = 78 ]; then
+    pass 'the narrow lane skips the corpus re-record'
+else
+    fail 'the narrow lane re-recorded the corpus'
+fi
+if [ -s "$GATE_CALLS" ]; then fail 'the narrow lane ran the full release gate'; else pass 'the narrow lane skips the full release gate'; fi
+if [ -s "$GH_CALLS" ]; then fail 'the narrow lane dispatched the Windows build'; else pass 'the narrow lane skips the Windows exe'; fi
+if [ -s "$PARITY_CALLS" ]; then fail 'the narrow lane ran parity-cross'; else pass 'the narrow lane skips parity-cross'; fi
+if grep -q 'ROBIN_E2E_ONLY_CASE="H23"' "$SSH_CALLS"; then
+    pass 'the narrow lane selects exactly the named row'
+else
+    fail 'the narrow lane did not select the named row'
+fi
+[ -f docs/releases/0.5.0.md ] && fail 'the narrow lane wrote a release note' || pass 'the narrow lane writes no note'
+
+fixture 80
+: >"$SSH_CALLS"
+run_evidence --case H99 "$head" 0.5.0
+expect_status 1 'an unknown --case is refused'
+expect_contains 'the unknown case is named' 'unknown-case:H99'
+expect_contains 'the valid cases are named' 'H01'
+expect_contains 'the other valid case is named' 'H23'
+if grep -q 'cargo build' "$SSH_CALLS"; then
+    fail 'an unknown --case still built'
+else
+    pass 'an unknown --case refuses before any build'
+fi
+
+fixture 80
+# Export after fixture(): fixture() unsets every FAKE_* knob first.
+export FAKE_CASE_VERDICT=hang
+run_evidence --case H01 "$head" 0.5.0
+unset FAKE_CASE_VERDICT
+expect_status 1 'a non-observed case verdict is refused'
+expect_contains 'the case verdict is printed' 'VERDICT hang'
+expect_contains 'the case and verdict are named' 'case=H01'
 
 printf '\n%s checks passed, %s failed\n' "$pass_count" "$failures"
 (( failures == 0 ))
