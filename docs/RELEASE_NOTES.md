@@ -518,3 +518,360 @@ Tag summary: Robin Hood v0.9.0
 - `582183f40` build: stamp the source commit in final artifacts, not in libraries
 - `3427f80cf` gate: stop per-suite rustflags thrash and move wasm-release off landings
 - `114e438b5` fix(nix): refresh cargo vendor hash for 0.8.0 lockfile
+
+## v0.10.0
+
+Tag summary: v0.10.0
+
+### What's new
+
+
+### Source commits
+
+- `ae657d2d3` docs: demote removed compression tools from paths in COMPRESSION.md
+- `9f3170b58` test(gate): satisfy the defect-ledger rule on D24/D26 and seed the harness double
+- `0d79b5251` test: clear robin_rs test-target clippy diagnostics
+- `b45ae3eb7` fix(persistence): collapse nested create_dir guard
+- `2b3fe88a7` test(multiplayer): align server tests with current peer-session APIs
+- `4b32de580` fix(engine): refuse unsupported projectile/net ObjectTypes without panicking
+- `58b07dcc9` fix(persistence): fsync newly created ancestor directories
+- `e9b5097e9` test(engine): allowlist test_set_seat_assignment facade helper
+- `a790b3ff1` test(campaign): cover pending Pseudo restoration branches
+- `21d505e14` test(campaign): prove Pseudo refusal suppresses singleton auto-launch
+- `6202c2d7b` fix(engine): handle number-only group-move goals without panicking
+- `3f46c0055` refactor(assets): silence custom sprite family encoder
+- `1364896a0` fix(release): preserve evidence summary for auto-release
+- `019a3329e` refactor(ai): CamelCase Substate variants, keep wire names
+- `03f62a042` refactor: drop bare unused_mut allows
+- `f2cdb1d16` refactor: name complex return types to drop type_complexity allows
+- `4581a85af` chore(lint): drop redundant dead_code allows on test imports
+- `909631395` docs(assets): correct shipping contract datadir version to v25
+- `986943b80` docs(assets): correct shipping contract datadir version
+- `087022aaa` test(assets): expect current RHDDNA25 shipping magic
+- `abfba6f3b` test(save): reseal legacy browser autosave fixture
+- `5ededdaa6` fix(save): pass BlobLimits in the rebased D35 browser test
+- `1975bec2d` fix(multiplayer): repair rebased seat-refusal conflict
+- `453013538` fix(campaign): return to Sherwood on Pseudo refusal, keep blazon candidate
+- `0b6cb0e76` fix(campaign): keep Pseudo as blazon target, never a launch
+- `aba761075` fix(harness): resolve Pseudo HQ choices via the blazon branch, never a launch
+- `dc907b6a1` Gate Pseudo missions out of playable-next
+- `d5c271e4a` test(harness): model the chained-popup announcement once, drop dead getattr
+- `2e09b232d` fix(harness): re-arm the held-surface dismissal budget per announced story page
+- `96c020302` fix(harness): harden the HQ proof window (post-post frame, gate-open rebase, loud no-proof failure)
+- `d39cc792c` fix(harness): proof-read the HQ selection only after its application window
+- `a2520ce27` fix(harness): proof-read the HQ selection before deploying
+- `e4288c88c` feat(hq): publish owning seat, coop control and admitted team in sherwood_deployment
+- `cb7da83c1` fix(release): make the prepare no-op check the notes section and reset HEAD on tag-move failure
+- `8d84eb56c` fix(release): refuse tagging a tree without manifest entry or notes section
+- `369c29399` fix(input): replay same-batch key transitions across modal frames
+- `90d3723cb` fix(release): tag only after manifest and notes are committed
+- `1dd730fe3` chore(wasm): regenerate runtime contract for datadir schema 25
+- `a1698ab68` fix(sherwood): publish numeric HQ candidate pc_ids and wrap SelectPc
+- `4d0261ec4` docs(defects): record H36/H41 observed evidence (2026-12-09/10), close D24+D26
+- `b13f30049` docs(release): backfill v0.9.0 whats-new entry
+- `67386145b` build: prune never deletes a copy a live process is using
+- `5ff0693e9` fix(harness): reuse a PC covering two HQ requirements
+- `670f6e22c` fix(sherwood): compose the HQ mission team before StartMission
+- `96d2c7645` fix(campaign): prune won missions from the accessible pools
+- `87d86de36` test(engine): allow the pending-exclamation test helper
+- `fd7381a19` fix(campaign): keep the next mission reachable on an empty purse
+- `164cb3780` fix(harness): drive a held HQ frame while the StartMission exit waits
+- `0862f3aa0` fix(harness): read the structured dismissal result at the HQ start wait
+- `e750c9165` harness: re-arm the dismissal budget per announced story modal
+- `a1fda5f15` fix(multiplayer): resolve the coop rules type in the transport test target
+- `8ef478685` fix(multiplayer): carry the host frame schedule independently of the hash sample
+- `f2a5c3503` docs(release): describe the package pin, not a flake input
+- `463168204` docs(multiplayer): encode campaign session and hash invariants in the harness contract
+- `7420a6db7` assets: bump the shipping datadir schema to v25
+- `a65978969` assets: bump the shipping mission schema to v16
+- `e2cfe7f59` fix(save): default post-v97 gate and off-map fields
+- `911960323` fix(validation): classify X input per target and resume a failed retry
+- `e7d6e6b51` fix(validation): skip X windows destroyed before synthetic input (H28/H33/H14)
+- `86a347e48` fix(harness): one bounded press source in the deployment readback
+- `115e0fe92` fix(multiplayer): adopt the host mission metadata on reconnect
+- `129bcce4c` fix(validation): re-arm the surface dismissal budget when the frame moves
+- `15caff4ef` fix(multiplayer): refuse seats into a mission that committed its exit
+- `7e3fda9b9` fix(campaign): never re-offer a won mission as accessible
+- `3e255a0d7` fix(validation): outlive the row and name a dead seat in H39's waits
+- `bd8b303e1` fix(version): print the release override in --version
+- `7368809a5` docs(release): describe the package pin, not a flake input
+- `948a11b54` wasm-www: pin the service-worker cache to latest.short and the Demo directory
+- `fdcd4ca7e` wasm-www: retry latest.json once and name an unreachable build server
+- `2a1e89e0e` fix(multiplayer): never hash a held frame under a later timeline boundary
+- `9a1360740` fix(multiplayer): keep the campaign transport lease on the mission handle
+- `dfddb8511` fix(harness): leave the HQ through the real StartMission control
+- `f490afe44` fix(harness): keep the HQ surface driven while deployment waits
+- `624f7a3eb` fix(harness): keep the deployment window driving its held HQ surface
+- `09c96e27a` fix(multiplayer): route every campaign-slot write through the seat authority
+- `8ac283c8c` fix(multiplayer): keep the campaign save slot on the host seat
+- `ab291e300` test(harness): carry the expectation detail into a settle timeout
+- `203c06142` test(harness): name the unmet expectations in a settle timeout
+- `494faafd9` feat(engine): split the state hash by domain for desync bisecting
+- `5ce2fafe1` fix(sound): never resolve pending speech during rollback without a live mixer
+- `88ad54dca` test(rollback): assert snapshot codec round trips preserve state hash
+- `7d170d4bc` fix(validation): dismiss HQ story popups within a bounded budget
+- `725123c60` fix(multiplayer): hold start-window commands through every pre-start host admission
+- `e0a2f1ef0` fix(multiplayer): expect the replacement barrier after a snapshot transition commit
+- `1622042b3` fix(multiplayer): keep seat-join barriers off the running host
+- `67a747b06` fix(multiplayer): accept a repeated BeginSim only for the current barrier
+- `217d6fe9c` fix(multiplayer): defer start-gate commands instead of dropping them
+- `3441be4d4` fix(multiplayer): mirror cached BeginSim to host on handshake reconnect
+- `9357bb034` fix(multiplayer): resend cached BeginSim to host on ReadyToSim
+- `1b48d45b2` fix(lint): remove unused imports and needless borrow in h40 mission adoption
+- `3cb596c4d` fix(multiplayer): reset ready barrier on snapshot transition commit
+- `661354975` fix(multiplayer): mirror cached BeginSim to host and tolerate duplicate Running
+- `d205821cd` fix(harness): defer campaign walk end_mission until cursors align
+- `26d3a860e` test(H40): add failing-first engine-seam regression for pre-fix FastGridLengthMismatch
+- `8effaa5d0` refactor(H40): align headless load stage mission resolution and drop unused field
+- `4eab9215a` fix(wasm): gate native-only identity test and test-only re-exports
+- `41c7284c4` fix(H40): adopt host mission and load assets before engine construction on mid-campaign rejoin
+- `002a0f8dc` docs: record measured v96 offmap loss on D30 (RH-028)
+- `d7a03d75e` fix(browser): gate manual slots and pin manifest rebuild contract
+- `1232c7451` fix(editor): append river points while drawing instead of selecting
+- `94b4ffeda` fix(editor): tolerate late clear after viewport dispose
+- `0d96a371a` docs: plain D30-D34 ids in defect ledger
+- `93ea9ebfc` ci: drop redundant pnpm version pins, honor packageManager
+- `c72fe0654` ci: add contracts suite to rust-quality matrix (RH-041)
+- `8e9a045e3` docs: preserve RH-028-RH-041 follow-ups from review-remediation
+- `98b8d4320` test: pin drain tolerance for post-object garbage in header read
+- `02b6b410d` fix: capture save header by draining probe, not early-return visitor
+- `cc78e2ad8` test: use Map::remove in v96 legacy-key fixture
+- `81bfb2c70` fix: tolerate removed v96 ai.global keys only at save boundary
+- `8b11ac736` fix: tolerate deleted v96 rally key at save boundary
+- `1c3d15e45` fix: keep display toggles deserializable for v96 saves
+- `109c119bd` fix: stream save header via deserialize_any to keep early return
+- `49d59f5e3` test: unwrap browser transport layer in envelope round-trip
+- `123b6cf95` test: seed host snapshot so roundtrip peer may ready
+- `04a94e472` test: hand-seal tampered profile archive for admission parity
+- `fd80cc212` test: zero-dimension minimap fixtures refused by decode budget
+- `47e5749cd` test: give mounted-soldier fixture a valid camp
+- `ae1938e7d` fix: missing save directory opens as an empty store
+- `3a25626fa` test: bind host library roots the copied probe shell needs
+- `16d54b43b` test: drain deferred singletons in reverse deferral order
+- `0aa347fd0` test: install motion sector in civilian-alert perception fixture
+- `b644cf572` test: install motion sector in initial-seek fixture
+- `7d36ba7fa` test: install motion sector in out-of-view perception fixture
+- `b1842a30a` test: install motion sector in send-message ordering fixture
+- `b0cad173f` test: install motion sector in direct-movement fixtures
+- `684fdc8ea` test: install motion sector in orphaned-sword fixtures
+- `5906353c6` contracts: re-pin spellforge ABI digest for StateHash rewrites
+- `f273977fb` test: assign installed sector to manager FIFO fixture PC
+- `2e55cd4b0` test: sorting keys hash-included since RH-020, not persisted
+- `56e73d82f` wasm: retighten cfg gates on dead-on-wasm test helpers
+- `0e2d0f0d5` test: match actual RGBA budget error phrasing
+- `98d89203d` manifests: drop unused workspace license, scope signer serde deps
+- `11324f526` wasm: cfg-gate native-only items flagged dead on wasm32
+- `1e78bee81` wasm: cfg-gate native replay upgrade cluster
+- `ed6f375df` test: wrap commit-drain senders in PeerWriter
+- `e504f9d29` lint: pass anyhow::Error::new directly in cache copy
+- `7f13ffcdf` lint: drop redundant deref in seal_document
+- `0951e66ec` test: assign sha256 as JSON Value in profile corruption test
+- `7e603b681` lint: drop unused NetMsg import
+- `351a633ec` test: compile secret_key_from_seed helper under cfg(test) on wasm
+- `c4f1ba8ef` multiplayer: assert reservation absence without PartialEq
+- `0d620f60b` test: import NetEventSender inside multiplayer tests
+- `16137d101` multiplayer: restore framing imports dropped in rebase
+- `7bb399ccd` save: manual Debug for GameSaveFile (header only)
+- `16a5f59cb` highscores worker: compare replay ceiling in u64 domain
+- `af160f7ba` lint: cfg-gate test-only imports, split wasm-dead record binding
+- `be117ee6d` client: gate Unhorse dispatch on host authority
+- `deff53f3f` engine: contains_key in OriginalElementOrder missing scan
+- `9ce89a65c` assets: import decode budget names into native AV1 module
+- `8f4a40b9a` persistence: concrete RawValue envelope field, drop dead generic
+- `ae8c04337` client: wire GameAction Unhorse through dispatch (RH-035)
+- `513da4cc8` test: pin admitted profile schema literals
+- `93df4426c` state-hash: re-pin canonical fixture for replay 84
+- `6b5feff0d` persistence: surface admitted profile schema, reject unserializable probe fields
+- `ff7c92b8e` test: pin sealed-envelope header read via read_from_payload
+- `d82f311d1` engine: drop dead StateHash import in Sprite impl
+- `11e81bbc0` test: align modal text_id fixtures with i32 field type
+- `1e04e821f` test: borrow EngineInner in serialization round-trip
+- `1f34b999e` rebase: restore sealed-envelope header read dropped by conflict resolution
+- `7da460c38` rebase: rustfmt relocated unhorse tests
+- `aebc87f94` rebase: reconcile non-lethal options onto RH-020 versions (replay 84, net 80, snapshot 22)
+- `9101f7141` savegame cache: remove mismatched quarantine candidate, route via retained accessor
+- `e1f4db83b` derive: match attribute meta by reference, scope parse_quote to tests
+- `9e3d17ff4` state-hash: pin canonical fixture to measured golden
+- `62183bc78` quality workflow: trigger wasm-release on lockfile/admission/vendor paths, correct tool pins
+- `922867733` persistence: stream oversize cache quarantine, bound compares
+- `bdb35ccfe` push-gate: guard empty md grep under pipefail, pin vendor and docs-nonmd fixtures
+- `119e65510` replay limits: regenerate lockfile, pin strict wire contract
+- `2bc9058fb` persistence: delegate profile probe to the sealed archive decoder
+- `a53f99fe9` docs gate: strip symbol citations, fix stale tokens, exclude vendor from landing check
+- `5b97c44c2` cleanup: drop dead rally constants, state panic contract, expect proven conversions
+- `37104e848` wasm: refresh runtime contract for protocol 79 and replay 83
+- `d060318f9` persistence: borrow the raw profile manager and seal browser slots
+- `096967ab8` persistence: drain serde probes, bound index reads, seal browser saves and profiles
+- `f14a2bbed` state-hash: pin canonical fixture schema and bump versions
+- `eee2f7577` state-hash: make manual StateHash impls exhaustive
+- `84cb2122c` state-hash: hash sorting distance and target multiplicity scratch
+- `c3e88df20` state-hash: require an explicit choice for serde-skipped fields
+- `2e1b2a03c` engine: run the building-alert house test at module level
+- `c1df038c0` engine: cover the exact house match in the building alert
+- `dd1c173a6` ai: keep the house-sector migration idempotent
+- `9d8e8b131` tests: give synthetic building sectors their motion-area flags
+- `51dbbcd93` queries: describe strict building-sector resolution
+- `9afb43d29` sector resolution: avoid a borrow across the error arm
+- `e549e7746` docs: name the lossy sector comparison and the exact houses field
+- `34599ffde` protocols: bump versions for exact AI house identity
+- `f4ce257af` engine: reject a path request without a sector
+- `2e2703086` engine: key AI houses by exact sector arena identity
+- `b75fb2620` geometry: resolve position sectors by exact arena identity
+- `c34c305f9` Make co-op command authorization exhaustive
+- `c7cbd6a95` scripts: trim the repeated summary from seven lower header blocks
+- `53d1db070` docs: drop the deleted network-protocol admission claim
+- `c1b57f6a8` test: give the corpus supervisor fixture its own temp directory
+- `21c974d61` doctor: verify the pre-commit hook file itself is wired
+- `7a8bf50c7` scripts: name reversed generator markers and guard the index write
+- `356d2bd50` savegame: reject partial campaign summaries at every admission
+- `65eb46dc7` savegame: fix review round 1 for rebuildable save caches
+- `dd08cdb22` savegame: prove a corrupt index no longer blocks opening the store
+- `9d6a38e0d` savegame: pin the rebuilt autosave manifest order
+- `708a67f5a` savegame: keep the legacy-index rejection test about player metadata
+- `7add0c1c4` savegame: describe the index as a rebuildable cache
+- `96439c080` savegame: test cache rebuild, quarantine and read-only admission
+- `fd1533f23` save recovery: offer a read-only open instead of retry-only
+- `c254ca329` savegame: treat the index and autosave manifest as rebuildable caches
+- `96e11cd1c` save_file: stream only the payload header during index rebuilds
+- `3c9ab28a4` engine: walk owners as a rank selection over the element index
+- `ead8b0a2e` engine: index Original creation orders as an ordered element slab
+- `a5a7aa3c2` profiles: share one versioned archive envelope across platforms
+- `806030a37` autosave: bound browser blobs and the native manifest read
+- `6c678ad9d` save: bound documents, preflight the header, and seal the storage envelope
+- `5ad3821b8` persistence: add one bounded-input admission module for saved state
+- `c7b07fb97` save: describe the v96 coop field pin accurately
+- `3bd6c3b25` save: keep unmodelled objects in the v96 projection
+- `e20e8edd2` save: derive the v96 field set from the v96 source tree
+- `2baccaa35` save: default post-v96 engine fields so v96 documents decode
+- `224f828cf` save: pin the v96 document to the v96 source schema
+- `fb81123aa` save: carry each migration in the version chain
+- `4785c511a` docs: note the source-version and write invariants
+- `e2f22ee84` save: keep loaded source versions loadable and refuse to write them
+- `7022ffe1d` docs: record the save version chain through v97
+- `ea4d793bb` save: one schema per version with an explicit migration chain
+- `bad1b63e8` test: cover RH-026 review minors (rally key absent, bitcode keeps toggles)
+- `3b3f48741` tests: assert the removed rally field is not persisted
+- `062c753da` docs: correct off-map reinforcement goal behavior
+- `6093f73dd` replay: bump schema to 82 for RH-026 state-hash change
+- `5ecf366bd` ai: delete unread DoorRallyPoint and its engine constant
+- `331edf326` ai: skip display toggles from serde and state hash
+- `895536cc9` docs: drop the unenforced replay network protocol claim
+- `4a7a8e556` docs: correct the durable native transport identity
+- `0698edc05` protocol: delete the unenforced ranked network protocol constant
+- `d3e66f348` limits: express the range check with contains
+- `a891e1ee5` replay_format: bound the seek sidecar like replay admission
+- `1c0d852f3` protocol: carry the codec's admission limits in the verifier job
+- `6a8f91c53` run_types: own the replay admission limits
+- `de125ec48` docs: describe the role-separated install identity
+- `8543baf55` identity: derive one key per trust-domain role
+- `2a5316235` multiplayer: verify the sender hash before save-load fixups (fix round 2)
+- `362b02f6d` multiplayer: reassert the sender's state hash after applying a snapshot
+- `bbbe6a755` game_session: qualify the state hash in the pre-tick snapshot test
+- `2f18f57b3` multiplayer: hash-bind every authoritative state transfer
+- `85654aaf1` multiplayer: expire seat reservations within the reconnect window
+- `d677c22af` multiplayer: bound event payload bytes and tighten the peer limits
+- `42a22005e` multiplayer: cap the peer hash samples
+- `88a7aaf5d` multiplayer: add the peer limits module
+- `0a1d4589a` multiplayer: bound the event and command channels
+- `a02a76412` multiplayer: bound peer writer queues and inbound traffic
+- `7d3b33a04` engine: bound the modal presentation queues and deferred events
+- `53c0ef431` multiplayer: keep a disconnecting seat's in-flight late input
+- `0df373216` docs: record the peer input clamp and the per-seat pending bounds
+- `322ff6c96` multiplayer: bound pending inputs per seat and purge them on disconnect
+- `c86efc07b` multiplayer: clamp a peer's input origin to the prediction lead
+- `32542a47a` multiplayer: cover the broadcast snapshot a peer readies against
+- `b700e9830` docs: the ready barrier releases at the host frame
+- `d0e816c96` multiplayer: cover hostile ready frames and host-frame release
+- `8e105a407` multiplayer: reject a host BeginSim off the host frame
+- `d67d9b28c` multiplayer: refuse peer ready frames the host did not send
+- `c9b05e42a` script types, engine: keep the harness native out of the shipping ABI
+- `94c00de41` engine: abort mission initialization when a script Initialize fails
+- `ba7d03170` engine-script: reject out-of-range symbols when preparing SCB programs
+- `1c46219e6` engine-script: stop the VM with typed faults on hostile bytecode
+- `1d65a976f` spellforge: make the instruction budget uncatchable and refuse binary chunks
+- `904d19edb` assets: reject trailing bytes in mission descriptors
+- `a1fc462d1` assets: pin the sprite index to its bank and reject trailing bytes
+- `0f80eb744` level_data: bound CPF counts and stop inventing beam-me data
+- `2cfa8f51d` assets: refuse native AVIF decode of mod content until rav1d is isolated
+- `88a483365` assets: pin the Sixteen budget order on the stream path
+- `f3c6ad66e` assets: budget the raw RGB565 picture decode
+- `cbcf7f71b` assets: budget JXL and Sixteen picture buffers
+- `d9ddd73cd` assets: budget AVIF decodes before any pixel buffer
+- `b5a0adf24` assets: add one checked decode budget for picture buffers
+- `d4ed6e674` data_io: bound zip overlay reads with a per-entry and archive budget
+- `73dd1aac0` build: resolve the edition-2024 workspace with resolver 3
+- `c464f78b7` test: give CI two nextest retries
+- `03f37358e` ci: cache the Rust matrix once and drop the single-job limit
+- `0f93402f0` ci: pin every action to a commit SHA
+- `e5031b2aa` docs: ledger every fork with an exit plan
+- `07d94bf22` supply-chain: enforce a cargo-deny policy
+- `e709b211a` deps: compile bitcode and its derive from one fork revision
+- `f059bab60` tooling: generate the scripts index from each header
+- `655788ff5` scripts: state each file's purpose in its header
+- `c933f9e51` tooling: wire a fresh clone to the repository hooks
+- `06702aa08` docs: keep the demo generation and shipping format separate
+- `2a59db787` docs-check: validate backticked repo paths in maintained docs
+- `4fce6f83b` docs: repair dangling paths and mark 0.3.0 evidence historical
+- `6a1672d65` docs: point the datadir and example commands at their sources
+- `92da4dd2d` test: make the suite matrix agree across docs, scripts and CI
+- `f4cf13414` release: bump crate version to 0.10.0
+- `8183527dd` fix(parity): include non-lethal options in original trace config
+- `db7587702` feat(client): add non-lethal options and reversible patches
+- `55ac1db3f` verify: check rollback timeline checkpoint invariants with TLC
+- `7db093044` fix(H38/H41): drain pending future inputs before late-input rewind
+- `ba23a546e` fix(validation): wait for every live seat on a campaign's second debriefing (H39)
+- `4ec048dd3` fix(H23): hold mission-result fault to zero frame-cursor skew
+- `c4141a9cc` fix(H38): append HarnessScriptedWin last to keep bitcode ordinals stable
+- `d1612f73f` fix(H38): replicate the scripted win at one authoritative frame
+- `0a253151e` test(game_session): match the settle_final_decision signature
+- `d898367e2` test(game_session): observe only real phases through AwaitingSnapshot
+- `fe63ca98a` fix(validation): press every live seat showing the terminal page in walk_answer (D28)
+- `fa6e4ceb8` fix(validation): detect campaign mission handoff when begin_sim_frame repeats at frame 0 (D22/D29)
+- `c6fc71cc3` fix(game_session): prepare and commit CampaignExit when a co-op mission is aborted (D27)
+- `c1743fba9` docs: cite D29 gate evidence and deployment readback
+- `9f9126a31` fix(validation): deploy the chosen Sherwood mission
+- `9ceadb302` fix(validation): answer campaign walks on every seat
+- `4e045e9d7` fix(multiplayer): gate cached begin by sim connection
+- `b2f72856a` fix(multiplayer): preserve replacement begin delivery
+- `dc638fece` fix(multiplayer): send one cached begin on reconnect
+- `e413a603a` test(validation): pin two-seat walk settle
+- `ab2db7959` fix(validation): bound walk dismissals and record exact-tree corpus evidence
+- `c631a442c` assets: freeze shipping VQ codec contract and converter payload win
+- `edec3454e` feat(multiplayer): sign matchmaking announcements with game identity
+- `ead01aff1` feat(reports): attach coherent browser and native replays
+- `88c5a4fc9` feat(campaign): add walkable Hall of Deeds and localized manager text
+- `0971ed68c` test(engine): name the late-input convergence regressions for #128 and D24
+- `db8fa768d` fix(validation): hold replicated posts to zero frame skew (#128, D24)
+- `5e4ec4651` release: bump crate version to 0.9.0
+- `fed365760` docs(report): record the final fix-wave verdict and D24 investigation
+- `9cbccfd77` fix(validation): bind a direct handoff to the sample that revealed it
+- `cd5876083` fix(review): final fix wave for issue-110 campaign proof
+- `77efec262` fix(game_session): clear the compared-frame sample only on a new mission BeginSim
+- `2d49d3b65` docs(defects): record D24 for the remaining mission-2 desyncs
+- `0f2379970` fix(game_session): clear compared-frame diagnostic at a new BeginSim generation
+- `e935d26cf` docs(report): record the H36 declarative campaign-choice driver fix
+- `5bce8cae2` fix(validation): accept the games direct campaign handoff after a debriefing
+- `474f06d49` fix(validation): ignore null-frame samples during a mission rebuild
+- `a1978a9b6` fix(validation): commit the game choice after a declarative campaign debriefing
+- `50c1f8a2f` fix(engine): make achievement attestation an authoritative command (D21)
+- `07ac98ffc` docs(defects): record the D21 frame-75 per-field state diff
+- `8f1b4b1e8` fix(engine): advance full frame state on live post-terminal frames (D21 round 1)
+- `4727312a8` fix(engine): keep frame-driven state moving after a terminal leave (D21)
+- `4a4f82b76` fix(validation): confirm won results, stage terminal faults and refresh the cut lobby
+- `2fcdf05cc` fix(validation): reopen D23 and restore its verifiable check
+- `19086086b` feat(validation): prove two-session resume and the terminal matrix
+- `eddc4a523` fix(validation): make the whole-run hash chain falsifiable
+- `03a5545e6` feat(validation): assert one continuous hash chain across the run
+- `d6dad9dc7` fix(validation): drop the killed guest's pre-rejoin sample before waiting
+- `fa0e5f7b6` feat(validation): prove mid-campaign rejoin at mission index >= 2 (H40)
+- `00ddcb21f` fix(campaign): publish Sherwood index and guard debriefing answers
+- `9b2d451ca` feat(validation): prove the full campaign with an imperative walk (H39)
+- `e0d0745ae` fix(events): record mouse campaign choice only after a successful send
+- `8cb151011` feat(events): record campaign choice on HTTP command commit
+- `f1e9a55ae` feat(events): emit campaign choice on host commit
+- `cf31990bf` feat(http): publish host campaign facts on /state
+- `dc0abe263` feat(campaign): derive suggested next mission and completion read-only
+- `67252b043` docs(defects): close D11 with exact-tree engine evidence
+- `9dad90632` test(H38): gate the harness native path marker discriminator
+- `70ca63ab8` docs(plan): renumber campaign proof rows
+- `de9537930` docs(plan): plan issue 110 campaign proof
