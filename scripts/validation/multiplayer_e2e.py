@@ -1960,7 +1960,17 @@ class ScenarioRun:
         windows = []
         for peer in self.peers:
             if peer.alive() and getattr(peer, "display", None):
-                outcome = input_worker.dismiss_briefings(peer.display, self.run)
+                try:
+                    outcome = input_worker.dismiss_briefings(peer.display, self.run)
+                except RuntimeError as error:
+                    # Same failed-dismissal boundary `keep_moving` uses: a
+                    # worker timeout or exit under load is recorded and the
+                    # bounded budget still applies, never an unhandled row
+                    # death on the readback path (H40).
+                    self.events.event("surface_dismissal_failed",
+                                      attempt=dismissals + 1, peer=peer.name,
+                                      error=str(error))
+                    continue
                 windows += outcome["windows"]
         self.events.event(event, attempt=dismissals + 1, frame=frame, windows=windows)
         return held, dismissals + 1
@@ -3241,13 +3251,67 @@ class ScenarioRun:
                 f"quotation) — failing instead of hanging on the closed "
                 f"blazon gate")
         # The men-to-blazon HUD sequence, in UI order: turn conversion mode
-        # on (the mission-description ConvertPeasants choice), then the
-        # StartMission click and its REALLY_CONVERT_PEASANTS confirmation.
-        # `dispatch_sherwood_mission_choice` sends no msg-1000 walk for a
-        # conversion choice, and neither does the driver.
+        # on (the mission-description ConvertPeasants choice), walk the
+        # selected men into the deployment zone, then the StartMission
+        # click and its REALLY_CONVERT_PEASANTS confirmation.
+        #
+        # The walk is load-bearing. `compose_hq_mission_team` only sets
+        # seat selection; the conversion credits from
+        # `mission_team_indices` (team_size / quotation), which the
+        # Sherwood script fills when a selected PC enters the zone in
+        # blazon mode (`Zone_de_deployement\\.EnterZone` ->
+        # `AddPCToMissionTeam`, no quota cap). `dispatch_sherwood_mission_choice`
+        # sends no msg-1000 for a conversion choice because the player
+        # sends it with the rail's GoToExit press — the driver must send
+        # it too, or the team stays empty and the conversion credits
+        # zero (H39 at 5ca6bd04c: 30 selected, team [], blazons 0).
         self.post(host, "walk_blazon_on", "/command",
                   {"SetMenToBlazonConversionMode": {"on": True}},
                   f"campaign walk blazon on {index}")
+        self.post(host, "walk_pseudo_deploy", "/command",
+                  {"DispatchStartupMessage": {"msg": 1000, "arg1": 0, "arg2": 0}},
+                  f"campaign walk pseudo deploy {index}")
+        # Bounded wait for the zone admission the walk just requested:
+        # the published team must reach the convertible roster size
+        # before the click. A frame held by a story popup is driven
+        # through `dismiss_held_surface` exactly as the readiness loop
+        # below; a team that never fills fails here with the last
+        # surface named, never at the conversion proof 90s later.
+        team_deadline = time.monotonic() + BARRIER_DEADLINE_S
+        held_team = (None, time.monotonic())
+        team_dismissals = 0
+        admitted = None
+        while time.monotonic() < team_deadline:
+            surface = self.hq_surface(host, "Pseudo mission-team admission")
+            deployment = (surface.get("deployment")
+                          if isinstance(surface, dict) else None)
+            if isinstance(deployment, dict):
+                admitted = deployment.get("mission_team_indices")
+                if isinstance(admitted, list) and len(admitted) >= len(team):
+                    break
+            try:
+                sample = self.answer(host, "/state", None,
+                                     "Pseudo mission-team admission state")
+            except RuntimeError:
+                sample = None
+            frame = sample.get("frame") if isinstance(sample, dict) else None
+            admission = ((sample or {}).get("multiplayer") or {}).get("admission")
+            held_team, team_dismissals = self.dismiss_held_surface(
+                frame, admission, held_team, team_dismissals,
+                HQ_DISMISSAL_BUDGET, "hq_pseudo_team_dismissed")
+            time.sleep(0.1)
+        else:
+            self.events.event("hq_pseudo_team_surface", peer=host.name,
+                              mission_idx=index, surface=surface)
+            raise ScenarioDeadline(
+                f"{host.name}: Pseudo mission {index} mission team never "
+                f"filled after the deployment walk (admitted "
+                f"{admitted!r}, selected convertible {len(team)}); the "
+                f"zone admission that fills `mission_team_indices` never "
+                f"landed, so the conversion would credit zero")
+        self.events.event("hq_pseudo_team_admitted", peer=host.name,
+                          mission_idx=index,
+                          mission_team_indices=list(admitted))
         deadline = time.monotonic() + BARRIER_DEADLINE_S
         held = (None, time.monotonic())
         dismissals = 0

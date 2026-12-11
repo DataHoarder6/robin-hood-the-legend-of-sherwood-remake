@@ -357,7 +357,10 @@ class RuntimeEvidenceTests(unittest.TestCase):
             with patch.object(input_worker, "snapshot_executable", snapshot), contextlib.redirect_stdout(io.StringIO()):
                 # The worker must start and write its pid before the timeout:
                 # 0.3 s was shorter than a Python start under a loaded host.
-                with self.assertRaises(subprocess.TimeoutExpired):
+                # H40: a timeout is a failed dismissal (RuntimeError the
+                # driver retries within budget), never TimeoutExpired
+                # escaping `keep_moving`/`poll` and killing the row.
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
                     input_worker.dismiss_briefings(":1", root, timeout=2.0)
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pidfile.read_text()), 0)

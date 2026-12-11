@@ -30,6 +30,15 @@ def run_input(name, arguments, evidence, *, env=None, timeout=10):
         run([sys.executable, worker, *arguments], timeout=timeout, log=log, env=env)
     except subprocess.CalledProcessError as error:
         raise RuntimeError(f"briefing input failed ({error.returncode}); {log}: {log.read_text(errors='replace')}") from error
+    except subprocess.TimeoutExpired as error:
+        # A worker that outlives its bound under full-corpus load (H40: an
+        # empty briefing log after 10s) is a failed dismissal, not a driver
+        # crash. The callers already retry bounded dismissal failures; let
+        # this one travel as the same RuntimeError instead of escaping as
+        # TimeoutExpired and killing the row.
+        raise RuntimeError(
+            f"briefing input timed out after {timeout}s; {log}: "
+            f"{log.read_text(errors='replace')}") from error
     return log
 
 

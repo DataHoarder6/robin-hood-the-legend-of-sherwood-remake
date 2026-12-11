@@ -67,6 +67,12 @@ class PseudoBlazonGateTest(unittest.TestCase):
     published convertible peasants, and a Pseudo commit resolves through
     the men-to-blazon HUD branch with a `/state` proof — never a played
     entry, never a hang.
+
+    H39 at 5ca6bd04c refined that: selection alone still hung, because
+    seat selection never fills `mission_team_indices` — the zone admits
+    a selected PC only after the msg-1000 walk, and the conversion
+    credits from the team. The walk in blazon mode (no quota cap) is
+    now required, with a bounded wait on the published team.
     """
 
     def pseudo_deployment(self, **overrides):
@@ -133,7 +139,7 @@ class PseudoBlazonGateTest(unittest.TestCase):
 
     def tracking_answer(self, run, deployment, resolved=False):
         live = {"selected": set(), "frame": 100, "reads": 0,
-                "converted": False}
+                "converted": False, "walked": False}
         completed_before = 13
 
         def answer(peer, path, body, description):
@@ -171,6 +177,19 @@ class PseudoBlazonGateTest(unittest.TestCase):
                 {**c, "selected": c.get("pc_id") in live["selected"]}
                 for c in deployment.get("candidates") or []
             ]
+            # The Sherwood zone admits a selected PC into the mission
+            # team only after the msg-1000 walk (`EnterZone` ->
+            # `AddPCToMissionTeam`): publish the admitted team from the
+            # selection once walked, empty before it — the seam the
+            # H39 fix waits on.
+            if live["walked"]:
+                published["mission_team_indices"] = [
+                    next(c["campaign_character"] for c in deployment["candidates"]
+                         if c["pc_id"] == pc_id)
+                    for pc_id in sorted(live["selected"])
+                ]
+            else:
+                published["mission_team_indices"] = []
             return {"sherwood_hud": {"deployment": published,
                                      "start_mission_enabled": True,
                                      "start_mission": {"x": 0, "y": 0,
@@ -182,6 +201,9 @@ class PseudoBlazonGateTest(unittest.TestCase):
                 live["selected"].clear()
             elif isinstance(body, dict) and "SelectPc" in body:
                 live["selected"].add(body["SelectPc"]["pc_id"]["Pc"])
+            elif isinstance(body, dict) and "DispatchStartupMessage" in body \
+                    and body["DispatchStartupMessage"].get("msg") == 1000:
+                live["walked"] = True
             return {"ok": True}
 
         return answer, post
@@ -251,12 +273,15 @@ class PseudoBlazonGateTest(unittest.TestCase):
                 mock.patch.object(suite.input_worker, "client_key",
                                   converted_key):
             run.commit_choice(sample, step, host)
-        # The playable deploy sequence is never posted for a Pseudo:
-        # blazon-off and the msg-1000 walk are exactly what hung H39/H40.
+        # The playable launch sequence is never posted for a Pseudo:
+        # blazon-off is what hung H39/H40. The msg-1000 walk IS posted —
+        # in blazon mode it fills `mission_team_indices` through the
+        # zone (`EnterZone` -> `AddPCToMissionTeam`), which is what the
+        # conversion credits from; seat selection alone credits zero.
         bodies = [body for _name, _path, body in posts]
         self.assertNotIn({"SetMenToBlazonConversionMode": {"on": False}},
                          bodies)
-        self.assertNotIn(
+        self.assertIn(
             {"DispatchStartupMessage": {"msg": 1000, "arg1": 0, "arg2": 0}},
             bodies)
         self.assertIn({"SetMenToBlazonConversionMode": {"on": True}}, bodies)
@@ -265,6 +290,7 @@ class PseudoBlazonGateTest(unittest.TestCase):
         self.assertEqual(clicks, [(5, 5)])
         self.assertEqual(keys, ["Return"])
         names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_pseudo_team_admitted", names)
         self.assertIn("hq_pseudo_resolved", names)
         self.assertIn("campaign_pseudo_resolved", names)
         # No entry is ever bound for a level that never launched.
