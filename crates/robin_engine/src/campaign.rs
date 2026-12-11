@@ -4389,6 +4389,77 @@ mod tests {
         assert_eq!(campaign.suggested_next_mission(&profiles), Some(2));
     }
 
+    /// A Pseudo pending as the blazon choice (`blazon_mission_idx`,
+    /// no launch commit) that derivation drops from the pool is
+    /// restored to the blazon slot and the pool, and the singleton
+    /// shortcut stays suppressed so Sherwood is returned instead of
+    /// auto-launching the lone surviving playable mission.
+    #[test]
+    fn pending_pseudo_blazon_restored_when_derivation_drops_it() {
+        let mut profiles = pseudo_gate_profiles();
+        // The chance filter drops the Pseudo from the re-derived pool
+        // before the blazon filter can claim the slot: zero access
+        // probability, and (as a second tie-break) the same location
+        // as the real mission at a worse priority. Derivation keeps
+        // only the real mission and clears the blazon slot; the
+        // pending capture is the only thing remembering the choice.
+        profiles.missions[2].access_probability = 0;
+        profiles.missions[2].priority = 3;
+        profiles.missions[2].location = profiles.missions[1].location;
+        let mut campaign = pseudo_gate_campaign(&profiles);
+        campaign.set_value(CampaignValue::Ransom, 10_000);
+        campaign.blazon_mission_idx = Some(2);
+        campaign.next_mission_idx = None;
+        campaign.current_mission_idx = Some(0);
+
+        let sim = crate::sim_rng::SimulationContext::with_seed(1);
+        assert_eq!(campaign.determine_next_mission(&sim, &profiles), 0);
+
+        // Sherwood is returned (the singleton shortcut is suppressed by
+        // the pending capture), the Pseudo is restored to the blazon
+        // slot, and it is pushed back into the accessible pool.
+        assert_eq!(campaign.current_mission_idx, Some(0));
+        assert_eq!(campaign.next_mission_idx, None);
+        assert_eq!(campaign.blazon_mission_idx, Some(2));
+        assert!(campaign.is_mission_accessible(2));
+        assert!(campaign.is_mission_accessible(1));
+        assert_ne!(campaign.missions[2].status, MissionStatus::Won);
+        assert_eq!(campaign.suggested_next_mission(&profiles), Some(2));
+    }
+
+    /// A zero-blazon Pseudo that is the pending blazon choice is won
+    /// by the empty-pseudo loop inside `determine_next_mission`. The
+    /// restoration gate then refuses it (`mission_can_be_offered` is
+    /// false for a won mission): its status is not reset and it must
+    /// not be suggested again.
+    #[test]
+    fn zero_blazon_pending_pseudo_won_by_empty_loop_not_restored() {
+        let mut profiles = pseudo_gate_profiles();
+        profiles.missions[2].number_of_blazons_to_win = 0;
+        // Distinct locations keep both missions in the derivation pool,
+        // so the empty-pseudo loop is what resolves the Pseudo.
+        profiles.missions[1].location = crate::profiles::MissionLocation::Nottingham;
+        profiles.missions[2].location = crate::profiles::MissionLocation::Sherwood;
+        let mut campaign = pseudo_gate_campaign(&profiles);
+        campaign.set_value(CampaignValue::Ransom, 10_000);
+        campaign.blazon_mission_idx = Some(2);
+        campaign.next_mission_idx = None;
+        campaign.current_mission_idx = Some(0);
+
+        let sim = crate::sim_rng::SimulationContext::with_seed(1);
+        assert_eq!(campaign.determine_next_mission(&sim, &profiles), 0);
+
+        assert_eq!(campaign.current_mission_idx, Some(0));
+        assert_eq!(campaign.next_mission_idx, None);
+        // Won by the empty loop and never resurrected: a pool push
+        // would have reset its status to Available. The pool entry
+        // the loop won in place is left where it was, but no reader
+        // offers a won mission, so it is never suggested.
+        assert_eq!(campaign.missions[2].status, MissionStatus::Won);
+        assert!(!campaign.mission_can_be_offered(2));
+        assert_eq!(campaign.suggested_next_mission(&profiles), Some(1));
+    }
+
     #[test]
     fn restored_save_with_pseudo_next_does_not_enable_start() {
         let profiles = pseudo_gate_profiles();
