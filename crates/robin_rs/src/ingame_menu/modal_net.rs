@@ -6,6 +6,55 @@ use crate::observability::EventKind;
 
 pub use engine_multiplayer::ModalPublication;
 
+/// Surface a modal session failure through the same fatal path a transport
+/// `Fatal` takes: the event lands in the deferred queue the mission drain
+/// reads first, where it becomes a `SessionProtocolFailure::TransportFatal`
+/// mission error. The modal surface stays open until that drain ends the
+/// mission, so a genuine session error (conflicting decision, wrong-session
+/// progress, poisoned lock) fails the session instead of crashing the
+/// process or silently wedging the batch. Duplicate reports of the same
+/// failure are queued once.
+pub(crate) fn enqueue_modal_fatal(net: &engine_multiplayer::NetChannels, message: String) {
+    let already_queued = net
+        .deferred_events
+        .lock()
+        .map(|queue| {
+            queue.iter().any(|event| {
+                matches!(event, engine_multiplayer::NetEvent::Fatal(fatal) if fatal.to_string() == message)
+            })
+        })
+        .unwrap_or(false);
+    if already_queued {
+        return;
+    }
+    tracing::error!(%message, "modal session failure; queuing fatal multiplayer session error");
+    net.defer_events(vec![engine_multiplayer::NetEvent::Fatal(
+        engine_multiplayer::NetFatal::new(std::io::Error::new(std::io::ErrorKind::Other, message)),
+    )]);
+}
+
+/// Retire one occurrence whose widget will never exist (filtered builder
+/// item, or resources vanished mid-batch). A client proposes `Completed`
+/// and retires locally; a host decides/discards per the session layer. A
+/// failure here is a genuine session error, so it is logged and queued as
+/// fatal (see [`enqueue_modal_fatal`]) instead of panicking in UI code.
+pub(crate) fn retire_unrenderable_modal(
+    net: &engine_multiplayer::NetChannels,
+    kind: &ModalKind,
+    is_host: bool,
+) -> Option<engine_multiplayer::ModalInstanceId> {
+    match net.auto_complete_unrenderable_modal(kind, is_host) {
+        Ok(instance) => instance,
+        Err(error) => {
+            enqueue_modal_fatal(
+                net,
+                format!("modal auto-completion failed for {kind:?}: {error}"),
+            );
+            None
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 enum DismissalState {
     #[default]
@@ -125,18 +174,55 @@ pub struct ModalNet<'a> {
 }
 
 impl<'a> ModalNet<'a> {
-    pub fn new(net: &'a engine_multiplayer::NetChannels, kind: ModalKind, is_host: bool) -> Self {
+    /// Bind a surface to its admitted occurrence, reporting a binding
+    /// failure instead of panicking in per-frame UI code.
+    pub fn try_new(
+        net: &'a engine_multiplayer::NetChannels,
+        kind: ModalKind,
+        is_host: bool,
+    ) -> Result<Self, String> {
         let instance = if engine_multiplayer::is_shared_story_modal(&kind) {
             net.current_modal_instance(&kind)
         } else {
             net.open_modal_instance(&kind)
-        }
-        .unwrap_or_else(|error| panic!("failed to bind multiplayer modal {kind:?}: {error}"));
-        Self {
+        }?;
+        Ok(Self {
             net,
             kind,
             instance,
             is_host,
+        })
+    }
+
+    pub fn new(net: &'a engine_multiplayer::NetChannels, kind: ModalKind, is_host: bool) -> Self {
+        match Self::try_new(net, kind.clone(), is_host) {
+            Ok(modal) => modal,
+            Err(error) => {
+                // The surface cannot be bound, so it can never proceed: queue
+                // the failure as a fatal session error for the mission drain
+                // (the transport-Fatal path) and bind a placeholder identity
+                // that no real occurrence can match. The placeholder is never
+                // usable — publication/polling against it only re-reports the
+                // fatal — but constructing it keeps this per-frame constructor
+                // panic-free for callers that bind on every tick.
+                enqueue_modal_fatal(
+                    net,
+                    format!("failed to bind multiplayer modal {kind:?}: {error}"),
+                );
+                let session_id = net
+                    .session_id()
+                    .unwrap_or(engine_multiplayer::MultiplayerSessionId([0; 32]));
+                Self {
+                    net,
+                    kind,
+                    instance: engine_multiplayer::ModalInstanceId {
+                        session_id,
+                        opened_frame: net.current_frame(),
+                        occurrence: 0,
+                    },
+                    is_host,
+                }
+            }
         }
     }
 
@@ -207,23 +293,55 @@ impl<'a> ModalNet<'a> {
     }
 
     pub fn poll_remote_dismissal(&self) -> Option<DialogResult> {
-        self.net
-            .service_modal_session(
-                self.is_host,
-                u64::from(crate::window::process_uptime_ms()),
-                // The session records an expiry where it is decided; a surface
-                // that happens to be polling must not own that fact.
-                &mut crate::game_session::record_modal_expiry,
-            )
-            .unwrap_or_else(|error| panic!("modal session control failed: {error}"));
-        let result = self
-            .net
-            .modal_decision(self.instance, &self.kind)
-            .expect("modal session decision available");
+        // A genuine session error (conflicting client decision, wrong-session
+        // progress, poisoned lock) must not panic per-frame UI code. Queue it
+        // as a fatal session error for the mission drain — the same path a
+        // transport Fatal takes — and keep the surface open until that drain
+        // ends the mission. The offending event was consumed by the failed
+        // service, so merely retrying here could wait forever for a decision
+        // that will never be retained; the fatal is what prevents the wedge.
+        if let Err(error) = self.net.service_modal_session(
+            self.is_host,
+            u64::from(crate::window::process_uptime_ms()),
+            // The session records an expiry where it is decided; a surface
+            // that happens to be polling must not own that fact.
+            &mut crate::game_session::record_modal_expiry,
+        ) {
+            enqueue_modal_fatal(
+                self.net,
+                format!(
+                    "modal session control failed for {:?} {:?}: {error}",
+                    self.kind, self.instance
+                ),
+            );
+            return None;
+        }
+        let result = match self.net.modal_decision(self.instance, &self.kind) {
+            Ok(result) => result,
+            Err(error) => {
+                enqueue_modal_fatal(
+                    self.net,
+                    format!(
+                        "modal session decision read failed for {:?} {:?}: {error}",
+                        self.kind, self.instance
+                    ),
+                );
+                return None;
+            }
+        };
         if let Some(result) = result {
-            self.net
-                .complete_modal_instance(&self.kind, self.instance)
-                .unwrap_or_else(|error| panic!("failed to retire modal projection: {error}"));
+            if let Err(error) = self.net.complete_modal_instance(&self.kind, self.instance) {
+                // The authoritative decision is already applied locally; the
+                // retirement failure is still a session error worth failing
+                // on, but it must not lose the decision or crash the UI.
+                enqueue_modal_fatal(
+                    self.net,
+                    format!(
+                        "failed to retire modal projection for {:?} {:?}: {error}",
+                        self.kind, self.instance
+                    ),
+                );
+            }
             self.record(
                 EventKind::ModalAcked,
                 "modal decision applied from the authoritative host",
@@ -248,14 +366,28 @@ impl<'a> ModalNet<'a> {
     /// Drain acknowledgements for presentation. Story pages still require
     /// every participant, including the host, before publishing a decision.
     pub fn take_visible_requests(&self) -> Vec<(PlayerId, DialogResult)> {
-        self.net
+        match self
+            .net
             .take_visible_modal_requests(self.instance, &self.kind)
-            .unwrap_or_else(|error| {
-                panic!("failed to read visible multiplayer modal requests: {error}")
-            })
-            .into_iter()
-            .map(|request| (request.from, request.result))
-            .collect()
+        {
+            Ok(requests) => requests
+                .into_iter()
+                .map(|request| (request.from, request.result))
+                .collect(),
+            Err(error) => {
+                // No requests can be shown until the session is repaired;
+                // queue the failure as fatal (the transport-Fatal path)
+                // instead of panicking the widget that asked.
+                enqueue_modal_fatal(
+                    self.net,
+                    format!(
+                        "failed to read visible multiplayer modal requests for {:?} {:?}: {error}",
+                        self.kind, self.instance
+                    ),
+                );
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -835,5 +967,190 @@ mod tests {
                 .unwrap()
                 .contains("identity changed")
         );
+    }
+
+    #[test]
+    fn modal_service_error_does_not_panic_and_queues_fatal_for_the_mission_drain() {
+        let (net, incoming, _outgoing) = fixture();
+        let modal = bind_modal(&net, kind(), false);
+        // Two conflicting authoritative decisions for one occurrence: the
+        // second is a genuine session error (the first is retained).
+        for result in [DialogResult::Completed, DialogResult::Aborted] {
+            incoming
+                .send(NetEvent::ModalDecision(engine_multiplayer::ModalDecision {
+                    instance: modal.instance(),
+                    kind: kind(),
+                    result,
+                    decision_frame: 0,
+                }))
+                .unwrap();
+        }
+        // No panic: the surface stays open this tick, the failure is queued
+        // as a Fatal for the mission drain (the transport-Fatal path), and
+        // the first decision is not lost.
+        assert_eq!(modal.poll_remote_dismissal(), None);
+        assert_eq!(
+            net.modal_decision(modal.instance(), &kind()).unwrap(),
+            Some(DialogResult::Completed)
+        );
+        match net.try_recv_event() {
+            Ok(NetEvent::Fatal(fatal)) => assert!(
+                fatal
+                    .to_string()
+                    .contains("conflicting authoritative modal decisions"),
+                "unexpected fatal: {fatal}"
+            ),
+            other => panic!("expected queued fatal, got {other:?}"),
+        }
+        // The retained decision still delivers on the next poll.
+        assert_eq!(modal.poll_remote_dismissal(), Some(DialogResult::Completed));
+    }
+
+    #[test]
+    fn dismissal_gate_poll_service_error_surfaces_fatal_instead_of_panicking() {
+        let (net, incoming, outgoing) = fixture();
+        let modal = bind_modal(&net, kind(), false);
+        let mut gate = ModalDismissalGate::default();
+        assert_eq!(gate.request(DialogResult::Completed, Some(&modal)), None);
+        assert!(matches!(
+            outgoing.try_recv().unwrap(),
+            NetOutbound::ModalProposal(_)
+        ));
+        for result in [DialogResult::Completed, DialogResult::Aborted] {
+            incoming
+                .send(NetEvent::ModalDecision(engine_multiplayer::ModalDecision {
+                    instance: modal.instance(),
+                    kind: kind(),
+                    result,
+                    decision_frame: 0,
+                }))
+                .unwrap();
+        }
+        // No panic and no silent wedge: the gate keeps waiting this tick,
+        // but the error is queued as a fatal the mission drain will fail on.
+        assert_eq!(gate.poll(Some(&modal)), None);
+        assert!(gate.is_pending());
+        match net.try_recv_event() {
+            Ok(NetEvent::Fatal(fatal)) => assert!(
+                fatal.to_string().contains("modal session control failed"),
+                "unexpected fatal: {fatal}"
+            ),
+            other => panic!("expected queued fatal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn modal_binding_failure_does_not_panic_and_queues_fatal() {
+        let (net, _incoming, _outgoing, _cursor, _snapshot) = NetChannels::new();
+        // No session identity installed: binding a story modal must fail
+        // without panicking per-frame UI code.
+        assert!(ModalNet::try_new(&net, kind(), false).is_err());
+        let modal = ModalNet::new(&net, kind(), false);
+        assert_eq!(modal.instance().occurrence, 0, "placeholder identity");
+        match net.try_recv_event() {
+            Ok(NetEvent::Fatal(fatal)) => assert!(
+                fatal
+                    .to_string()
+                    .contains("failed to bind multiplayer modal"),
+                "unexpected fatal: {fatal}"
+            ),
+            other => panic!("expected queued fatal, got {other:?}"),
+        }
+    }
+
+    /// A filtered item (zero dialogue sentences in production) gets no
+    /// widget on either peer: the client proposes `Completed` and retires
+    /// locally, the host decides and retires, and both barriers clear with
+    /// each occurrence completed exactly once — here the same kind twice in
+    /// a row, so occurrence identity must advance exactly once per item.
+    #[test]
+    fn filtered_item_auto_completes_without_widget() {
+        let (host, host_in, host_out) = fixture();
+        let (client, client_in, client_out) = fixture();
+        for net in [&host, &client] {
+            net.set_modal_player_count(2);
+            net.session_seats().publish(0b11);
+        }
+        let story = kind();
+        host.modal_effect_admission()
+            .admit(&[story.clone(), story.clone()])
+            .unwrap();
+        let mut proposals = Vec::new();
+        let mut decisions = Vec::new();
+        for occurrence in [1u64, 2u64] {
+            let host_instance = host.present_modal(&story, true).unwrap();
+            assert_eq!(host_instance.occurrence, occurrence);
+            let NetOutbound::ModalProgress(opening) = host_out.try_recv().unwrap() else {
+                panic!("missing opening announcement")
+            };
+            client
+                .defer_modal_event(NetEvent::ModalProgress(opening))
+                .unwrap();
+            assert_eq!(
+                client.take_ready_story_announcements(0).unwrap(),
+                [story.clone()]
+            );
+            assert!(
+                client.story_barrier_pending(),
+                "announcement alone must hold the client barrier"
+            );
+            // No widget is constructed on the client: auto-completion
+            // proposes Completed and retires the local projection at once.
+            assert_eq!(
+                retire_unrenderable_modal(&client, &story, false),
+                Some(host_instance)
+            );
+            assert!(!client.story_barrier_pending());
+            let NetOutbound::ModalProposal(proposal) = client_out.try_recv().unwrap() else {
+                panic!("missing auto-completion proposal")
+            };
+            assert_eq!(proposal.result, DialogResult::Completed);
+            assert_eq!(proposal.instance, host_instance);
+            proposals.push(proposal.clone());
+            // Exactly once: a repeat retirement sends nothing.
+            assert_eq!(retire_unrenderable_modal(&client, &story, false), None);
+            assert!(client_out.try_recv().is_err());
+            // The host copy also gets no widget: it decides Completed (so a
+            // renderable client copy would close) and retires its instance.
+            host_in
+                .send(NetEvent::ModalProposal {
+                    from: PlayerId(1),
+                    proposal,
+                })
+                .unwrap();
+            host.service_modal_session(true, 0, &mut |_, _, _| {})
+                .unwrap();
+            assert_eq!(
+                retire_unrenderable_modal(&host, &story, true),
+                Some(host_instance)
+            );
+            assert!(!host.story_barrier_pending());
+            let mut decided = Vec::new();
+            for message in host_out.try_iter() {
+                match message {
+                    NetOutbound::ModalDecision(decision) => decided.push(decision),
+                    NetOutbound::ModalProgress(_) => {}
+                    other => panic!("unexpected host output {other:?}"),
+                }
+            }
+            assert_eq!(decided.len(), 1, "exactly one host decision per occurrence");
+            assert_eq!(decided[0].instance, host_instance);
+            decisions.push(decided[0].clone());
+            client_in
+                .send(NetEvent::ModalDecision(decided[0].clone()))
+                .unwrap();
+            client
+                .service_modal_session(false, 0, &mut |_, _, _| {})
+                .unwrap();
+            assert_eq!(
+                client.modal_decision(host_instance, &story).unwrap(),
+                Some(DialogResult::Completed)
+            );
+            assert!(!host.story_barrier_pending());
+            assert!(!client.story_barrier_pending());
+        }
+        assert_eq!(proposals.len(), 2);
+        assert_eq!(decisions.len(), 2);
+        assert_ne!(proposals[0].instance, proposals[1].instance);
     }
 }
