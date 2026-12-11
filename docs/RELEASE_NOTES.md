@@ -586,6 +586,9 @@ Tag summary: v0.10.0
 
 ### Source commits
 
+- `ac6017c7b` test(validation): pass budget_s to start_display in display allocation test
+- `2c8a56cd1` fix(H39/H40): prove the Pseudo conversion team is held before the walk
+- `92e2d80cb` release: name the H39/H40 zone-walk and timeout fixes in the v0.10.0 manifest
 - `916b71788` fix(H39/H40): walk peasants into the zone before Pseudo conversion; brief timeouts are dismiss failures
 - `516621cdf` fix(H39/H40): prove conversion dispatch consumes the Pseudo; dev blazon cheat cascades too
 - `fbd9c6263` docs: mark D30 fixed with re-derivation regressions
