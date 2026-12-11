@@ -1691,6 +1691,7 @@ fn native_ticket_client_joins_real_iroh_host() {
             outgoing_rx: server_out_rx,
             frame_cursor: Arc::new(AtomicU32::new(0)),
             initial_snapshot: Arc::new(StdMutex::new(None)),
+            initial_snapshot_signal: Default::default(),
             session_seats: Default::default(),
         },
         None,

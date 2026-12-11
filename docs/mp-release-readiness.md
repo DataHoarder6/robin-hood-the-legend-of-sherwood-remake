@@ -463,6 +463,23 @@ build/release/CI audit; tick hotspot code audit.
   `get-replay` returns the empty-recording error); wasm target check passed;
   docs corrected. One merge conflict resolved by coordinator
   (`server_protocol.rs` constants, `replay_init.rs` recorder block).
+- **Lazy encode + presentation refresh integrated**
+  (`95f6f4686`→`30e51a48d`, `96145cc1f`→`c6047407f`; coordinator-verified
+  multiplayer 244, rollback 106, interactive 14 green):
+  Snapshot encode: per-tick `mark_initial_snapshot_dirty` is one atomic
+  store; encode happens on the game-loop thread only when a handshake
+  requested it (counter-asserted: startup 1, +10 marks still 1, request → 2,
+  re-request at same frame → still 2), always outside the slot mutex;
+  `publish_initial_snapshot` encodes once and reuses bytes (was twice);
+  handshake waits bounded 2s before the peers lock, paused frames service
+  requests. Wire format unchanged. Presentation: working engine refreshed
+  in place (`refresh_from_authoritative`, exhaustive per-domain
+  `clone_from`, compiler-enforced completeness) instead of full clone per
+  tick — counter-asserted 1 construction across sequential ticks +
+  discontinuity; refreshed hash == fresh-clone hash == authoritative hash
+  incl. after spatial sampling (behavioral identity proven, not assumed).
+  Residual perf: dense 50-checkpoint full clones (P0-2) and per-tick
+  `spatial_presentation_snapshot()` collect remain.
 - **Menu ticket + DHT hardening + console gate integrated**
   (`5f5d3b01e`→`169577c45` with coordinator dedupe, `c19cb9c0d`→`d9942e75a`,
   `0dc255067`→`ec71e57af`; coordinator-verified menu 14, native_ticket 2,
