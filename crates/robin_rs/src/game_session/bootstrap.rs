@@ -442,6 +442,11 @@ impl MissionBootstrap {
         if args.multiplayer.connect.is_none()
             && let Some(net) = self.host.transport.net()
         {
+            // Asset seal: the loaded engine and assets are final here, so
+            // seal the mission's assets digest once before the first
+            // snapshot publish carries it to peers. Later publishes reuse
+            // the cached value and never recompute it.
+            net.seal_level_assets(&assets);
             let frame = timeline.frame_number();
             if let Err(error) = net.publish_startup_snapshot(frame, &self.loaded.engine) {
                 let (campaign, seed, config) = self.loaded.engine.into_campaign_and_simulation();

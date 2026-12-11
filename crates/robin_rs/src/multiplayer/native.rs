@@ -33,8 +33,8 @@ use super::identity::{
     GAME_ALPN, bind_endpoint, bind_endpoint_with_relay, game_secret_key, parse_connect_addr,
 };
 use super::{
-    FrameCursor, INPUT_DELAY_FRAMES, InboundFramePolicy, InitialSnapshot, MultiplayerError,
-    MultiplayerSessionId, NET_PROTOCOL_VERSION, NetEvent, NetMsg, NetOutbound,
+    AssetsDigestSlot, FrameCursor, INPUT_DELAY_FRAMES, InboundFramePolicy, InitialSnapshot,
+    MultiplayerError, MultiplayerSessionId, NET_PROTOCOL_VERSION, NetEvent, NetMsg, NetOutbound,
 };
 use crate::distributed_mod::{
     DistributedModPackage, ValidatedDistributedMod, make_distributed_mod_offer,

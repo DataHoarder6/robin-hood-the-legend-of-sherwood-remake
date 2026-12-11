@@ -677,6 +677,11 @@ pub(super) struct ServerContext {
     /// it, the host game loop encodes on its next tick. See
     /// `robin_engine::multiplayer::InitialSnapshotSignal`.
     pub(super) initial_snapshot_signal: Arc<robin_engine::multiplayer::InitialSnapshotSignal>,
+    /// The game loop's sealed level-assets digest for this mission,
+    /// carried on every opening `InitialSnapshot`. Sealed before the
+    /// first snapshot publish; an opening snapshot never goes out
+    /// without it.
+    pub(super) assets_digest: AssetsDigestSlot,
     /// The game loop's seat mask: this session's simulation, published on every
     /// change so a shared page never awaits a seat that is not in it.
     pub(super) session_seats: robin_engine::multiplayer::SessionSeats,
@@ -746,6 +751,9 @@ pub struct ServerChannels {
     pub initial_snapshot: InitialSnapshot,
     /// Lazy-encode signal for `initial_snapshot`, shared with the game loop.
     pub initial_snapshot_signal: Arc<robin_engine::multiplayer::InitialSnapshotSignal>,
+    /// Sealed level-assets digest slot for `initial_snapshot`, shared with
+    /// the game loop.
+    pub assets_digest: AssetsDigestSlot,
     /// The seats in the game loop's simulation, which a shared page may await.
     pub session_seats: robin_engine::multiplayer::SessionSeats,
 }
@@ -757,6 +765,7 @@ impl crate::multiplayer::NetChannels {
         let (channels, incoming_tx, outgoing_rx, frame_cursor, initial_snapshot) = Self::new();
         let session_seats = channels.session_seats().clone();
         let initial_snapshot_signal = channels.initial_snapshot_signal();
+        let assets_digest = channels.assets_digest_slot();
         (
             channels,
             ServerChannels {
@@ -765,6 +774,7 @@ impl crate::multiplayer::NetChannels {
                 frame_cursor,
                 initial_snapshot,
                 initial_snapshot_signal,
+                assets_digest,
                 session_seats,
             },
         )
@@ -811,6 +821,7 @@ pub(super) fn start_server_inner(
         frame_cursor,
         initial_snapshot,
         initial_snapshot_signal,
+        assets_digest,
         session_seats,
     } = channels;
     let campaign_lease = campaign.reserve_server()?;
@@ -940,6 +951,7 @@ pub(super) fn start_server_inner(
         frame_cursor,
         initial_snapshot,
         initial_snapshot_signal,
+        assets_digest,
         session_seats,
         content,
         cancellation: Arc::clone(&cancellation),
@@ -1500,6 +1512,25 @@ pub(super) fn prepare_peer_session(
         // lock, and the peers lock stays uncontended while waiting. The
         // writer queue still sees Welcome queued before the snapshot.
         let snapshot = wait_for_initial_snapshot(context);
+        // An opening snapshot must carry the sealed assets digest. The
+        // game loop seals before its first publish, so a present snapshot
+        // with no sealed digest is a host programming error: fail the
+        // opening (the caller releases the claimed seat) instead of
+        // inventing an identity for the wire.
+        let assets_digest = if snapshot.is_some() {
+            let sealed = *context
+                .assets_digest
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(sealed.ok_or_else(|| {
+                MultiplayerError::LocalState(
+                    "host has not sealed its level assets digest before sending an initial snapshot"
+                        .into(),
+                )
+            })?)
+        } else {
+            None
+        };
         let p = context.peers.lock();
         {
             let sender = p.sessions.sender(&assigned_seat_u8).ok_or_else(|| {
@@ -1532,6 +1563,8 @@ pub(super) fn prepare_peer_session(
                     .send(NetMsg::InitialSnapshot {
                         frame,
                         engine_bytes: bytes,
+                        assets_digest: assets_digest
+                            .expect("opening snapshot requires the sealed assets digest"),
                     })
                     .map_err(|_| writer_closed("writer queue closed before InitialSnapshot"))?;
                 Some(frame)

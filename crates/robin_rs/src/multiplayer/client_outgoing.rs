@@ -75,7 +75,8 @@ mod tests {
         assert!(matches!(
             prepare(NetOutbound::InitialSnapshot {
                 frame: 0,
-                engine_bytes: vec![]
+                engine_bytes: vec![],
+                assets_digest: [0; 32]
             }),
             Err(ClientProtocolError::HostOnly)
         ));

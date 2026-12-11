@@ -1418,6 +1418,7 @@ mod operation_outcome_tests {
         ));
         assert!(callbacks.take_bootstrap_replay_event().is_none());
         let (net, _incoming, outgoing, _, cached) = robin_engine::multiplayer::NetChannels::new();
+        net.seal_level_assets(&assets);
         // Timeline identity is independent of the engine's tick counter.
         net.publish_startup_snapshot(133, &engine).unwrap();
         assert_eq!(net.current_frame(), 133);

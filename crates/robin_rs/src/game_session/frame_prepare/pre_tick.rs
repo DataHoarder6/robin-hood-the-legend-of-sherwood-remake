@@ -574,6 +574,7 @@ mod tests {
                 .send(NetEvent::InitialSnapshot {
                     frame: target,
                     engine_bytes: manager.engine.encode_native_snapshot(),
+                    assets_digest: assets.assets_digest(None),
                 })
                 .unwrap();
             incoming
@@ -772,6 +773,7 @@ mod tests {
             .send(NetEvent::InitialSnapshot {
                 frame: 24,
                 engine_bytes: authoritative.encode_native_snapshot(),
+                assets_digest: assets.assets_digest(None),
             })
             .unwrap();
         let drain = drain_mission_network(

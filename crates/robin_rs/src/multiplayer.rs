@@ -14,7 +14,7 @@ pub use clock::{ClockError, current_epoch_ms, try_current_epoch_ms};
 pub use error::{MessageError, MultiplayerError, SharedError};
 use robin_engine::multiplayer::NetChannels as EngineNetChannels;
 pub(crate) use robin_engine::multiplayer::{
-    FrameCursor, InitialSnapshot, NetEvent, NetOutbound, STATE_HASH_INTERVAL,
+    AssetsDigestSlot, FrameCursor, InitialSnapshot, NetEvent, NetOutbound, STATE_HASH_INTERVAL,
 };
 use std::ops::Deref;
 use std::sync::mpsc::{Receiver, Sender};
@@ -241,6 +241,7 @@ mod tests {
                 frame_cursor: server_cursor,
                 initial_snapshot: server_snapshot,
                 initial_snapshot_signal: Default::default(),
+                assets_digest: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 session_seats: Default::default(),
             },
             None,
@@ -373,6 +374,7 @@ mod tests {
                 frame_cursor: server_cursor,
                 initial_snapshot: server_snapshot,
                 initial_snapshot_signal: Default::default(),
+                assets_digest: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 session_seats: Default::default(),
             },
             Some(hosted),
@@ -572,6 +574,7 @@ mod tests {
                 frame_cursor: server_cursor,
                 initial_snapshot: server_snapshot,
                 initial_snapshot_signal: Default::default(),
+                assets_digest: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 session_seats: Default::default(),
             },
             None,
@@ -605,6 +608,7 @@ mod tests {
             .send(NetOutbound::InitialSnapshot {
                 frame: 0,
                 engine_bytes: vec![1, 2, 3, 4],
+                assets_digest: [5; 32],
             })
             .expect("publish snapshot");
         let snapshot_deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -617,8 +621,10 @@ mod tests {
                 Ok(NetEvent::InitialSnapshot {
                     frame: 0,
                     engine_bytes,
+                    assets_digest,
                 }) => {
                     assert_eq!(engine_bytes, [1, 2, 3, 4]);
+                    assert_eq!(assets_digest, [5; 32]);
                     break;
                 }
                 Ok(NetEvent::BeginSim { .. }) => {

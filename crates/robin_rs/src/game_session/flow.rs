@@ -1010,6 +1010,10 @@ fn run_interactive_post_initialize(
         && let Some(net) = host.transport.net()
         && host.transport.local_seat() == engine_player_command::PlayerId::HOST
     {
+        // Assets digest seal is once per mission (cached in the slot; the
+        // bootstrap seal normally landed first, this call is then a no-op
+        // that never recomputes).
+        net.seal_level_assets(assets);
         net.set_initial_snapshot(runtime.frame_number(), &manager.engine);
     }
 }

@@ -121,6 +121,23 @@ pub(crate) enum SessionProtocolFailure {
         "multiplayer: rejected incompatible frame-0 host snapshot: {0}. Host and client must use matching game data and mission mods; check for local overlays replacing the selected level"
     )]
     InitialSnapshotIncompatible(#[source] robin_engine::engine::SnapshotRestoreError),
+    /// The host's sealed level-assets digest (carried on `InitialSnapshot`)
+    /// does not match the digest of this client's locally loaded assets.
+    /// Refusing admission is the whole point: adopting or skipping would
+    /// enter a simulation whose load-time tables diverged before frame 0.
+    #[error(
+        "multiplayer: level assets differ from the host ({}). Both players must use identical game data and mission mods for {mission}; remove local overlays that replace the selected level (local {})",
+        short_hex_hash(.expected),
+        short_hex_hash(.actual)
+    )]
+    AssetsDigestMismatch {
+        /// Host digest from the `InitialSnapshot` wire field.
+        expected: [u8; 32],
+        /// Digest computed locally from the local `LevelAssets`.
+        actual: [u8; 32],
+        /// Player-facing mission label ("mission X" or "this mission").
+        mission: String,
+    },
     #[error("multiplayer: rejected incompatible host snapshot at frame {frame}: {source}")]
     SnapshotIncompatible {
         frame: u32,
@@ -212,6 +229,12 @@ pub(crate) enum SessionSetupFailure {
         "multiplayer: host requires voice pack `{0}` for deterministic speech timing, but that validated pack is not installed"
     )]
     MissingVoicePack(String),
+}
+
+/// First 16 hex characters of a SHA-256 (the short form used in
+/// player-facing mismatch text; full hashes stay in logs).
+fn short_hex_hash(hash: &[u8; 32]) -> String {
+    robin_engine::spellforge::hex_hash(hash)[..16].to_owned()
 }
 
 fn require_protocol(condition: bool, message: &'static str) -> Result<(), MultiplayerSessionError> {
@@ -729,7 +752,8 @@ impl NetDrain<'_> {
             NetEvent::InitialSnapshot {
                 frame,
                 engine_bytes,
-            } => self.on_initial_snapshot(frame, engine_bytes)?,
+                assets_digest,
+            } => self.on_initial_snapshot(frame, engine_bytes, assets_digest)?,
             NetEvent::PeerStateHash(robin_engine::multiplayer::StateHashReport {
                 frame,
                 hash,
@@ -927,6 +951,7 @@ impl NetDrain<'_> {
         &mut self,
         frame: u32,
         engine_bytes: Vec<u8>,
+        assets_digest: [u8; 32],
     ) -> Result<(), MultiplayerSessionError> {
         let effective_frame = self.effective_frame;
         let replacing_prediction_future = self.host.transport.reconnecting();
@@ -938,21 +963,49 @@ impl NetDrain<'_> {
             );
             return Ok(());
         }
-        // Frame-0 fast path: if local init already matches the
-        // host, avoid replacing the just-loaded engine. If it
-        // differs, adopt the host snapshot before simulation
-        // begins; decoded snapshots now reattach LevelAssets
-        // cleanly, so this is the same path as mid-mission
-        // rejoin without advancing the frame cursor.
-        if frame == 0 && effective_frame == 0 {
-            return self.on_frame_zero_snapshot(frame, &engine_bytes, replacing_prediction_future);
-        }
-
-        // Mid-mission rejoin (frame > 0): atomically adopt the host's
-        // snapshot after attaching immutable script/grid/sprite data
-        // once from the locally loaded LevelAssets.
+        let frame_zero = frame == 0 && effective_frame == 0;
         match Engine::decode_native_snapshot(&engine_bytes) {
             Ok(snapshot) => {
+                // Assets gate, before both the frame-0 hash-equal skip and
+                // mid-mission adoption: the wire digest is the host's sealed
+                // `LevelAssets` identity. The local side is computed from
+                // the local assets with the Spellforge package SHA taken
+                // from the decoded snapshot's tape, so whether this
+                // client's runtime was already attached cannot skew the
+                // comparison. A mismatch ends the mission here: no
+                // ReadyToSim, no adoption, no reconnect loop.
+                let spellforge_package_sha256 =
+                    snapshot.spellforge_package().map(|package| package.sha256);
+                let local_digest = self.assets.assets_digest(spellforge_package_sha256);
+                if local_digest != assets_digest {
+                    let mission = match &self.assets.scripts.mission_name {
+                        Some(name) => format!("mission {name}"),
+                        None => "this mission".to_owned(),
+                    };
+                    return Err(SessionProtocolFailure::AssetsDigestMismatch {
+                        expected: assets_digest,
+                        actual: local_digest,
+                        mission,
+                    }
+                    .into());
+                }
+                // Frame-0 fast path: if local init already matches the
+                // host, avoid replacing the just-loaded engine. If it
+                // differs, adopt the host snapshot before simulation
+                // begins; decoded snapshots now reattach LevelAssets
+                // cleanly, so this is the same path as mid-mission
+                // rejoin without advancing the frame cursor.
+                if frame_zero {
+                    return self.on_frame_zero_snapshot(
+                        frame,
+                        snapshot,
+                        replacing_prediction_future,
+                    );
+                }
+
+                // Mid-mission rejoin (frame > 0): atomically adopt the host's
+                // snapshot after attaching immutable script/grid/sprite data
+                // once from the locally loaded LevelAssets.
                 let host = &*self.host;
                 if let Err(error) =
                     attach_snapshot_spellforge_runtime(&snapshot, self.assets, || {
@@ -1007,94 +1060,87 @@ impl NetDrain<'_> {
                 }
             }
             Err(e) => {
-                return Err(SessionProtocolFailure::SnapshotDecode { frame, detail: e }.into());
+                return Err(if frame_zero {
+                    SessionProtocolFailure::InitialSnapshotDecode(e).into()
+                } else {
+                    SessionProtocolFailure::SnapshotDecode { frame, detail: e }.into()
+                });
             }
         }
         Ok(())
     }
 
-    /// Frame-0 branch of [`Self::on_initial_snapshot`].
+    /// Frame-0 branch of [`Self::on_initial_snapshot`]. The caller has
+    /// already decoded the snapshot and passed the assets gate.
     fn on_frame_zero_snapshot(
         &mut self,
         frame: u32,
-        engine_bytes: &[u8],
+        snapshot: Engine,
         replacing_prediction_future: bool,
     ) -> Result<(), MultiplayerSessionError> {
         let local_hash = robin_engine::replay::state_hash(&self.manager.engine);
-        match Engine::decode_native_snapshot(engine_bytes) {
-            Ok(snapshot) => {
-                let snap_hash = robin_engine::replay::state_hash(&snapshot);
-                if local_hash == snap_hash {
+        let snap_hash = robin_engine::replay::state_hash(&snapshot);
+        if local_hash == snap_hash {
+            self.admission_events
+                .push(MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame });
+            tracing::info!(
+                hash = format!("{local_hash:016x}"),
+                "multiplayer: skipping frame-0 snapshot adopt; \
+                         local engine already matches host"
+            );
+            if self.host.transport.net().is_some() {
+                publish_ready_to_sim(&self.host.transport, frame)?;
+            }
+            if replacing_prediction_future {
+                *self.rewind_buffer = RewindBuffer::new();
+                self.rewind_buffer
+                    .seed_initial_anchor(frame, &self.manager.engine);
+                self.network.abandon_prediction();
+                self.rewrote_sim_state = true;
+                // Replacing the prediction future abandons the
+                // timeline this drain's late inputs targeted.
+                self.late_inputs.clear();
+            }
+        } else {
+            let host = &*self.host;
+            if let Err(error) = attach_snapshot_spellforge_runtime(&snapshot, self.assets, || {
+                host.application_context().with_active_profile(|profile| {
+                    profile.gameplay_config.enable_spellforge_missions
+                })
+            }) {
+                return Err(SessionProtocolFailure::InitialSpellforgeAttach(error).into());
+            }
+            match Engine::adopt_authoritative_snapshot(snapshot, self.assets.as_ref()) {
+                Ok(adopted) => {
+                    self.manager.engine = adopted;
                     self.admission_events
                         .push(MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame });
+                    let adopted_hash = robin_engine::replay::state_hash(&self.manager.engine);
                     tracing::info!(
-                        hash = format!("{local_hash:016x}"),
-                        "multiplayer: skipping frame-0 snapshot adopt; \
-                         local engine already matches host"
+                        local = format!("{local_hash:016x}"),
+                        snap = format!("{snap_hash:016x}"),
+                        adopted = format!("{adopted_hash:016x}"),
+                        "multiplayer: adopted frame-0 host snapshot after \
+                                 local init diverged"
                     );
+                    *self.rewind_buffer = RewindBuffer::new();
+                    self.rewind_buffer
+                        .seed_initial_anchor(frame, &self.manager.engine);
+                    self.network.adopt_snapshot(
+                        TimelineFrame::from_wire(frame),
+                        replacing_prediction_future,
+                    );
+                    self.rewrote_sim_state = true;
+                    // Divergent frame-0 adoption replaces the local
+                    // timeline; pre-snapshot late inputs are dropped.
+                    self.late_inputs.clear();
                     if self.host.transport.net().is_some() {
                         publish_ready_to_sim(&self.host.transport, frame)?;
                     }
-                    if replacing_prediction_future {
-                        *self.rewind_buffer = RewindBuffer::new();
-                        self.rewind_buffer
-                            .seed_initial_anchor(frame, &self.manager.engine);
-                        self.network.abandon_prediction();
-                        self.rewrote_sim_state = true;
-                        // Replacing the prediction future abandons the
-                        // timeline this drain's late inputs targeted.
-                        self.late_inputs.clear();
-                    }
-                } else {
-                    let host = &*self.host;
-                    if let Err(error) =
-                        attach_snapshot_spellforge_runtime(&snapshot, self.assets, || {
-                            host.application_context().with_active_profile(|profile| {
-                                profile.gameplay_config.enable_spellforge_missions
-                            })
-                        })
-                    {
-                        return Err(SessionProtocolFailure::InitialSpellforgeAttach(error).into());
-                    }
-                    match Engine::adopt_authoritative_snapshot(snapshot, self.assets.as_ref()) {
-                        Ok(adopted) => {
-                            self.manager.engine = adopted;
-                            self.admission_events
-                                .push(MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame });
-                            let adopted_hash =
-                                robin_engine::replay::state_hash(&self.manager.engine);
-                            tracing::info!(
-                                local = format!("{local_hash:016x}"),
-                                snap = format!("{snap_hash:016x}"),
-                                adopted = format!("{adopted_hash:016x}"),
-                                "multiplayer: adopted frame-0 host snapshot after \
-                                 local init diverged"
-                            );
-                            *self.rewind_buffer = RewindBuffer::new();
-                            self.rewind_buffer
-                                .seed_initial_anchor(frame, &self.manager.engine);
-                            self.network.adopt_snapshot(
-                                TimelineFrame::from_wire(frame),
-                                replacing_prediction_future,
-                            );
-                            self.rewrote_sim_state = true;
-                            // Divergent frame-0 adoption replaces the local
-                            // timeline; pre-snapshot late inputs are dropped.
-                            self.late_inputs.clear();
-                            if self.host.transport.net().is_some() {
-                                publish_ready_to_sim(&self.host.transport, frame)?;
-                            }
-                        }
-                        Err(error) => {
-                            return Err(
-                                SessionProtocolFailure::InitialSnapshotIncompatible(error).into()
-                            );
-                        }
-                    }
                 }
-            }
-            Err(e) => {
-                return Err(SessionProtocolFailure::InitialSnapshotDecode(e).into());
+                Err(error) => {
+                    return Err(SessionProtocolFailure::InitialSnapshotIncompatible(error).into());
+                }
             }
         }
         Ok(())
@@ -2056,9 +2102,10 @@ mod story_regression;
 #[cfg(test)]
 mod tests {
     use super::{
-        MultiplayerAdmissionEvent, MultiplayerSessionError, attach_snapshot_spellforge_runtime,
-        drain_net_inputs, resolve_publication_preference, rewind_from_recent_timeline_history,
-        validate_multiplayer_launch_args, validate_preflighted_content,
+        MultiplayerAdmissionEvent, MultiplayerSessionError, SessionProtocolFailure,
+        attach_snapshot_spellforge_runtime, drain_net_inputs, resolve_publication_preference,
+        rewind_from_recent_timeline_history, validate_multiplayer_launch_args,
+        validate_preflighted_content,
     };
     use crate::host::Host;
     use crate::multiplayer::{NetChannels, NetEvent, NetOutbound};
@@ -2718,6 +2765,7 @@ mod tests {
             .send(NetEvent::InitialSnapshot {
                 frame: 10,
                 engine_bytes: manager.engine.encode_native_snapshot(),
+                assets_digest: assets.assets_digest(None),
             })
             .unwrap();
         incoming
@@ -2997,6 +3045,7 @@ mod tests {
             .send(NetEvent::InitialSnapshot {
                 frame: 0,
                 engine_bytes,
+                assets_digest: assets.assets_digest(None),
             })
             .expect("queue snapshot");
         let mut rewind = RewindBuffer::new();
@@ -3024,6 +3073,154 @@ mod tests {
         ));
     }
 
+    /// Mutate one digest-covered profile field that the engine state hash
+    /// over the (already constructed) local engine does not cover: the
+    /// frame-0 hash-equal fast path would happily skip adoption, so only
+    /// the assets gate can refuse this peer.
+    fn diverge_assets_from_host(assets: &mut std::sync::Arc<LevelAssets>) {
+        std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(assets).profile_manager)
+            .characters
+            .push(robin_engine::profiles::CharacterProfile {
+                index: 7,
+                exclamation_id: 42,
+                ..Default::default()
+            });
+    }
+
+    #[test]
+    fn frame0_hash_equal_but_assets_divergent_rejected_before_ready() {
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        // Host digest from the untouched twin assets; the snapshot is a
+        // clone of the local engine, so the frame-0 hashes are equal and
+        // the pre-gate code would have skipped adoption and announced
+        // readiness.
+        let host_digest = assets.assets_digest(None);
+        let engine_bytes = manager.engine.encode_native_snapshot();
+        let before = engine_bytes.clone();
+        diverge_assets_from_host(&mut assets);
+        assert_ne!(assets.assets_digest(None), host_digest);
+        incoming
+            .send(NetEvent::InitialSnapshot {
+                frame: 0,
+                engine_bytes,
+                assets_digest: host_digest,
+            })
+            .expect("queue snapshot");
+
+        let error = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            0,
+            &mut super::super::runtime::reconciliation::NetworkReconciliation::default(),
+            &mut assets,
+            &mut RewindBuffer::new(),
+        )
+        .err()
+        .expect("divergent assets must refuse admission before the hash-equal skip");
+        assert!(
+            matches!(
+                error,
+                MultiplayerSessionError::Protocol(SessionProtocolFailure::AssetsDigestMismatch {
+                    expected,
+                    ..
+                }) if expected == host_digest
+            ),
+            "unexpected refusal: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("level assets differ from the host"),
+            "player-facing mismatch text: {error}"
+        );
+        assert!(
+            outgoing.try_recv().is_err(),
+            "no ReadyToSim may be announced for a refused peer"
+        );
+        assert_eq!(manager.engine.encode_native_snapshot(), before);
+    }
+
+    #[test]
+    fn mid_mission_join_divergent_assets_rejected_before_adopt() {
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        let host_digest = assets.assets_digest(None);
+        let before = manager.engine.encode_native_snapshot();
+        diverge_assets_from_host(&mut assets);
+        incoming
+            .send(NetEvent::InitialSnapshot {
+                frame: 32,
+                engine_bytes: before.clone(),
+                assets_digest: host_digest,
+            })
+            .expect("queue mid-mission snapshot");
+
+        let error = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            31,
+            &mut super::super::runtime::reconciliation::NetworkReconciliation::default(),
+            &mut assets,
+            &mut RewindBuffer::new(),
+        )
+        .err()
+        .expect("divergent mid-mission join must refuse before adoption");
+        assert!(
+            matches!(
+                error,
+                MultiplayerSessionError::Protocol(SessionProtocolFailure::AssetsDigestMismatch {
+                    expected,
+                    ..
+                }) if expected == host_digest
+            ),
+            "unexpected refusal: {error:?}"
+        );
+        assert!(
+            outgoing.try_recv().is_err(),
+            "no ReadyToSim may be announced for a refused peer"
+        );
+        assert_eq!(
+            manager.engine.encode_native_snapshot(),
+            before,
+            "refused snapshot must leave the local engine unchanged"
+        );
+    }
+
+    #[test]
+    fn identical_assets_join_unchanged() {
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        let engine_bytes = manager.engine.encode_native_snapshot();
+        incoming
+            .send(NetEvent::InitialSnapshot {
+                frame: 0,
+                engine_bytes: engine_bytes.clone(),
+                assets_digest: assets.assets_digest(None),
+            })
+            .expect("queue identical snapshot");
+
+        let drain = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            0,
+            &mut super::super::runtime::reconciliation::NetworkReconciliation::default(),
+            &mut assets,
+            &mut RewindBuffer::new(),
+        )
+        .expect("identical assets join as before");
+        assert_eq!(
+            drain.admission_events,
+            [MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame: 0 }]
+        );
+        assert!(
+            !drain.rewrote_sim_state,
+            "hash-equal frame-0 skip still avoids adopting over the local engine"
+        );
+        assert!(matches!(
+            outgoing.recv().expect("ReadyToSim for identical join"),
+            NetOutbound::ReadyToSim { frame: 0 }
+        ));
+        assert_eq!(manager.engine.encode_native_snapshot(), engine_bytes);
+    }
+
     #[test]
     fn mid_mission_snapshot_seeds_history_between_sparse_boundaries() {
         let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
@@ -3032,6 +3229,7 @@ mod tests {
             .send(NetEvent::InitialSnapshot {
                 frame: 32,
                 engine_bytes,
+                assets_digest: assets.assets_digest(None),
             })
             .expect("queue mid-mission snapshot");
         let mut rewind = RewindBuffer::new();
@@ -3067,6 +3265,7 @@ mod tests {
             .send(NetEvent::InitialSnapshot {
                 frame: 30,
                 engine_bytes,
+                assets_digest: assets.assets_digest(None),
             })
             .expect("queue reconnect snapshot");
         let mut rewind = RewindBuffer::new();
@@ -3188,6 +3387,7 @@ mod tests {
                 .send(NetEvent::InitialSnapshot {
                     frame,
                     engine_bytes: vec![0, 1, 2],
+                    assets_digest: assets.assets_digest(None),
                 })
                 .unwrap();
             let result = drain_net_inputs(
@@ -3766,6 +3966,7 @@ mod tests {
             .send(NetEvent::InitialSnapshot {
                 frame: 30,
                 engine_bytes,
+                assets_digest: assets.assets_digest(None),
             })
             .expect("queue snapshot adoption");
         let mut rewind = RewindBuffer::new();
@@ -3836,6 +4037,7 @@ mod tests {
             .send(NetEvent::InitialSnapshot {
                 frame: 30,
                 engine_bytes,
+                assets_digest: assets.assets_digest(None),
             })
             .expect("queue snapshot adoption");
         let kept = PlayerInput::new(PlayerId(2), PlayerCommand::SetLockAlt(true));

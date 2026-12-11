@@ -54,9 +54,11 @@ pub(super) fn decode(message: NetMsg) -> Result<NetEvent, NetMsg> {
         NetMsg::InitialSnapshot {
             frame,
             engine_bytes,
+            assets_digest,
         } => NetEvent::InitialSnapshot {
             frame,
             engine_bytes,
+            assets_digest,
         },
         NetMsg::BeginSim {
             frame,
@@ -156,10 +158,18 @@ mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn authoritative_snapshot_and_clock_fields_are_preserved() {
-        assert!(
-            matches!(decode(NetMsg::InitialSnapshot { frame: 41, engine_bytes: vec![3, 7] }),
-            Ok(NetEvent::InitialSnapshot { frame: 41, engine_bytes }) if engine_bytes == [3, 7])
-        );
+        assert!(matches!(
+            decode(NetMsg::InitialSnapshot {
+                frame: 41,
+                engine_bytes: vec![3, 7],
+                assets_digest: [11; 32]
+            }),
+            Ok(NetEvent::InitialSnapshot {
+                frame: 41,
+                engine_bytes,
+                assets_digest,
+            }) if engine_bytes == [3, 7] && assets_digest == [11; 32]
+        ));
         assert!(matches!(
             decode(NetMsg::StateHash(
                 robin_engine::multiplayer::StateHashReport {
@@ -234,7 +244,8 @@ mod tests {
                 forward(
                     NetMsg::InitialSnapshot {
                         frame,
-                        engine_bytes: vec![]
+                        engine_bytes: vec![],
+                        assets_digest: [frame as u8; 32]
                     },
                     &tx
                 )
@@ -252,7 +263,8 @@ mod tests {
             forward(
                 NetMsg::InitialSnapshot {
                     frame: 9,
-                    engine_bytes: vec![]
+                    engine_bytes: vec![],
+                    assets_digest: [9; 32]
                 },
                 &tx
             )

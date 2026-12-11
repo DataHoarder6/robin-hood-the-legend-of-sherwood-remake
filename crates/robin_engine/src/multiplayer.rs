@@ -46,6 +46,16 @@ pub type FrameCursor = Arc<AtomicU32>;
 /// [`InitialSnapshotSignal`]; see [`NetChannels::mark_initial_snapshot_dirty`].
 pub type InitialSnapshot = Arc<Mutex<Option<(u32, Vec<u8>)>>>;
 
+/// Shared SHA-256 identity of the host mission's sealed `LevelAssets`
+/// (see `LevelAssets::assets_digest`), published once per mission by the
+/// game loop next to the first snapshot publish and carried on every
+/// `InitialSnapshot`. Sibling of [`InitialSnapshot`] rather than part of
+/// its `(frame, bytes)` pair: the digest is mission-constant while the
+/// encoded pair is re-encoded per joining peer, so the pair's type and
+/// its lazy-encode protocol stay unchanged. `None` until sealed; wire
+/// sends refuse to proceed unsealed instead of inventing a digest.
+pub type AssetsDigestSlot = Arc<Mutex<Option<[u8; 32]>>>;
+
 /// Lazy-encode signal shared between the host game loop (the only engine
 /// owner, hence the only writer) and transport handshake threads (readers).
 ///
@@ -345,6 +355,12 @@ pub struct SnapshotTransitionId {
 
 /// Exact authoritative state retained by every participant before a
 /// host-authored outer-mission transition is committed.
+///
+/// Neither variant carries an assets digest, deliberately: a transition
+/// continues an already-admitted session whose participants passed the
+/// assets gate on the mission's `InitialSnapshot`, and the next mission
+/// re-gates on its own `InitialSnapshot` after the re-handshake that
+/// follows the commit. The digest therefore rides `InitialSnapshot` only.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, bitcode::Encode, bitcode::Decode)]
 pub enum SnapshotTransitionPayload {
     Save {
@@ -689,7 +705,14 @@ pub enum NetMsg {
     StateHash(StateHashReport),
     /// Server → newly-handshaking peer: an authoritative engine
     /// snapshot for mid-mission joins. `engine_bytes` uses native bitcode.
-    InitialSnapshot { frame: u32, engine_bytes: Vec<u8> },
+    /// `assets_digest` is the host's sealed `LevelAssets` identity (see
+    /// `AssetsDigestSlot`); the client gates admission on it before any
+    /// adoption. Wire change: requires a `NET_PROTOCOL_VERSION` bump.
+    InitialSnapshot {
+        frame: u32,
+        engine_bytes: Vec<u8>,
+        assets_digest: [u8; 32],
+    },
     /// Client → server: this peer has loaded the mission, installed
     /// the host snapshot, and is ready to enter the synchronized sim.
     ReadyToSim { frame: u32 },
@@ -820,6 +843,7 @@ pub enum NetEvent {
     InitialSnapshot {
         frame: u32,
         engine_bytes: Vec<u8>,
+        assets_digest: [u8; 32],
     },
     /// The server released the multiplayer start barrier.
     BeginSim {
@@ -877,6 +901,7 @@ pub enum NetOutbound {
     InitialSnapshot {
         frame: u32,
         engine_bytes: Vec<u8>,
+        assets_digest: [u8; 32],
     },
     ReadyToSim {
         frame: u32,
@@ -990,6 +1015,15 @@ pub struct NetChannels {
     /// server's handshake handler requests an encode, waits for it, and
     /// sends `NetMsg::InitialSnapshot` to each new peer after `Welcome`.
     pub initial_snapshot: InitialSnapshot,
+    /// Sealed `LevelAssets` digest for this mission, sibling of
+    /// `initial_snapshot`. Sealed once via [`Self::seal_level_assets`]
+    /// before the first snapshot publish; every `InitialSnapshot` wire
+    /// message then carries this exact value.
+    pub assets_digest: AssetsDigestSlot,
+    /// How many times a digest was actually computed through this bundle.
+    /// Diagnostic seam proving the seal computes once per mission and
+    /// per-tick publishes never recompute it.
+    assets_digest_compute_count: AtomicU64,
     /// Lazy-encode coordination for `initial_snapshot`, shared with the
     /// transport so a handshake can request a fresh encode (see
     /// [`InitialSnapshotSignal`]).
@@ -1019,6 +1053,7 @@ impl NetChannels {
         let (in_tx, in_rx) = channel::<NetEvent>();
         let cursor = new_frame_cursor();
         let snapshot = Arc::new(std::sync::Mutex::new(None));
+        let assets_digest = Arc::new(std::sync::Mutex::new(None));
         let deferred_events = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let session_seats = SessionSeats::default();
         (
@@ -1028,6 +1063,8 @@ impl NetChannels {
                 deferred_events,
                 frame_cursor: Arc::clone(&cursor),
                 initial_snapshot: Arc::clone(&snapshot),
+                assets_digest: Arc::clone(&assets_digest),
+                assets_digest_compute_count: AtomicU64::new(0),
                 snapshot_signal: Arc::new(InitialSnapshotSignal::default()),
                 session_seats: session_seats.clone(),
                 modal_sync: Arc::new(Mutex::new(ModalSyncState::new(session_seats))),
@@ -1099,6 +1136,63 @@ impl NetChannels {
     /// Diagnostic seam for the lazy-publish tests and join-path logging.
     pub fn initial_snapshot_encode_count(&self) -> u64 {
         self.snapshot_signal.encode_count()
+    }
+
+    /// Seal this mission's assets digest: compute
+    /// `LevelAssets::assets_digest` once, cache it in the slot, and return
+    /// it. The Spellforge package identity parameter comes from the
+    /// assembled assets' runtime package (`runtime.package().sha256`, the
+    /// same stored hash the snapshot tape carries), or `None` when the
+    /// mission has no Spellforge runtime. Later calls return the sealed
+    /// value without recomputing — sealing is once per mission, and the
+    /// game loop calls it at asset seal (after `Engine::new` completes,
+    /// before the first snapshot publish), never per tick.
+    pub fn seal_level_assets(&self, assets: &crate::engine::LevelAssets) -> [u8; 32] {
+        {
+            let slot = self
+                .assets_digest
+                .lock()
+                .expect("multiplayer assets digest lock poisoned");
+            if let Some(sealed) = *slot {
+                return sealed;
+            }
+        }
+        let spellforge_package_sha256 = assets
+            .attachments
+            .spellforge_runtime
+            .as_ref()
+            .map(|runtime| runtime.package().sha256);
+        let digest = assets.assets_digest(spellforge_package_sha256);
+        self.assets_digest_compute_count
+            .fetch_add(1, Ordering::Relaxed);
+        let mut slot = self
+            .assets_digest
+            .lock()
+            .expect("multiplayer assets digest lock poisoned");
+        // A concurrent first seal (impossible on the single game-loop
+        // thread, but the slot is shared) keeps the first value sealed.
+        *slot = Some(slot.unwrap_or(digest));
+        (*slot).expect("assets digest slot populated by seal")
+    }
+
+    /// The sealed assets digest, or `None` before [`Self::seal_level_assets`].
+    pub fn sealed_assets_digest(&self) -> Option<[u8; 32]> {
+        *self
+            .assets_digest
+            .lock()
+            .expect("multiplayer assets digest lock poisoned")
+    }
+
+    /// The digest slot itself, for the host transport's opening send
+    /// (mirrors the `initial_snapshot` arc the transport already holds).
+    pub fn assets_digest_slot(&self) -> AssetsDigestSlot {
+        Arc::clone(&self.assets_digest)
+    }
+
+    /// How many times this bundle actually computed an assets digest.
+    /// Diagnostic seam for the seal-once tests.
+    pub fn assets_digest_compute_count(&self) -> u64 {
+        self.assets_digest_compute_count.load(Ordering::Relaxed)
     }
 
     /// Encode outside the snapshot mutex (a handshake reader may be polling
@@ -1174,6 +1268,12 @@ impl NetChannels {
     /// Cache an authoritative host snapshot and push it to peers
     /// that already handshook before the cache was populated.
     pub fn publish_initial_snapshot(&self, frame: u32, engine: &Engine) -> Result<(), String> {
+        // The wire message must carry the sealed assets digest; refuse
+        // before encoding rather than send an invented identity. The game
+        // loop seals at asset seal, before this first publish.
+        let assets_digest = self.sealed_assets_digest().ok_or_else(|| {
+            "multiplayer initial snapshot published before level assets were sealed".to_string()
+        })?;
         // One encode, reused for both the handshake slot and the outbound
         // message so every recipient gets byte-identical state.
         let engine_bytes = self.encode_counted(engine);
@@ -1181,6 +1281,7 @@ impl NetChannels {
         self.send_required(NetOutbound::InitialSnapshot {
             frame,
             engine_bytes,
+            assets_digest,
         })
     }
 
@@ -2453,8 +2554,9 @@ mod tests {
 
     #[test]
     fn publish_initial_snapshot_encodes_once_and_reuses_bytes() {
-        let (engine, _assets) = crate::test_support::fresh_engine();
+        let (engine, assets) = crate::test_support::fresh_engine();
         let (net, _incoming, outgoing, _cursor, snapshot) = NetChannels::new();
+        let sealed = net.seal_level_assets(&assets);
 
         net.publish_initial_snapshot(7, &engine)
             .expect("publish initial snapshot");
@@ -2467,8 +2569,13 @@ mod tests {
             NetOutbound::InitialSnapshot {
                 frame,
                 engine_bytes,
+                assets_digest,
             } => {
                 assert_eq!(frame, 7);
+                assert_eq!(
+                    assets_digest, sealed,
+                    "outbound snapshot carries the sealed assets digest"
+                );
                 engine_bytes
             }
             other => panic!("unexpected outbound message: {other:?}"),
@@ -2481,6 +2588,75 @@ mod tests {
             sent_bytes.as_slice(),
             "slot and outbound message are byte-identical reuse of one encode"
         );
+    }
+
+    #[test]
+    fn publish_initial_snapshot_before_seal_fails_without_encoding() {
+        let (engine, _assets) = crate::test_support::fresh_engine();
+        let (net, _incoming, outgoing, _cursor, _snapshot) = NetChannels::new();
+
+        let error = net
+            .publish_initial_snapshot(0, &engine)
+            .expect_err("unsealed publish must fail loudly");
+        assert!(
+            error.contains("before level assets were sealed"),
+            "unexpected refusal: {error}"
+        );
+        assert_eq!(net.initial_snapshot_encode_count(), 0);
+        assert!(
+            outgoing.try_recv().is_err(),
+            "no outbound snapshot may escape unsealed"
+        );
+    }
+
+    #[test]
+    fn digest_published_once_per_mission() {
+        let (engine, assets) = crate::test_support::fresh_engine();
+        let (net, _incoming, _outgoing, _cursor, _snapshot) = NetChannels::new();
+
+        let sealed = net.seal_level_assets(&assets);
+        assert_eq!(sealed, assets.assets_digest(None));
+        assert_eq!(net.sealed_assets_digest(), Some(sealed));
+        assert_eq!(net.assets_digest_compute_count(), 1);
+
+        // Re-sealing (even from different assets) returns the sealed value
+        // without recomputing: the digest is mission-constant.
+        let (_other_engine, other_assets) = crate::test_support::fresh_engine();
+        let mut diverged = other_assets;
+        diverged.scripts.mission_name = Some("other_mission".into());
+        assert_eq!(net.seal_level_assets(&diverged), sealed);
+        assert_eq!(net.assets_digest_compute_count(), 1);
+
+        // Per-tick snapshot publishes never recompute the digest.
+        for frame in 1..=10 {
+            net.set_initial_snapshot(frame, &engine);
+            net.mark_initial_snapshot_dirty(frame, &engine);
+        }
+        assert_eq!(net.sealed_assets_digest(), Some(sealed));
+        assert_eq!(
+            net.assets_digest_compute_count(),
+            1,
+            "per-tick publishes must not recompute the sealed digest"
+        );
+    }
+
+    #[test]
+    fn initial_snapshot_roundtrips_assets_digest_through_bitcode() {
+        let digest = [0x5a; 32];
+        let msg = NetMsg::InitialSnapshot {
+            frame: 41,
+            engine_bytes: vec![3, 7],
+            assets_digest: digest,
+        };
+        let decoded = decode_msg(&encode_msg(&msg)).expect("decode initial snapshot");
+        assert!(matches!(
+            decoded,
+            NetMsg::InitialSnapshot {
+                frame: 41,
+                engine_bytes,
+                assets_digest,
+            } if engine_bytes == [3, 7] && assets_digest == digest
+        ));
     }
 
     #[test]
