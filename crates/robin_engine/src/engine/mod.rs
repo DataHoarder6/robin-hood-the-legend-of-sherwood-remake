@@ -115,6 +115,8 @@ pub(crate) use movement::{
 pub use peripherals::{CameraDisplayState, DebugFlags, DevState, HostDisplayState};
 #[cfg(any(test, feature = "original-parity"))]
 pub use rollback_safe::ParityReplaySetup;
+#[cfg(feature = "test-helpers")]
+pub use rollback_safe::presentation_engine_new_count_for_test;
 pub use rollback_safe::{
     CompressedEngineSnapshot, Engine, EngineArgs, GroundMarkSpriteData, HostConsoleDispatch,
     LevelLoadArgs, MinimapWidgetSetup, MissionBootstrapCompletion, PresentationEngine,
