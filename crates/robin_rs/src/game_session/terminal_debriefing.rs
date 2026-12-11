@@ -505,6 +505,7 @@ impl TerminalDebriefingState {
                 outcome,
                 SettledDebriefingOutcome::Load { .. }
                     | SettledDebriefingOutcome::Ok
+                    | SettledDebriefingOutcome::Restart
                     | SettledDebriefingOutcome::EmergencyEnd
             )
         {
@@ -1104,6 +1105,23 @@ fn apply_terminal_debriefing_action(
     match terminal_debriefing_action(outcome, mission_id) {
         TerminalDebriefingAction::Continue => false,
         TerminalDebriefingAction::LoadRestart => {
+            // A multiplayer client never owns a local restart save: the
+            // host's committed snapshot transition is the restart. The
+            // snapshot-wait phase above keeps clients out of this arm;
+            // guard here so no path can queue the doomed local load
+            // (which fails the executor's host-seat check and can leak
+            // into the next mission).
+            if !context.playing_back
+                && context.host.transport.net().is_some()
+                && context.host.transport.local_seat() != engine_player_command::PlayerId::HOST
+            {
+                tracing::error!(
+                    "terminal Restart on a multiplayer client sought a local load; \
+                     awaiting the host snapshot instead"
+                );
+                context.game.operation.set(GameCode::LevelInProgress);
+                return false;
+            }
             context
                 .callbacks
                 .queue_operation(SaveLoadRequest::LoadRestart);
@@ -1697,6 +1715,38 @@ mod tests {
         for (replay, seat) in [(true, PlayerId(1)), (false, PlayerId::HOST)] {
             let mut state = terminal_state();
             assert!(!state.await_remote_snapshot(&SettledDebriefingOutcome::Ok, replay, seat));
+        }
+    }
+
+    #[test]
+    fn terminal_restart_on_client_awaits_snapshot_and_queues_no_local_load() {
+        use robin_engine::player_command::PlayerId;
+        // Driving `finish_leaderboard` is the phase-machine observation
+        // `tick` consumes: `WaitForSnapshot` is the arm that returns
+        // `Pending` without ever reaching
+        // `apply_terminal_debriefing_action`, so no
+        // `SaveLoadRequest::LoadRestart` is queued on the callbacks.
+        // The host's committed transition is then applied by the
+        // normal outer-loop gate, exactly as for Load/Ok above.
+        let mut state = terminal_state();
+        state.phase = TerminalDebriefingPhase::AwaitingLeaderboard {
+            outcome: SettledDebriefingOutcome::Restart,
+        };
+        assert!(matches!(
+            state.finish_leaderboard(false, false, PlayerId(1), true),
+            LeaderboardCompletionStep::WaitForSnapshot
+        ));
+        assert!(state.awaiting_snapshot());
+        // The host still derives its local restart load, and recorded
+        // playback still follows its recorded restore boundary.
+        for (playing_back, seat) in [(true, PlayerId(1)), (false, PlayerId::HOST)] {
+            let mut state = terminal_state();
+            assert!(!state.await_remote_snapshot(
+                &SettledDebriefingOutcome::Restart,
+                playing_back,
+                seat
+            ));
+            assert!(!state.awaiting_snapshot());
         }
     }
 
