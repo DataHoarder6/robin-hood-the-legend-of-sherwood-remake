@@ -610,3 +610,21 @@ build/release/CI audit; tick hotspot code audit.
   committed transitions unaffected). Coordinator fix: two identity tests
   took ENV_LOCK guards (env-mutating tests raced their derivations —
   flake surfaced only after integration).
+- **Barrier idempotency + modal/commit scoping integrated**
+  (`229b7f42b`→`ca98d9897`, `b261892f4`→`7303b8e43`; coordinator-verified
+  multiplayer 261 + modal 22 + modal_session_ 3 green):
+  Duplicate BeginSim in Running is a no-op in the frame-aware drain path
+  (frame ≤ cursor; future-frame still errors at every layer; legacy strict
+  `apply()` unchanged, tolerance lives in the drain used by both drivers).
+  Duplicate Prepare with same id + exact payload re-acks on a live
+  connection (parked wire payload retained; different payload/id still
+  refused by name). Bogus peer ModalProposal dropped+warned at the engine
+  session layer (host survives; disconnect-the-seat deliberately NOT done —
+  only signal is full-resync ReconnectForSnapshot, which would loop on
+  legitimate retransmits); drain requeues retained/other on EVERY exit
+  path incl. genuine fatals. Commit fan-out: no panics on closed writers
+  (skip+detach, remaining peers + host still commit exactly once; host
+  channel closed is the only fatal). Required broadcasts continue past
+  closed writers detaching only those seats; Err only if ALL live peers
+  failed. Residual: `modal_net.rs` still panics on genuine service Err
+  (dispatched as follow-up worker mp-modal-net-fix).
