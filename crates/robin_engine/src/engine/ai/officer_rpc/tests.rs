@@ -381,8 +381,17 @@ fn report_cannot_cross_an_opaque_wall() {
         [595.0, 520.0, 0.0],
     ];
     wall.rebuild_geometry();
+    let layer = wall.projection_area_ref().map(|area| area.layer);
+    let box_ground = wall.box_ground;
     assets.environment.static_sight_obstacles = std::sync::Arc::new(vec![wall]);
     engine.world.static_sight_obstacle_active = vec![true];
+    // Mirror production level loading, which registers every static sight
+    // obstacle in the grid for the grid-culled LOS queries.
+    engine.world.fast_grid_mut().add_obstacle_index(
+        crate::sight_obstacle::SightObstacleIndex::new(0).unwrap(),
+        layer,
+        &box_ground,
+    );
     crate::engine::test_support::actors::edit_enemy_profile(
         &mut assets,
         engine.observation_ai_mut(officer),
