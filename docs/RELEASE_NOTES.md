@@ -586,6 +586,12 @@ Tag summary: v0.10.0
 
 ### Source commits
 
+- `d3548f0fc` fix(H39/H40): re-post the Pseudo deployment walk the Robin-speech gather eats
+- `37c6c1e3f` deps: pair ab_glyph 0.2.33 with owned_ttf_parser 0.25.3
+- `a7c87b1fd` test(build-host): assert derived prune keep-names, not the dead gate-shared literal
+- `fca40279b` refactor(build): single-source prune keep-names in gate-copy-name.sh
+- `5da4044ac` feat(release): narrow --case evidence lane for one process row
+- `a13972f95` test(engine): console blazon cheat consumes the armed Pseudo
 - `ac6017c7b` test(validation): pass budget_s to start_display in display allocation test
 - `2c8a56cd1` fix(H39/H40): prove the Pseudo conversion team is held before the walk
 - `92e2d80cb` release: name the H39/H40 zone-walk and timeout fixes in the v0.10.0 manifest
