@@ -4311,6 +4311,50 @@ mod tests {
     }
 
     #[test]
+    fn refused_pseudo_suppresses_singleton_auto_launch() {
+        let profiles = pseudo_gate_profiles();
+        let mut campaign = pseudo_gate_campaign(&profiles);
+        // The Pseudo is committed as the next mission (the HUD's blazon
+        // choice) but no blazon candidate is pending, so only the
+        // refused-commit guard -- not the pending-Pseudo guard -- can
+        // suppress the singleton auto-launch below.
+        campaign.next_mission_idx = Some(2);
+        campaign.accessible_mission_indices = vec![1];
+
+        // Setup proof: derivation leaves exactly the one playable mission
+        // (mission 1 is already accessible; the Pseudo's 5_000 minimum
+        // ransom exceeds the default purse of 100 and the pool is
+        // non-empty, so no waiver re-adds it). With two accessible
+        // missions the singleton shortcut could never fire and this test
+        // would pass for the wrong reason.
+        let sim = crate::sim_rng::SimulationContext::with_seed(1);
+        let mut probe = campaign.clone();
+        probe.determine_accessible_missions(&sim, &profiles);
+        assert_eq!(
+            probe.accessible_mission_indices,
+            vec![1],
+            "derivation must leave exactly the playable mission"
+        );
+        assert!(!profiles.missions[1].pass_through_hq);
+
+        let launched = campaign.determine_next_mission(&sim, &profiles);
+
+        // Returns to Sherwood instead of auto-launching mission 1, and
+        // the refused Pseudo survives as the blazon candidate.
+        assert_eq!(launched, 0);
+        assert_eq!(campaign.current_mission_idx, Some(0));
+        assert_eq!(campaign.next_mission_idx, None);
+        assert_eq!(campaign.blazon_mission_idx, Some(2));
+        assert!(
+            campaign.accessible_mission_indices.contains(&2),
+            "the refused Pseudo must be restored to the accessible list: {:?}",
+            campaign.accessible_mission_indices
+        );
+        assert!(campaign.accessible_mission_indices.contains(&1));
+        assert_eq!(campaign.suggested_next_mission(&profiles), Some(2));
+    }
+
+    #[test]
     fn empty_purse_waiver_prefers_playable_then_falls_back_to_pseudo() {
         let profiles = pseudo_gate_profiles();
         let mut campaign = achievement_test_campaign(&profiles);
