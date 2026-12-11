@@ -224,6 +224,8 @@ fn engine_public_mutation_surface_is_an_exact_capability_allowlist() {
         "test_set_frame_counter",
         "test_set_mission_flags",
         "test_set_mission_stat",
+        // Diagnostics tests pin owning-seat attribution from the assigned seat.
+        "test_set_seat_assignment",
         "test_push_pending_exclamation",
         "test_with_mission_script_and_rng",
     ];
