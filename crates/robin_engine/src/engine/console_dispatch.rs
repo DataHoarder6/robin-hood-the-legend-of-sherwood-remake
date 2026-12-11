@@ -142,7 +142,7 @@ impl EngineInner {
             GiveMoney { amount, show_help } => {
                 self.console_give_money(tcx.assets, *amount, *show_help)
             }
-            GiveBlazon { amount } => self.console_give_blazon(*amount),
+            GiveBlazon { amount } => self.console_give_blazon(tcx, *amount),
             GiveAmulets { amount } => self.console_give_amulets(*amount),
             AddPeasant => self.console_add_peasant(tcx),
             CampaignReport => self.console_campaign_report(tcx.assets),
@@ -237,9 +237,13 @@ impl EngineInner {
 /// Per-arm handlers of `dispatch_console_command_resolved`. Family handlers
 /// receive the whole command and are only reachable from their dispatch arm.
 impl EngineInner {
-    fn console_give_blazon(&mut self, amount: u32) -> ConsoleResponse {
-        self.campaign_mut_or_panic()
-            .add_value(CampaignValue::Blazon, amount as i32);
+    fn console_give_blazon(&mut self, tcx: TickCtx<'_>, amount: u32) -> ConsoleResponse {
+        let campaign = self.campaign_mut_or_panic();
+        campaign.add_value(CampaignValue::Blazon, amount as i32);
+        // Dev cheat, same rule as buying/converting: a credit that reaches
+        // the armed Pseudo's requirement consumes it now, so the balance
+        // cannot sit at the threshold with the event still open.
+        campaign.try_consume_blazons_for_pseudo_in_sherwood(tcx.sim, &tcx.assets.profile_manager);
         ConsoleResponse::Ok(format!("{amount} blazons added."))
     }
 

@@ -127,6 +127,99 @@ fn coop_pause_non_host_cannot_halt_but_host_can() {
 }
 
 #[test]
+fn conversion_command_consumes_the_armed_pseudo() {
+    use crate::campaign::CampaignValue;
+    use crate::mission::MissionStatus;
+    use crate::profiles::MissionType;
+
+    let (mut engine, mut assets, _pc) = setup_pc_engine(&[]);
+    // A Sherwood-shaped campaign: Pseudo mission 2 armed as the blazon
+    // target, needing 3 blazons at a quotation of 3 peasants each, with a
+    // full 9-peasant mission team walked in through the zone.
+    let mut pm = ProfileManager::new();
+    pm.characters.push(CharacterProfile::default());
+    pm.missions.push(crate::profiles::MissionProfile {
+        id: 1,
+        mission_name: "Sherwood".into(),
+        mission_type: MissionType::Hq,
+        ..Default::default()
+    });
+    pm.missions.push(crate::profiles::MissionProfile {
+        id: 2,
+        mission_name: "Real Mission".into(),
+        mission_filename: "S01_Not_VL".into(),
+        mission_type: MissionType::Historical,
+        priority: 2,
+        ..Default::default()
+    });
+    pm.missions.push(crate::profiles::MissionProfile {
+        id: 3,
+        mission_name: "Campaign Event".into(),
+        mission_filename: "Impossible_mission".into(),
+        mission_type: MissionType::Pseudo,
+        priority: 1,
+        number_of_blazons_to_win: 3,
+        peasant_to_blazon_quotation: 3,
+        number_of_beam_mes: 0,
+        ..Default::default()
+    });
+    assets.profile_manager = std::sync::Arc::new(pm);
+
+    let campaign = &mut engine.mission_domain.campaign;
+    campaign.missions = (0..3)
+        .map(|index| crate::mission::Mission {
+            profile_idx: Some(index as u32),
+            ..crate::mission::Mission::new()
+        })
+        .collect();
+    campaign.current_mission_idx = Some(0);
+    campaign.next_mission_idx = Some(2);
+    campaign.blazon_mission_idx = Some(2);
+    campaign.accessible_mission_indices = vec![1, 2];
+    for _ in 0..9 {
+        campaign.characters.push(crate::campaign::PcDescription {
+            character_profile_idx: Some(crate::profiles::CharacterProfileIdx(0)),
+            ..Default::default()
+        });
+    }
+    campaign.gang_indices = (0..9).collect();
+    campaign.mission_team_indices = (0..9).collect();
+
+    // The real HUD path: the replicated conversion command itself must
+    // credit 9/3 = 3 blazons and consume the armed Pseudo in the same
+    // step. Deleting the cascade call inside
+    // `convert_selected_peasants_to_blazons` turns this red (it would
+    // leave the balance at 3 with mission 2 still Available) — the
+    // campaign-level `credited_blazons_consume_the_armed_pseudo` test
+    // cannot see that deletion because it calls the cascade directly.
+    let sim = crate::sim_rng::test_context();
+    engine.apply_frame_commands_with_mode(
+        TickCtx::new(&sim, &assets),
+        &[PlayerInput::host(
+            PlayerCommand::CampaignConvertSelectedPeasantsToBlazons,
+        )],
+        SelectionCommandBatchMode::InferNestedSelection,
+    );
+
+    let campaign = engine.campaign();
+    assert_eq!(
+        campaign.missions[2].status,
+        MissionStatus::Won,
+        "the conversion credit must consume the armed Pseudo"
+    );
+    assert!(
+        !campaign.accessible_mission_indices.contains(&2),
+        "the consumed Pseudo leaves the accessible pool"
+    );
+    assert_eq!(campaign.next_mission_idx, None);
+    assert_eq!(
+        campaign.get_value(CampaignValue::Blazon),
+        0,
+        "3 credited blazons are spent by the consume cascade"
+    );
+}
+
+#[test]
 fn repeated_coop_pause_toggles_at_a_frozen_frame_reach_both_seats() {
     let (mut host, host_assets, _) = setup_pc_engine(&[]);
     let (mut peer, peer_assets, _) = setup_pc_engine(&[]);
