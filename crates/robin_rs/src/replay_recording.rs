@@ -163,7 +163,11 @@ impl SharedReplayRecorder {
         // adopting the original archive's authority.
         let mut recording = lock(&self.0);
         recording.recorder.flush()?;
-        let link = save.header.replay.as_ref();
+        // The payload schema is validated even when the replay link below is
+        // rejected and the restore falls back to an embedded snapshot: an
+        // invalid save must never become playable history by fallback.
+        save.validate_current_schema()?;
+        let mut link = save.header.replay.as_ref();
         let current = recording
             .archive
             .as_ref()
@@ -186,24 +190,49 @@ impl SharedReplayRecorder {
             );
             Ok((opened, prefix, data, root))
         })();
-        let (opened, prefix, data, root, link) = match source {
-            Ok((opened, prefix, data, root)) => (opened, prefix, data, root, link),
+        let (mut opened, mut prefix, mut data, mut root) = match source {
+            Ok((opened, prefix, data, root)) => (opened, prefix, data, root),
             Err(error) if link.is_some() => {
                 tracing::warn!(%error, "loaded save replay history cannot be continued; preserving source and recording an unranked embedded restore");
                 let (prefix, data, root) = current.assembled_replay()?;
-                (None, prefix, data, root, None)
+                link = None;
+                (None, prefix, data, root)
             }
             Err(error) => return Err(error),
         };
-        let (timeline, target) = if let Some(link) = link {
+        let (timeline, target) = if let Some(candidate) = link {
             let ReplaySaveIdentity::Payload(digest) = save.replay_identity()? else {
                 unreachable!()
             };
-            opened
+            match opened
                 .as_ref()
                 .unwrap_or(current)
-                .validate_link(link, &data, digest)?;
-            (link.timeline_frame, Some(link.marker))
+                .validate_link(candidate, &data, digest)
+            {
+                Ok(()) => (candidate.timeline_frame, Some(candidate.marker)),
+                Err(error) => {
+                    // A rejected link (stale digest, missing marker, …) is
+                    // treated exactly like an unavailable source archive:
+                    // preserve the current archive, discard the link, and
+                    // continue with an embedded restore the caller records
+                    // as tainted, instead of losing the whole recording.
+                    tracing::warn!(%error, "loaded save replay reference cannot be validated; preserving source and recording an unranked embedded restore");
+                    if opened.is_some() {
+                        opened = None;
+                        let (current_prefix, current_data, current_root) =
+                            current.assembled_replay()?;
+                        ensure!(
+                            current_data.header().mission_assets == save.header.mission_assets,
+                            "loaded replay requires different mission assets"
+                        );
+                        prefix = current_prefix;
+                        data = current_data;
+                        root = current_root;
+                    }
+                    link = None;
+                    (recording.timeline, None)
+                }
+            }
         } else {
             tracing::warn!(
                 "loaded save has no usable replay history reference; recording an embedded restore"
@@ -218,8 +247,12 @@ impl SharedReplayRecorder {
         archive.stage_continuation(ordinal, link.cloned())?;
         let primary = archive.writer()?;
         let mut mirror = control.begin_recording();
-        mirror.write_all(&prefix)?;
-        mirror.flush()?;
+        // The mirror is best-effort: a prefix that no longer fits the spool
+        // marks it unavailable (reported by later snapshots) but must not
+        // fail the restore of the authoritative primary archive.
+        if let Err(error) = mirror.write_all(&prefix).and_then(|()| mirror.flush()) {
+            tracing::warn!(%error, "replay mirror spool unavailable during restore; continuing with the primary archive only");
+        }
         let writer = crate::game_session::replay_init::continuation_writer(primary, mirror);
         recording.recorder = ReplayRecorder::continue_recording(writer, root, ordinal)?;
         recording.sealed = false;
@@ -334,5 +367,192 @@ impl SharedReplayRecorder {
             recording.timeline = after;
         }
         written
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::game::Game;
+    use crate::host::Host;
+    use crate::replay_archive::MissionArchive;
+    use crate::replay_service::ReplayService;
+    use crate::save_file::SaveProvenance;
+    use robin_engine::engine::{Engine, SimulationFrameInput};
+    use robin_engine::mission_assets::MissionAssetDescriptor;
+    use robin_engine::replay_rankability::{InputTaintKind, RankedIneligibilityReason};
+    use std::sync::Arc;
+
+    fn test_descriptor() -> MissionAssetDescriptor {
+        MissionAssetDescriptor::built_in("Mission_17", "Map_17", "Map_17").unwrap()
+    }
+
+    fn hourglass_input() -> SimulationFrameInput {
+        SimulationFrameInput {
+            run_hourglass: true,
+            ..Default::default()
+        }
+    }
+
+    /// Archive-backed recording (primary archive chunk + spool mirror) with
+    /// one persisted save boundary. With `big_network_snapshot`, frame 0 is
+    /// a network correction whose JSON line alone exceeds 16 MiB, so the
+    /// assembled continuation prefix also exceeds it.
+    fn restore_fixture(
+        big_network_snapshot: bool,
+    ) -> (
+        tempfile::TempDir,
+        Arc<ReplayService>,
+        SharedReplayRecorder,
+        GameSaveFile,
+        Engine,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let descriptor = test_descriptor();
+        let mut assets = robin_engine::engine::LevelAssets::new();
+        let engine = Engine::new_for_test(
+            800.0,
+            600.0,
+            robin_engine::campaign::Campaign::default(),
+            &mut assets,
+        )
+        .unwrap();
+        let host = Host::scratch(800.0, 600.0);
+        let mut game = Game::default();
+        game.set_mission_assets(descriptor.clone()).unwrap();
+
+        let service = Arc::new(ReplayService::default());
+        let archive = MissionArchive::create(&root.path().join("mission")).unwrap();
+        let writer = crate::game_session::replay_init::root_writer(
+            archive.writer().unwrap(),
+            service.recording().begin_recording(),
+        );
+        let mut recorder = ReplayRecorder::with_writer(
+            writer,
+            "Mission_17".into(),
+            descriptor.clone(),
+            0,
+            Default::default(),
+            engine.campaign(),
+        )
+        .unwrap();
+        if big_network_snapshot {
+            recorder.write_network_snapshot(vec![255u8; 5 * 1024 * 1024], 0, 4242);
+        }
+        let recorder = SharedReplayRecorder::archived(recorder, archive);
+        assert!(recorder.write_frame(
+            recorder.next_ordinal(),
+            0,
+            1,
+            hourglass_input(),
+            Vec::new(),
+            None,
+        ));
+        service
+            .recording()
+            .install_capture_recorder(Some(recorder.clone()));
+        let mut save = GameSaveFile::capture_with_game(
+            &engine,
+            &host,
+            &game,
+            17,
+            descriptor,
+            "checkpoint".into(),
+            SaveProvenance::new("Mission 17".into(), 0, "Restore Test".into()).unwrap(),
+        )
+        .unwrap();
+        service.recording().attach_save_boundary(&mut save).unwrap();
+        assert!(save.header.replay.is_some(), "fixture save must be linked");
+        (root, service, recorder, save, engine)
+    }
+
+    #[test]
+    fn validate_link_failure_falls_back_to_embedded_tainted_restore() {
+        let (root, service, recorder, mut save, engine) = restore_fixture(false);
+        save.header.replay.as_mut().unwrap().payload_digest[0] ^= 1;
+        let boundary = recorder
+            .restore(&save, &service.recording())
+            .expect("validate_link failure must fall back like an unavailable source");
+        assert_eq!(
+            boundary.marker_ordinal, None,
+            "rejected link must restore embedded, not by marker"
+        );
+        // Mirror the production caller: embedded snapshot plus StateLoad taint.
+        recorder.write_load_snapshot(
+            boundary.ordinal,
+            serde_json::to_vec(&save).unwrap(),
+            boundary.timeline_frame,
+            false,
+        );
+        recorder.record_input_taint(InputTaintKind::StateLoad, boundary.ordinal);
+        recorder
+            .commit_restore_boundary(
+                boundary.timeline_frame,
+                robin_engine::replay::state_hash(&engine),
+                &crate::mission_replays::RecordingIndex::disabled(),
+            )
+            .unwrap();
+        assert!(recorder.write_frame(
+            recorder.next_ordinal(),
+            boundary.timeline_frame,
+            boundary.timeline_frame + 1,
+            hourglass_input(),
+            Vec::new(),
+            None,
+        ));
+        let replay = crate::replay_archive::load_directory(&root.path().join("mission")).unwrap();
+        assert!(
+            replay
+                .load_back_for_frame(boundary.ordinal)
+                .is_some_and(|load| load.snapshot.is_some()),
+            "fallback restore must embed the save payload"
+        );
+        assert_eq!(
+            replay.ranked_submission_verdict(),
+            Err(RankedIneligibilityReason::Input(InputTaintKind::StateLoad)),
+            "submission must be unavailable for the taint, not lost with the spool"
+        );
+        let mirrored = service
+            .exports()
+            .snapshot()
+            .expect("mirror spool must survive a rejected link")
+            .parse_sync()
+            .expect("mirror spool must stay parseable");
+        assert_eq!(mirrored.frame_count(), replay.frame_count());
+    }
+
+    #[test]
+    fn continuation_prefix_over_16mib_restores() {
+        let (root, service, recorder, save, engine) = restore_fixture(true);
+        let boundary = recorder
+            .restore(&save, &service.recording())
+            .expect("continuation prefix over 16 MiB must restore by marker");
+        assert!(
+            boundary.marker_ordinal.is_some(),
+            "valid link must keep marker restore"
+        );
+        recorder.write_load_back(boundary.ordinal, boundary.marker_ordinal.unwrap(), false);
+        recorder
+            .commit_restore_boundary(
+                boundary.timeline_frame,
+                robin_engine::replay::state_hash(&engine),
+                &crate::mission_replays::RecordingIndex::disabled(),
+            )
+            .unwrap();
+        let replay = crate::replay_archive::load_directory(&root.path().join("mission")).unwrap();
+        let network = replay
+            .load_back_for_frame(0)
+            .expect("prefix network snapshot")
+            .snapshot
+            .as_ref()
+            .expect("network snapshot payload");
+        assert_eq!(network.payload.len(), 5 * 1024 * 1024);
+        let mirrored = service
+            .exports()
+            .snapshot()
+            .expect("mirror must contain the big prefix")
+            .parse_sync()
+            .expect("mirror prefix must parse");
+        assert_eq!(mirrored.frame_count(), replay.frame_count());
     }
 }
