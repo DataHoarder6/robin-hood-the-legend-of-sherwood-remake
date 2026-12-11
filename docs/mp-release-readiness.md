@@ -638,3 +638,14 @@ build/release/CI audit; tick hotspot code audit.
   closed writers detaching only those seats; Err only if ALL live peers
   failed. Residual: `modal_net.rs` still panics on genuine service Err
   (dispatched as follow-up worker mp-modal-net-fix).
+- **Modal-net panic/orphan fix integrated** (`955600374`→`f9372952e`;
+  coordinator-verified engine modal 23, client modal 67, multiplayer 262):
+  all five `modal_net` panic sites + `modal_state` batch-path expects now
+  log and enqueue a deduped `NetEvent::Fatal` through the existing
+  transport-fatal mission drain (no silent wedge, no process panic);
+  filtered/unrenderable story items (empty dialogue, popup/debriefing/
+  Sherwood without resources, resources vanishing mid-batch) auto-complete
+  exactly once via new `auto_complete_unrenderable_modal` (client proposes
+  Completed, host decides/discards per presented state, strict-replay
+  shape preserved). Residual: legacy blocking `show_*` adapters'
+  `present_modal` expects remain (distinct path, not batch/take_ready).
