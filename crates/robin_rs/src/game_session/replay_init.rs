@@ -33,19 +33,38 @@ fn mission_start_input_taints(
 /// mission chunk on native or browser storage) and to the bounded segmented replay
 /// spool used by the script-RPC `get-replay` endpoint.
 ///
+/// The primary is authoritative: its failures poison the mirror and fail the
+/// write. The mirror is best-effort: spool backpressure or failure is logged
+/// once, marks the mirror unavailable for this mission, and never fails the
+/// primary write, flush, or recorder construction — mirror loss is reported
+/// through the spool snapshot becoming unavailable, not by losing the
+/// durable archive or mission initialisation.
+///
 /// Only used by `init_replay_and_rollback`; kept here (rather than in
 /// `replay`) so the recorder itself stays filesystem-agnostic.
 struct TeeWriter {
     primary: Box<dyn std::io::Write + Send>,
     mirror: crate::replay_service::ReplaySpoolWriter,
     skip_mirror_header: bool,
+    mirror_unavailable: bool,
+}
+
+impl TeeWriter {
+    fn mark_mirror_unavailable(&mut self, context: &str, error: &std::io::Error) {
+        if !self.mirror_unavailable {
+            self.mirror_unavailable = true;
+            tracing::warn!(
+                "replay mirror spool unavailable ({context}): {error}; \
+                 continuing with the primary archive only"
+            );
+        }
+    }
 }
 
 impl std::io::Write for TeeWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        // Reject known spool backpressure before changing the durable file. If
-        // the primary performs a legitimate short write, mirror only the
-        // accepted prefix and let `write_all` retry the remainder.
+        // Preflight known spool backpressure before changing the durable
+        // file, but a mirror failure no longer rejects the primary write.
         let mirror_len = if self.skip_mirror_header {
             buf.iter()
                 .position(|byte| *byte == b'\n')
@@ -53,7 +72,11 @@ impl std::io::Write for TeeWriter {
         } else {
             buf.len()
         };
-        self.mirror.preflight_write(mirror_len)?;
+        if !self.mirror_unavailable
+            && let Err(error) = self.mirror.preflight_write(mirror_len)
+        {
+            self.mark_mirror_unavailable("preflight", &error);
+        }
         let written = match self.primary.write(buf) {
             Ok(written) => written,
             Err(error) => {
@@ -83,7 +106,12 @@ impl std::io::Write for TeeWriter {
         } else {
             accepted
         };
-        std::io::Write::write_all(&mut self.mirror, mirrored)?;
+        if !self.mirror_unavailable
+            && !mirrored.is_empty()
+            && let Err(error) = std::io::Write::write_all(&mut self.mirror, mirrored)
+        {
+            self.mark_mirror_unavailable("write", &error);
+        }
         Ok(written)
     }
 
@@ -93,7 +121,12 @@ impl std::io::Write for TeeWriter {
                 .poison(format!("primary replay flush failed: {error}"));
             return Err(error);
         }
-        std::io::Write::flush(&mut self.mirror)
+        if !self.mirror_unavailable
+            && let Err(error) = std::io::Write::flush(&mut self.mirror)
+        {
+            self.mark_mirror_unavailable("flush", &error);
+        }
+        Ok(())
     }
 }
 
@@ -164,6 +197,7 @@ pub(super) fn restart_recording(
             primary,
             mirror,
             skip_mirror_header: false,
+            mirror_unavailable: false,
         }),
         header,
     )
@@ -241,6 +275,7 @@ pub(super) fn init_recording(
                     primary,
                     mirror: rpc_spool,
                     skip_mirror_header: false,
+                    mirror_unavailable: false,
                 });
                 let spellforge_package = assets
                     .attachments
@@ -315,6 +350,7 @@ pub(crate) fn root_writer(
         primary,
         mirror,
         skip_mirror_header: false,
+        mirror_unavailable: false,
     })
 }
 
@@ -326,6 +362,7 @@ pub(crate) fn continuation_writer(
         primary,
         mirror,
         skip_mirror_header: true,
+        mirror_unavailable: false,
     })
 }
 
@@ -642,6 +679,7 @@ mod tests {
             }),
             mirror: service.begin_recording(),
             skip_mirror_header: false,
+            mirror_unavailable: false,
         };
         tee.write_all(b"complete replay record\n").unwrap();
         tee.flush().unwrap();
@@ -655,6 +693,162 @@ mod tests {
         assert_eq!(
             service.snapshot_bytes().unwrap(),
             b"complete replay record\n"
+        );
+    }
+
+    #[test]
+    fn header_with_large_spellforge_package_exports() {
+        use robin_engine::mission_assets::{
+            ArchiveIdentity, ArchiveMissionAssets, InstalledArchiveLocator, InstalledModsRoot,
+            MissionAssetDescriptor,
+        };
+        use robin_engine::spellforge::{SpellforgePackage, SpellforgeScriptMode};
+        use std::collections::BTreeMap;
+
+        let descriptor = MissionAssetDescriptor::archive(
+            "BigMission",
+            "Map_1",
+            "Map_1",
+            ArchiveMissionAssets {
+                mission_archive: ArchiveIdentity {
+                    sha256: [7; 32],
+                    bytes: 999,
+                },
+                selected_rhm_entry: "BigMission.rhm".into(),
+                shared_archive: None,
+                installed: Some(InstalledArchiveLocator {
+                    root: InstalledModsRoot::ConfiguredMods,
+                    mission_relative_path: "mods/BigMission.rhm".into(),
+                    shared_relative_path: None,
+                }),
+                distributed_cache: None,
+            },
+        )
+        .unwrap();
+        let source = vec![255u8; 8 * 1024 * 1024];
+        let mut package = SpellforgePackage {
+            contract_version: robin_engine::spellforge::SPELLFORGE_CONTRACT_VERSION,
+            vm_abi: format!(
+                "{}{}",
+                robin_engine::spellforge::SPELLFORGE_VM_ABI_SCHEME,
+                "5a".repeat(32)
+            ),
+            script_mode: SpellforgeScriptMode::Replace,
+            entrypoint: "bigmission.lua".into(),
+            files: BTreeMap::from([("bigmission.lua".to_owned(), source.clone())]),
+            sha256: [0; 32],
+        };
+        package.sha256 = package.computed_sha256();
+        package.validate_wire().unwrap();
+
+        let service = Arc::new(crate::replay_service::ReplayService::default());
+        let primary_bytes = Arc::new(Mutex::new(Vec::new()));
+        let writer = root_writer(
+            Box::new(ControlledPrimary {
+                bytes: Arc::clone(&primary_bytes),
+                max_write: usize::MAX,
+                fail_write: Arc::new(AtomicBool::new(false)),
+                fail_flush: Arc::new(AtomicBool::new(false)),
+            }),
+            service.begin_recording(),
+        );
+        let mut recorder = ReplayRecorder::with_writer_and_spellforge_package(
+            writer,
+            "BigMission".into(),
+            descriptor,
+            7,
+            Default::default(),
+            &Default::default(),
+            Some(package),
+        )
+        .expect("large Spellforge header must not fail recorder construction through the mirror");
+        assert!(recorder.write_frame(
+            0,
+            0,
+            1,
+            robin_engine::engine::SimulationFrameInput {
+                run_hourglass: true,
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+        ));
+        recorder.flush().unwrap();
+        let primary = primary_bytes.lock().unwrap().clone();
+        assert!(
+            primary.len() > 16 * 1024 * 1024,
+            "header line should exceed the old 16 MiB cap, got {} bytes",
+            primary.len()
+        );
+
+        let rx = service.exports().export();
+        let compact = rx.recv_blocking().unwrap().unwrap();
+        let (_, replay) = robin_replay_format::decode_compact(&compact).unwrap();
+        assert_eq!(replay.header().mission_id, "BigMission");
+        assert_eq!(
+            replay.header().spellforge_package.as_ref().unwrap().files["bigmission.lua"],
+            source
+        );
+    }
+
+    #[test]
+    fn mirror_failure_does_not_kill_primary() {
+        // A spool at its total cap must become unavailable without failing
+        // the primary archive or recorder construction (mission init maps a
+        // recorder-construction error to a mission error).
+        let spool = crate::replay_service::ReplaySpool::new(4096);
+        let primary_bytes = Arc::new(Mutex::new(Vec::new()));
+        let writer = root_writer(
+            Box::new(ControlledPrimary {
+                bytes: Arc::clone(&primary_bytes),
+                max_write: usize::MAX,
+                fail_write: Arc::new(AtomicBool::new(false)),
+                fail_flush: Arc::new(AtomicBool::new(false)),
+            }),
+            spool.begin(),
+        );
+        let mut recorder = ReplayRecorder::with_writer(
+            writer,
+            "mirror-overflow".into(),
+            robin_engine::mission_assets::MissionAssetDescriptor::built_in(
+                "mirror-overflow",
+                "mirror-overflow",
+                "mirror-overflow",
+            )
+            .unwrap(),
+            3,
+            Default::default(),
+            &Default::default(),
+        )
+        .expect("mirror cap must not fail recording start");
+        for ordinal in 0..40u32 {
+            assert!(recorder.write_frame(
+                ordinal,
+                ordinal,
+                ordinal + 1,
+                robin_engine::engine::SimulationFrameInput {
+                    run_hourglass: true,
+                    ..Default::default()
+                },
+                Vec::new(),
+                None,
+            ));
+        }
+        recorder
+            .flush()
+            .expect("primary flush must succeed after mirror overflow");
+        let primary = primary_bytes.lock().unwrap().clone();
+        assert!(
+            primary.len() > 4096,
+            "primary must keep receiving frames past the mirror cap, got {}",
+            primary.len()
+        );
+        let parsed = robin_engine::replay::ReplayData::from_reader(std::io::Cursor::new(primary));
+        assert_eq!(parsed.unwrap().frame_count(), 40);
+        let snapshot_error = spool.snapshot().unwrap_err();
+        assert!(
+            snapshot_error.contains("bounded spool limit"),
+            "spool must report its cap as the unavailability reason: {snapshot_error}"
         );
     }
 
@@ -691,6 +885,7 @@ mod tests {
             }),
             mirror: service.begin_recording(),
             skip_mirror_header: false,
+            mirror_unavailable: false,
         };
         assert!(tee.write_all(b"rejected\n").is_err());
         let error = service.snapshot_bytes().unwrap_err();
@@ -711,6 +906,7 @@ mod tests {
             }),
             mirror: service.begin_recording(),
             skip_mirror_header: false,
+            mirror_unavailable: false,
         };
         assert!(tee.write_all(b"zero progress\n").is_err());
         let error = service.snapshot_bytes().unwrap_err();
@@ -731,6 +927,7 @@ mod tests {
             }),
             mirror: service.begin_recording(),
             skip_mirror_header: false,
+            mirror_unavailable: false,
         };
         tee.write_all(b"accepted by primary\n").unwrap();
         assert!(tee.flush().is_err());
@@ -743,7 +940,17 @@ mod tests {
         );
         let error = service.snapshot_bytes().unwrap_err();
         assert!(error.contains("primary replay flush failed"), "{error}");
-        assert!(tee.flush().is_err(), "poisoned mirror must not recover");
+        // The mirror stays poisoned and unavailable; once the primary flush
+        // succeeds again the tee no longer fails on the mirror's behalf.
+        tee.flush().unwrap();
+        assert!(tee.mirror_unavailable);
+        assert!(
+            service
+                .snapshot_bytes()
+                .unwrap_err()
+                .contains("primary replay flush failed"),
+            "poisoned mirror must not become available again"
+        );
     }
 
     #[test]
