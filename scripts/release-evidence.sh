@@ -85,7 +85,13 @@ copy_name=gate-shared
 binary=''
 win_exe_host=''
 gate_candidate=$candidate
-summary_file=${TMPDIR:-/tmp}/robin-release-summary-$short.json
+# The summary is this script's hand-over to autonomy-driver/auto-release: the
+# printed path is consumed after this process exits, so it must live in
+# persistent state (XDG_STATE_HOME), not the ephemeral tmp the EXIT trap
+# would delete. The gate/parity logs stay in tmp and are always cleaned.
+summary_dir=${ROBIN_RELEASE_SUMMARY_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/robin-release-evidence/run-$short}
+summary_file=$summary_dir/summary.json
+summary_preserved=0
 parity_log=${TMPDIR:-/tmp}/robin-release-parity-$short.log
 gate_log=${TMPDIR:-/tmp}/robin-release-gate-$short.log
 
@@ -101,7 +107,13 @@ if [ ! -d "$keep_worktree/.git" ]; then
     created_keep=1
 fi
 cleanup() {
-    rm -f -- "$summary_file"
+    # The logs are scratch on every path. The summary is scratch only until
+    # the hand-over point below: after it, the printed path must stay valid
+    # for auto-release, so a successful run leaves it in place.
+    rm -f -- "$parity_log" "$gate_log"
+    if [ "$summary_preserved" -eq 0 ]; then
+        rm -f -- "$summary_file"
+    fi
     if [ "$created_keep" -eq 1 ]; then
         git -C "$repository" worktree remove --force "$keep_worktree" >/dev/null 2>&1 || true
     fi
@@ -174,6 +186,7 @@ if ! ROBIN_E2E_EVIDENCE="$evidence" ROBIN_RELEASE_CHECKOUT_DIR="$e2e_checkout" \
     die 'release-gate-refused'
 fi
 
+mkdir -p -- "$summary_dir" || die 'summary-dir-create-failed'
 ssh "$host" "cat -- $evidence/summary.json" >"$summary_file" ||
     die 'summary-fetch-failed'
 jq -e '.verdict == "observed"' "$summary_file" >/dev/null 2>&1 ||
@@ -437,7 +450,9 @@ git commit -m "docs: add $version release evidence" -- "$note" ||
     die 'release-note-commit-failed'
 final_candidate=$(git rev-parse HEAD)
 
-
+# Hand-over point: every later consumer of this script reads the summary from
+# the path printed below, after this process has exited. Preserve it.
+summary_preserved=1
 
 # ---- 6. Machine-readable outputs consumed by autonomy-driver.sh.
 printf 'ROBIN_RELEASE_BINARY=%s\n' "$binary"

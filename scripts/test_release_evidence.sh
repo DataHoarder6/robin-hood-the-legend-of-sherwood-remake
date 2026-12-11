@@ -9,6 +9,9 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/robin-release-evidence.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 export HOME=$work/home
+# The evidence summary is a persistent hand-over (state, not tmp scratch);
+# pin its root inside the fixture so nothing escapes into the real home.
+export XDG_STATE_HOME=$work/state
 export GIT_CONFIG_GLOBAL=$work/gitconfig
 export GIT_CONFIG_NOSYSTEM=1
 mkdir -p "$HOME"
@@ -243,7 +246,7 @@ head=$(git rev-parse HEAD)
 candidate_short=${head:0:12}
 cp -a -- "$repo" "$work/template"
 mkdir -p "$work/no-gh-bin"
-for tool in bash git jq python3 awk sed grep find head mktemp date sleep dirname cat rm tr wc sort; do
+for tool in bash git jq python3 awk sed grep find head mktemp date sleep dirname cat rm mkdir tr wc sort; do
     tool_path=$(command -v "$tool") || continue
     ln -sf "$tool_path" "$work/no-gh-bin/$tool"
 done
@@ -351,6 +354,27 @@ if grep -q 'SCCACHE_DISABLE=1' "$SSH_CALLS"; then
 else
     fail 'SCCACHE_DISABLE is not set for the build'
 fi
+# Custody: the printed summary path must still exist after this script exits,
+# or autonomy-driver hands auto-release a path its EXIT trap already deleted
+# and auto-release dies summary-missing. It must be a persistent evidence
+# path, not a /tmp scratch file.
+summary_path=$(printf '%s\n' "$output" | sed -n 's/^ROBIN_RELEASE_SUMMARY=//p' | head -1)
+if [ -n "$summary_path" ] && [ -f "$summary_path" ] && jq -e '.verdict == "observed"' "$summary_path" >/dev/null 2>&1; then
+    pass 'the printed summary path survives exit with the gate verdict inside'
+else
+    fail "summary custody lost after exit (path: ${summary_path:-missing})"
+fi
+# The fixture HOME lives under /tmp, so prefix alone cannot prove custody.
+# The hand-over name is the discriminant: persistent evidence dir, not the
+# old robin-release-summary-<sha>.json scratch file in $TMPDIR.
+case $summary_path in
+    */robin-release-evidence/run-"$candidate_short"/summary.json)
+        pass 'the summary is handed over from the persistent evidence dir' ;;
+    ${TMPDIR:-/tmp}/robin-release-summary-*.json)
+        fail 'the summary is handed over from ephemeral /tmp' ;;
+    '') fail 'no summary path was printed' ;;
+    *) fail "unexpected summary path: $summary_path" ;;
+esac
 if grep -q 'nix develop --command cargo build' "$SSH_CALLS"; then
     pass 'the build uses the devShell for LIBCLANG_PATH'
 else
