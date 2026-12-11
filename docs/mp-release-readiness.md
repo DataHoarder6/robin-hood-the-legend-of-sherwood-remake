@@ -463,6 +463,21 @@ build/release/CI audit; tick hotspot code audit.
   `get-replay` returns the empty-recording error); wasm target check passed;
   docs corrected. One merge conflict resolved by coordinator
   (`server_protocol.rs` constants, `replay_init.rs` recorder block).
+- **Perf batch integrated** (workers `mp-owner-walk` `5e868a065`,
+  `mp-los-cull` `2cc86d2af`; coordinator-verified tick 128 + vision 66 +
+  geometry reachable_3d 8 green):
+  Owner walk: per-slot O(N) retain → conditional retain only when a removal
+  epoch moved during the slot (wasp self-kill and visited-owner kill cases
+  pinned with pre-fix goldens — naive retain-drop would tick successors a
+  frame early and break parity); `sort_by_cached_key`. Walk is now
+  O(N + R·N) typical instead of O(N²) always. LOS: `is_reachable_3d` grid
+  path culls statics by segment-bbox cell candidates (superset proof via
+  `box_ground` registration), dynamics always tested, brute-force fallback
+  for unloaded/off-grid/NaN cases; 720-comparison seeded equivalence vs
+  brute force + cell-boundary edges. Remaining brute-force callsites
+  outside the worker's allowed files (abilities, enemy util, input, wasp,
+  melee evaluate/swordfight, detection/live_visibility/friend_check/
+  owner_scheduling) are a follow-up reroute — signatures preserved.
 - **Determinism design (read-only worker, `meta/muse-ember-1.1`)**:
   Item A (LevelAssets digest): 16 un-hashed runtime tables inventoried
   (profiles, speech catalog/durations, mission programs, script names,
