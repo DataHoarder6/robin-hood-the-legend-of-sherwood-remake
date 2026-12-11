@@ -10,7 +10,7 @@
 //! it must not silently change what a player sees or what the simulation
 //! hit-tests.
 //!
-//! The older `shipping_v16_contract.rs` / `shipping_v24_contract.rs` files
+//! The older `shipping_v16_contract.rs` / `shipping_v25_contract.rs` files
 //! pin the container layouts. This file pins the VQ payload they carry.
 use super::*;
 use crate::frame_holder::{FrameDictionary, SHADOW_KEY, TRANSPARENT_COLOR_16};
