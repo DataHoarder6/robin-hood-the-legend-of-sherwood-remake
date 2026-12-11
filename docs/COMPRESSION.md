@@ -5,7 +5,7 @@
 > were removed once these experiments closed. Commands below that invoke them
 > are a historical record; recover the tools from Git history to rerun them.
 
-Summary of a benchmark sweep looking at whether we can shrink the shipping datadir. Tools: `crates/robin_rs/examples/sprite_size_bench.rs` (codec sweep), `crates/robin_rs/examples/datadir_breakdown.rs` (where-does-the-shipping-blob-budget-actually-go), `cargo run --bin convert_datadir -- --map-format jxl-{lossless,q90}` (the actual production conversion). Data: `datadirs/fullgame_gog` and `datadirs/demo_leicester_ecoste`.
+Summary of a benchmark sweep looking at whether we can shrink the shipping datadir. Tools: crates/robin_rs/examples/sprite_size_bench.rs (codec sweep), crates/robin_rs/examples/datadir_breakdown.rs (where-does-the-shipping-blob-budget-actually-go), `cargo run --bin convert_datadir -- --map-format jxl-{lossless,q90}` (the actual production conversion). Data: `datadirs/fullgame_gog` and `datadirs/demo_leicester_ecoste`.
 
 ## Latest recorded outcome
 
@@ -877,7 +877,7 @@ prompted by the SOG v2 gaussian-splat format
 k-means codebooks + label images + byte-plane splitting) and Meta's
 [OpenZL](https://engineering.fb.com/2025/10/06/developer-tools/openzl-open-source-format-aware-compression-framework/)
 format-aware framework (field extraction, tokenization, transpose, delta).
-Tool: `crates/robin_rs/examples/sprite_compression_probe.rs`. Data:
+Tool: crates/robin_rs/examples/sprite_compression_probe.rs. Data:
 `datadirs/fullgame_linux`. Compressors: zstd 1.5.7, xz 5.8.1, bzip2, cjxl
 0.12.0, libwebp 1.5.0 (magick), ffmpeg 7.1.5 libaom/FFV1. Wasm compatibility
 and decode time were deliberately out of scope for this pass.
@@ -1064,8 +1064,8 @@ target/release/examples/sprite_compression_probe --data-dir datadirs/fullgame_li
 ```
 
 The shell drivers for the external-compressor sweeps (zstd/xz/bz2 combos,
-cjxl/webp sheets, FFV1/AV1 video) are `scripts/sprite_compress_streams.sh` and
-`scripts/sprite_compress_atlas.sh`; they only need the emitted stream/atlas
+cjxl/webp sheets, FFV1/AV1 video) are scripts/sprite_compress_streams.sh and
+scripts/sprite_compress_atlas.sh; they only need the emitted stream/atlas
 files and standard CLIs (`CJXL=<path>` to point at a static cjxl 0.12 binary).
 
 ## Implementation: sprite_codec + dictionary ranking (2026-08-28, same session)
