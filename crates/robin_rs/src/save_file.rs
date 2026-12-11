@@ -2519,8 +2519,10 @@ mod tests {
         .expect("genuine v96 fixture reads");
         let mut document: serde_json::Value =
             serde_json::from_str(&genuine).expect("genuine v96 fixture parses");
-        document["engine"]["ai"]["global"]["offmap_budget"] =
-            serde_json::json!({"total": 9, "concurrent": 1, "cooldown_ticks": 10});
+        document["engine"]["ai"]["global"]["offmap_budget"] = serde_json::json!({
+            "total": 9, "concurrent": 1, "cooldown_ticks": 10,
+            "remaining": 9, "live": 0, "next_allowed_frame": 0
+        });
         let directory = tempdir().unwrap();
         let path = directory.path().join("mislabelled-offmap.json");
         fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();

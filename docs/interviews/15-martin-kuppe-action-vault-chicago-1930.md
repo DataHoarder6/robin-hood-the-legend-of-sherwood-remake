@@ -52,7 +52,7 @@ Martin Kuppe:** There are eight different locations in the game, some of them co
 
 Our artists did a lot of research about architecture, furniture, fashion, etc. during the prohibition era. The locations are partially inspired by both real locations and film settings - for example, the railroad station which is an allusion to the famous railroad station scene in the movie The Untouchables - including the baby carriage.
 
-[**Continued: Campaign structure.**](chicago1930intpt1_a.shtml)
+**Continued: Campaign structure.**
 end CONTENT
 
 ---

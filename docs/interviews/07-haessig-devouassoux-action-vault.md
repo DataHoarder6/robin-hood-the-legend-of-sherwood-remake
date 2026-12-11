@@ -50,7 +50,7 @@ Jean-Marc Haessig:** The missions will be set in the towns and castles surroundi
 
 Our objective was to create strong identities for each location, to avoid confusion between the different castles, and also to provide more excitement and fun. So we have used all the known elements of medieval castles, towns and landscapes and have adjusted them to obtain a balance between gameplay, atmosphere and realism.
 
-**[Continued: Player characters.](robinhood_a.shtml)**
+**Continued: Player characters.**
 
 end CONTENT
 
@@ -96,7 +96,7 @@ Jean-Marc Haessig:** You will encounter friendly NPCs all through the game, from
 
 Jean-Marc Haessig:** Our aim is to provide as much diversity as possible over a solid gameplay base. We want to surprise the player and give him as much pleasure as possible. We therefore decided not to simply have the missions follow one after another, in a linear manner, but to create a real campaign with a map of the area around Sherwood showing castles and paths through the forest. Players can choose between several different missions at any given moment and can even select different teams for different missions. Campaigns are made up of about 40 missions and include rescue missions for recruiting new Merry Men, spying missions for finding out Prince John's plans, ambush missions for robbing the tax collectors, siege missions for attacking castles, missions for attacking military convoys passing through the forest and even a mission to prevent the marriage of Maid Marian to the despicable Gisborne!
 
-**[Continued: Missions.](robinhood_b.shtml)**
+**Continued: Missions.**
 
 end CONTENT
 

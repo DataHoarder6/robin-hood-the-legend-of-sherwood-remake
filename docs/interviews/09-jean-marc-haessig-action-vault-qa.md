@@ -43,7 +43,7 @@ These overall goals allowed us fix objectives for each team member but also gave
 **Action Vault: While Robin Hood, the Merry Men, Maid Marian et al are figures of legend, the context in which they exist involves a real-world location during an actual period in history. How much research did you do, and how much emphasis did you end up placing on historical accuracy?
 
 Jean-Marc Haessig:** We first of all collected as many books, films and other documentation - including a very useful medieval encyclopedia with architectural plans and engravings of fortified castles - as we could. Then, from all this information, we selected the bits that we felt we could adapt to our gameplay. This is very important; we're in the business of creating games, not plays or illustrated history books. We therefore need to be able to adapt the facts to our gameplay design, the techniques we use and the creative objectives we spoke about earlier. On the other hand, as we're in control, we can also choose to adapt our strategy to fit in with the constraints imposed by the story. There's no such thing as one solution to one problem. The end result is the product of numerous ideas and decisions - and a little bit of alchemy! With the same ingredients, another studio - or ourselves in a few years' time - would have come up with a very different vision.
-[****Continued: Obstacles.](robinhoodqa01_a.shtml) end CONTENT
+**Continued: Obstacles.** end CONTENT
 
 ---
 ## Action Vault - Robin Hood - The Legend of Sherwood Q&A — Robin Hood Q&A at ActionVault, continuation
