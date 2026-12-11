@@ -565,3 +565,16 @@ build/release/CI audit; tick hotspot code audit.
   `ai_enemy::detects_360` carry no grid — signature changes out of scope);
   fixture walls registered in grid in 2 test files (one was already broken
   by the first LOS commit on the integrated tree).
+- **Spellforge budget escapes fixed** (worker `mp-spellforge-budget`
+  `85727b2dc`→`ed19c67ae`; coordinator-verified robin_spellforge 31+2+1+1
+  and engine spellforge 3 green): cumulative Rust-side instruction counter
+  + fatal `LuaError::InstructionBudgetExceeded` re-raised through
+  pcall/xpcall/coroutine-resume (genuine guest errors still catchable);
+  allocation pre-checks in `string.rep`/`format`/`table.concat`/`..`/
+  `unpack`/`gsub` + post-Rust-closure `gc_check`; `gcinfo`/`print`/
+  `newproxy` stripped (tostring(arena) deliberately unpinned — justified).
+  `vendor/rilua.patch` regenerated and byte-verified against pristine
+  0.1.24 both directions; VM ABI digest deliberately moved
+  (`87c3b138…`→`540d1989…`, pin updated with comment — old-ABI packages
+  remain inadmissible). NOTE: the first run of this worker stalled ~11h
+  with uncommitted diff; resumed via follow-up and completed cleanly.
