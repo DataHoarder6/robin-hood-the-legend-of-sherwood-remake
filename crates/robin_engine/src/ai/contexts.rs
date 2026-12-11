@@ -371,13 +371,14 @@ impl OffmapReinforcementBudget {
     /// have already spent their lifetime slots, so `remaining` is clamped
     /// at `total - live`.
     pub fn rederive_from_authored(&mut self, authored: &crate::level_data::RawReinforcementBudget) {
-        let saved = *self;
+        let saved_live = self.live;
+        let saved_next_allowed_frame = self.next_allowed_frame;
         self.total = authored.total;
         self.concurrent = authored.concurrent;
         self.cooldown_ticks = authored.cooldown_ticks;
-        self.remaining = authored.total.saturating_sub(saved.live);
-        self.live = saved.live;
-        self.next_allowed_frame = saved.next_allowed_frame;
+        self.remaining = authored.total.saturating_sub(saved_live);
+        self.live = saved_live;
+        self.next_allowed_frame = saved_next_allowed_frame;
     }
 
     /// Reserve a concurrency slot if the mission still has budget, the
