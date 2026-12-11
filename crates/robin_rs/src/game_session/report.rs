@@ -425,43 +425,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::input_translator::TouchQuickGroupMode;
-
-    #[test]
-    fn touch_quick_group_control_is_reported_with_its_mode_label() {
-        let (left, top, right, bottom) = crate::touch_plan_hud::quick_group_rect(1024);
-        for (x, y) in [(left, top), (right, bottom), ((left + right) / 2, top + 1)] {
-            let element = touch_hud_element(1024, x, y, TouchQuickGroupMode::Assign)
-                .expect("the quick-group control owns its whole rect");
-            assert_eq!(element["id"], json!("touch_plan.quick_group"));
-            assert_eq!(element["parent_layer"], json!(CURSOR_LAYERS[0]));
-            assert_eq!(element["label"], json!("QG ASSIGN"));
-            assert_eq!(element["rect"]["x"], json!(left));
-            assert_eq!(element["rect"]["w"], json!(right - left));
-        }
-        assert_eq!(
-            touch_hud_element(1024, right + 1, bottom, TouchQuickGroupMode::Assign),
-            None,
-            "one pixel outside the rect is a miss"
-        );
-        assert_eq!(
-            touch_hud_element(1024, left, top, TouchQuickGroupMode::Recall).unwrap()["label"],
-            json!("QG RECALL"),
-        );
-    }
-
-    #[test]
-    fn touch_quick_group_report_does_not_steal_the_plan_control() {
-        let (left, top, _, _) = crate::touch_plan_hud::rect(1024);
-        let element = touch_hud_element(1024, left, top + 1, TouchQuickGroupMode::Off)
-            .expect("the plan control is still reported");
-        assert_eq!(element["id"], json!("touch_plan.plan"));
-    }
-}
-
 /// Facts about the machine only as far as they explain a symptom: which GPU,
 /// driver and OS rendered the frame, and how many threads the simulation had.
 fn machine() -> Value {
@@ -704,4 +667,41 @@ fn fingerprint(engine: &Engine, assets: &LevelAssets) -> String {
     material.push('\0');
     material.push_str(crate::crash::version());
     sha256_hex(material.as_bytes())[..16].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input_translator::TouchQuickGroupMode;
+
+    #[test]
+    fn touch_quick_group_control_is_reported_with_its_mode_label() {
+        let (left, top, right, bottom) = crate::touch_plan_hud::quick_group_rect(1024);
+        for (x, y) in [(left, top), (right, bottom), ((left + right) / 2, top + 1)] {
+            let element = touch_hud_element(1024, x, y, TouchQuickGroupMode::Assign)
+                .expect("the quick-group control owns its whole rect");
+            assert_eq!(element["id"], json!("touch_plan.quick_group"));
+            assert_eq!(element["parent_layer"], json!(CURSOR_LAYERS[0]));
+            assert_eq!(element["label"], json!("QG ASSIGN"));
+            assert_eq!(element["rect"]["x"], json!(left));
+            assert_eq!(element["rect"]["w"], json!(right - left));
+        }
+        assert_eq!(
+            touch_hud_element(1024, right + 1, bottom, TouchQuickGroupMode::Assign),
+            None,
+            "one pixel outside the rect is a miss"
+        );
+        assert_eq!(
+            touch_hud_element(1024, left, top, TouchQuickGroupMode::Recall).unwrap()["label"],
+            json!("QG RECALL"),
+        );
+    }
+
+    #[test]
+    fn touch_quick_group_report_does_not_steal_the_plan_control() {
+        let (left, top, _, _) = crate::touch_plan_hud::rect(1024);
+        let element = touch_hud_element(1024, left, top + 1, TouchQuickGroupMode::Off)
+            .expect("the plan control is still reported");
+        assert_eq!(element["id"], json!("touch_plan.plan"));
+    }
 }

@@ -192,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "multiplayer", not(target_arch = "wasm32")))]
     fn no_identity_role_shares_a_public_key_with_another() {
         use crate::native_game_identity::{IdentityRole, derive_role_seed};
 

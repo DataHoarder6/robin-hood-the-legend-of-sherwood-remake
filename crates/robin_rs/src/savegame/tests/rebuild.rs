@@ -250,11 +250,8 @@ fn read_only_store_refuses_writes_before_touching_payloads() {
             .contains("read-only")
     );
 
-    for index in 0..2 {
-        assert_eq!(
-            std::fs::read(manager.save_path(index)).unwrap(),
-            payloads[index]
-        );
+    for (index, payload) in payloads.iter().enumerate() {
+        assert_eq!(std::fs::read(manager.save_path(index)).unwrap(), *payload);
     }
     assert!(!root.path().join("owned-save-recovery.json").exists());
     assert!(std::fs::read_dir(root.path()).unwrap().all(|entry| {

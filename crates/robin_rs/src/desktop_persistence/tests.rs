@@ -283,7 +283,7 @@ fn newly_created_ancestors_are_synced_shallowest_first_starting_at_anchor() {
         synced.borrow_mut().push(d.to_path_buf());
         sync_directory(d)
     };
-    create_and_sync_ancestors(path.parent().unwrap(), &sync).unwrap();
+    create_and_sync_ancestors(path.parent().unwrap(), sync).unwrap();
     assert_eq!(
         synced.borrow().as_slice(),
         [
@@ -294,7 +294,7 @@ fn newly_created_ancestors_are_synced_shallowest_first_starting_at_anchor() {
         "the owner of every newly created entry is fsynced, shallowest          first, starting at the pre-existing anchor; the deepest new          directory is synced by the rename stage"
     );
     // Nothing is missing on a second pass: nothing is synced again.
-    create_and_sync_ancestors(path.parent().unwrap(), &sync).unwrap();
+    create_and_sync_ancestors(path.parent().unwrap(), sync).unwrap();
     assert_eq!(synced.borrow().len(), 3);
     write_json(&path, &"new").unwrap();
     assert_eq!(
@@ -310,10 +310,7 @@ fn ancestor_sync_failure_stops_the_chain_before_deeper_creation() {
     let path = dir.path().join("a/b/archive.json");
     let error = create_and_sync_ancestors(path.parent().unwrap(), |d: &Path| {
         if d == dir.path() {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                "injected fsync failure",
-            ))
+            Err(io::Error::other("injected fsync failure"))
         } else {
             Ok(())
         }

@@ -2414,8 +2414,7 @@ mod tests {
         let path = directory.path().join("mislabelled.json");
         fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
         let error = GameSaveFile::read_from(&path)
-            .err()
-            .expect("a v96-labelled document carrying a selected team is rejected");
+            .expect_err("a v96-labelled document carrying a selected team is rejected");
         assert!(
             format!("{error:#}").contains("version 96 save decoded a selected team"),
             "{error:#}"
@@ -3326,8 +3325,7 @@ mod tests {
                 .insert("bogus_field".into(), true.into());
             fs::write(&path, serde_json::to_vec(&injected).unwrap()).unwrap();
             let error = GameSaveFile::read_from(&path)
-                .err()
-                .expect("an unknown payload field must be rejected");
+                .expect_err("an unknown payload field must be rejected");
             let message = format!("{error:#}");
             assert!(message.contains("unknown field"), "{pointer}: {message}");
             assert!(message.contains(expected_path), "{pointer}: {message}");
@@ -3345,8 +3343,7 @@ mod tests {
             });
             fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
             let error = GameSaveFile::read_from(&path)
-                .err()
-                .expect("a save newer than this build is rejected");
+                .expect_err("a save newer than this build is rejected");
             assert_eq!(
                 format!("{error:#}"),
                 format!(
@@ -3385,8 +3382,7 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&old_save).unwrap()).unwrap();
 
         let error = GameSaveFile::read_from(&path)
-            .err()
-            .expect("retired save schemas must be rejected at the header");
+            .expect_err("retired save schemas must be rejected at the header");
         assert_eq!(
             format!("{error:#}"),
             format!("unsupported save file version: expected {SAVE_FORMAT_VERSION}, got {version}")

@@ -134,6 +134,7 @@ mod tests {
         assert!(verify_signed_request_for_tests(&foreign).is_err());
     }
 
+    #[cfg(all(feature = "multiplayer", not(target_arch = "wasm32")))]
     #[test]
     fn leaderboard_signing_key_is_distinct_from_every_transport_role() {
         use crate::native_game_identity::derive_role_seed;

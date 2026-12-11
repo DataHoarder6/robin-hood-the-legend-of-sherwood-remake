@@ -177,11 +177,13 @@ impl BlobLimits {
         compressed: SAVE_DOCUMENT_BYTES + 1024 * 1024,
         encoded: base64_len(SAVE_DOCUMENT_BYTES + 1024 * 1024) + 4096,
     };
+    #[cfg(target_arch = "wasm32")]
     pub(crate) const THUMBNAIL: Self = Self {
         decoded: THUMBNAIL_PNG_BYTES,
         compressed: 5 * 1024 * 1024,
         encoded: 8 * 1024 * 1024,
     };
+    #[cfg(target_arch = "wasm32")]
     pub(crate) const MANIFEST: Self = Self {
         decoded: AUTOSAVE_MANIFEST_BYTES,
         compressed: 2 * 1024 * 1024,

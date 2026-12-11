@@ -538,7 +538,7 @@ fn prepared_transition_suppresses_new_and_cached_simulation_barriers() {
 /// stable epoch.
 #[test]
 fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
-    let (context, mut events) = dispatch_test_context();
+    let (context, events) = dispatch_test_context();
     let owner = PeerOwner::Native([21; 32]);
     let (old_writer, _old_rx) = writer_pair();
     let first = {
@@ -623,7 +623,7 @@ fn reconnect_queues_exactly_one_cached_begin_with_stable_epoch() {
 /// second generation to a session that never reset its admission.
 #[test]
 fn mid_generation_replacement_does_not_rebegin_the_running_host() {
-    let (context, mut events) = dispatch_test_context();
+    let (context, events) = dispatch_test_context();
     let owner = PeerOwner::Native([24; 32]);
     let (first_writer, _first_rx) = writer_pair();
     let first = {
@@ -676,8 +676,8 @@ fn mid_generation_replacement_does_not_rebegin_the_running_host() {
 /// a seat, so `finish_seat_connections` cannot send it a begin and the opening
 /// path is its only authority; without it the replacement receives `Welcome`
 /// + `InitialSnapshot` but no `BeginSim` and cannot leave
-/// `PeerWaitingForBegin`. An evicted owner reclaims with the same claim kind
-/// but `sim_connected == false`; that case is covered by the next test.
+///   `PeerWaitingForBegin`. An evicted owner reclaims with the same claim kind
+///   but `sim_connected == false`; that case is covered by the next test.
 #[test]
 fn active_replacement_queues_cached_begin_from_the_opening_path() {
     let (context, _events) = dispatch_test_context();
@@ -3131,7 +3131,7 @@ fn dispatch(
     message: NetMsg,
     wire_bytes: usize,
 ) -> Result<(), super::PeerDispatchFailure> {
-    super::dispatch_server_peer_message(&context, PlayerId(seat), generation, message, wire_bytes)
+    super::dispatch_server_peer_message(context, PlayerId(seat), generation, message, wire_bytes)
 }
 
 #[test]

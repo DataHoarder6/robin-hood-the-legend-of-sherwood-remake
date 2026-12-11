@@ -13,24 +13,6 @@ pub(super) fn hud_outline_color(preferences: &crate::host::FrontendPreferences) 
     }
 }
 
-#[cfg(test)]
-mod hud_outline_tests {
-    use super::hud_outline_color;
-    use crate::host::FrontendPreferences;
-
-    #[test]
-    fn badge_uses_the_selected_contrast_checked_colour() {
-        let preferences = FrontendPreferences::default();
-        assert_eq!(
-            hud_outline_color(&preferences),
-            robin_engine::gameplay_config::OutlineColor::Classic.rgb565()
-        );
-        for color in robin_engine::gameplay_config::OutlineColor::ALL {
-            assert!(robin_engine::gameplay_config::outline_contrast_ok(color));
-        }
-    }
-}
-
 /// Render the health gauge (two-parchment composite) at the given position.
 ///
 /// Splits the top scroll into a "live" left portion (normal parchment)
@@ -791,5 +773,23 @@ impl HudDrawCtx<'_> {
             x,
             i32::from(qa_strip_y.saturating_sub(8)),
         );
+    }
+}
+
+#[cfg(test)]
+mod hud_outline_tests {
+    use super::hud_outline_color;
+    use crate::host::FrontendPreferences;
+
+    #[test]
+    fn badge_uses_the_selected_contrast_checked_colour() {
+        let preferences = FrontendPreferences::default();
+        assert_eq!(
+            hud_outline_color(&preferences),
+            robin_engine::gameplay_config::OutlineColor::Classic.rgb565()
+        );
+        for color in robin_engine::gameplay_config::OutlineColor::ALL {
+            assert!(robin_engine::gameplay_config::outline_contrast_ok(color));
+        }
     }
 }

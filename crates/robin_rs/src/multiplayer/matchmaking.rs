@@ -1311,7 +1311,7 @@ mod tests {
 
     fn joined_for(game: &GameListing) -> JoinedGame {
         JoinedGame {
-            coop: game.coop.clone(),
+            coop: game.coop,
             game_id: game.id.clone(),
             mission_id: game.mission_id,
             mission_name: game.mission_name.clone(),
