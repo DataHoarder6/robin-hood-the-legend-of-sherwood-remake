@@ -856,6 +856,14 @@ impl EngineInner {
             let credited = (number_to_convert as i32) / (quotation as i32);
             campaign.add_value(crate::campaign::CampaignValue::Blazon, credited);
         }
+        // Converting peasants is a blazon gain like buying one: when the
+        // credit reaches the armed Pseudo's requirement, consume it now —
+        // mark the Pseudo won, leave the accessible pool, and re-derive.
+        // Without this the balance sits at/above the threshold forever and
+        // the campaign never advances past the Pseudo (H39/H40 evidence).
+        self.mission_domain
+            .campaign
+            .try_consume_blazons_for_pseudo_in_sherwood(sim, profiles);
     }
 
     // ─── Read-only accessors for host-side code ────────────────────

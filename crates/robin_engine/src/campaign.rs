@@ -4460,6 +4460,30 @@ mod tests {
         assert_eq!(campaign.suggested_next_mission(&profiles), Some(1));
     }
 
+    /// Crediting blazons to the requirement must consume the armed
+    /// Pseudo: the conversion path credits `BLAZON_VALUE` exactly like
+    /// `buy_blazon` does, and only the consume cascade marks the Pseudo
+    /// won, drops it from the accessible pool, and re-derives. Without
+    /// it a full conversion left the balance at the threshold forever
+    /// (H39/H40 release-gate evidence).
+    #[test]
+    fn credited_blazons_consume_the_armed_pseudo() {
+        let profiles = pseudo_gate_profiles();
+        let mut campaign = pseudo_gate_campaign(&profiles);
+        campaign.blazon_mission_idx = Some(2);
+        campaign.accessible_mission_indices = vec![1, 2];
+
+        campaign.add_value(CampaignValue::Blazon, 3);
+        let sim = crate::sim_rng::SimulationContext::with_seed(1);
+        assert!(campaign.try_consume_blazons_for_pseudo_in_sherwood(&sim, &profiles));
+
+        assert_eq!(campaign.missions[2].status, MissionStatus::Won);
+        assert!(!campaign.accessible_mission_indices.contains(&2));
+        assert_eq!(campaign.next_mission_idx, None);
+        assert_eq!(campaign.get_value(CampaignValue::Blazon), 0);
+        assert_ne!(campaign.suggested_next_mission(&profiles), Some(2));
+    }
+
     #[test]
     fn restored_save_with_pseudo_next_does_not_enable_start() {
         let profiles = pseudo_gate_profiles();
