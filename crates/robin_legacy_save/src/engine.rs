@@ -361,7 +361,6 @@ mod tests {
     use crate::legacy_save::campaign::{LegacyCampaignLimits, LegacySaveCampaigns};
     use crate::sbfile::SbFile;
 
-    #[allow(dead_code)]
     use robin_test_support::original_data;
 
     fn repository_fixture(relative: &str) -> PathBuf {

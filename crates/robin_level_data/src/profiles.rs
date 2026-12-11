@@ -2053,6 +2053,8 @@ impl ProfileManager {
 
 #[cfg(test)]
 mod tests {
+    use robin_test_support::original_data;
+
     #[test]
     fn campaign_placeholders_have_no_launchable_level() {
         use super::{MissionProfile, MissionType};
@@ -2359,9 +2361,6 @@ mod tests {
             serde_json::to_value(profiles).unwrap()
         );
     }
-
-    #[allow(dead_code)]
-    use robin_test_support::original_data;
 
     #[test]
     fn hackable_soldier_identifier_is_readable_and_uniquely_resolved() {
