@@ -376,10 +376,18 @@ else
 fi
 
 # --- the gate copy lives outside the root that every prune scans -------------
+# gate-copy-name.sh --keep-names is the single keeper definition; both prune
+# paths in remote-check.sh must consume it, and its first entry is the gate
+# copy. (The pre-R4 literal `'"$d" = gate-shared'` skip was replaced by this
+# derivation; assert the derivation, not the dead literal.)
 if grep -Fq 'gate_root=build/robin-gate' "$source_root/scripts/remote-check.sh" &&
    grep -Fq 'remote_dir="~/$copy_root/$name"' "$source_root/scripts/remote-check.sh" &&
-   grep -Fq '"\$d" = gate-shared' "$source_root/scripts/remote-check.sh"; then
-    pass "gate copy has its own root and prune skips the shared copy"
+   grep -Fq 'gate-copy-name.sh" --keep-names' "$source_root/scripts/remote-check.sh" &&
+   grep -Fq 'gate_copy_name=${prune_keep_names[0]}' "$source_root/scripts/remote-check.sh" &&
+   grep -Fq 'keep="$(copy_name "") ${prune_keep_names[*]}"' "$source_root/scripts/remote-check.sh" &&
+   grep -Fq 'printf '"'"'%s\n'"'"' "${prune_keep_names[@]}"' "$source_root/scripts/remote-check.sh" &&
+   [ "$(bash "$source_root/scripts/gate-copy-name.sh" --keep-names | head -1)" = "gate-shared" ]; then
+    pass "gate copy has its own root and prune keeps the derived keep-names"
 else
     fail "gate copy can be deleted by a prune mid-build"
 fi
