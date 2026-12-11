@@ -50,6 +50,30 @@ pub(super) async fn establish(
     } else if let Some(addr) = args.multiplayer.connect.as_deref() {
         let (mut channels, in_tx, out_rx, _client_frame_cursor, _client_snapshot) =
             NetChannels::new();
+        // A route carrying a join ticket (`--join`, or a menu invite-code
+        // launch whose connect address is the ticket itself) presents that
+        // ticket in `Hello`; bare `--connect`/discovery joins stay bare so
+        // open-mode hosts are unaffected. Browsers already present the
+        // ticket from their connect address, so this branch is native-only.
+        #[cfg(not(target_arch = "wasm32"))]
+        let connection = match invite_ticket_for_route(&args.multiplayer) {
+            Some(ticket) => crate::multiplayer::connect_client_in_campaign_with_ticket(
+                campaign,
+                addr,
+                ticket,
+                nickname.clone(),
+                in_tx,
+                out_rx,
+            ),
+            None => crate::multiplayer::connect_client_in_campaign(
+                campaign,
+                addr,
+                nickname.clone(),
+                in_tx,
+                out_rx,
+            ),
+        };
+        #[cfg(target_arch = "wasm32")]
         let connection = crate::multiplayer::connect_client_in_campaign(
             campaign,
             addr,
@@ -239,6 +263,27 @@ pub(super) async fn establish(
         }
     }
     Ok(())
+}
+
+/// The join ticket carried by a client route, if any: an explicit `--join`
+/// code wins; otherwise a connect address that is itself an `rhmp3-…` code
+/// (the native menu invite-code launch) is the ticket. Bare endpoint
+/// addresses are not tickets and return `None`.
+#[cfg(not(target_arch = "wasm32"))]
+fn invite_ticket_for_route(multiplayer: &crate::main_entry::MultiplayerRoute) -> Option<&str> {
+    if let Some(join) = multiplayer
+        .join
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    {
+        return Some(join);
+    }
+    multiplayer
+        .connect
+        .as_deref()
+        .map(str::trim)
+        .filter(|addr| addr.starts_with(crate::multiplayer::join_ticket::JOIN_CODE_PREFIX))
 }
 
 /// Host branch of [`establish`]: start the authoritative server, publish the
@@ -444,6 +489,30 @@ fn browser_invitation_content_identity(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    #[test]
+    fn ticket_route_prefers_join_code_and_detects_code_shaped_connect() {
+        use crate::main_entry::MultiplayerRoute;
+        let code = "rhmp3-payload.signature";
+        // Explicit join code (the `--join` route) is the ticket.
+        let mut route = MultiplayerRoute::default();
+        route.join = Some(code.to_owned());
+        route.connect = Some("some-host-endpoint".to_owned());
+        assert_eq!(super::invite_ticket_for_route(&route), Some(code));
+        // A connect address that is itself the code (native menu invite
+        // launch) is the ticket.
+        let mut route = MultiplayerRoute::default();
+        route.connect = Some(format!("  {code}  "));
+        assert_eq!(super::invite_ticket_for_route(&route), Some(code));
+        // Bare `--connect` stays bare: no ticket is presented.
+        let mut route = MultiplayerRoute::default();
+        route.connect = Some("some-host-endpoint".to_owned());
+        assert_eq!(super::invite_ticket_for_route(&route), None);
+        // An empty join is not a ticket and falls through to the connect form.
+        route.join = Some("  ".to_owned());
+        route.connect = Some(code.to_owned());
+        assert_eq!(super::invite_ticket_for_route(&route), Some(code));
+    }
+
     #[test]
     fn compatible_content_preserves_exact_browser_identity() {
         let root = tempfile::tempdir().unwrap();

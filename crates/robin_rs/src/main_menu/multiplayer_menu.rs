@@ -46,6 +46,8 @@ const ID_CHARACTER_BASE: u32 = 20;
 const ID_REMOVE_BASE: u32 = 40;
 const ID_ASSIGNMENTS: u32 = 8;
 const ID_HERO_SETUP: u32 = 9;
+const ID_JOIN_WITH_CODE: u32 = 50;
+const ID_INVITE_CANCEL: u32 = 51;
 
 const SCREEN: &str = "Multiplayer menu";
 
@@ -359,6 +361,8 @@ struct MultiplayerMenuState {
     matchmaking_client: Option<matchmaking::MatchmakingSession>,
     prepared_host_content: Option<crate::distributed_mod::PreparedDistributedMod>,
     missions: Vec<MissionChoice>,
+    entering_invite_code: bool,
+    invite_code_input: String,
 }
 
 impl MultiplayerMenuState {
@@ -428,6 +432,8 @@ impl MultiplayerMenuState {
             scroll_view,
             input_state,
             frame,
+            entering_invite_code: false,
+            invite_code_input: String::new(),
         }
     }
 
@@ -458,6 +464,55 @@ impl MultiplayerMenuState {
         }
         self.draw(application_context, io, &screen);
         MultiplayerMenuTick::Pending
+    }
+
+    fn set_invite_entry(&mut self, entering: bool) {
+        if self.entering_invite_code == entering {
+            return;
+        }
+        self.entering_invite_code = entering;
+        if entering {
+            crate::window::start_text_input();
+        } else {
+            crate::window::stop_text_input();
+        }
+    }
+
+    fn push_invite_code_text(&mut self, text: &str) {
+        for ch in text.chars().filter(|ch| !ch.is_control()) {
+            if self.invite_code_input.len() + ch.len_utf8()
+                > crate::multiplayer::join_ticket::MAX_JOIN_CODE_BYTES
+            {
+                break;
+            }
+            self.invite_code_input.push(ch);
+        }
+    }
+
+    /// Validate the pasted code and hand its launch to session setup, which
+    /// dials with the ticket-presenting native client. On any validation
+    /// failure the reason lands in the status line and no launch (hence no
+    /// dial) happens; the pasted text stays for correction.
+    fn submit_invite_code(&mut self) -> Option<MultiplayerLaunch> {
+        let now_epoch_s = match web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_secs(),
+            Err(error) => {
+                self.status =
+                    format!("Invalid invite code: system clock precedes the Unix epoch: {error}");
+                return None;
+            }
+        };
+        match invite_code_launch(&self.invite_code_input, now_epoch_s) {
+            Ok(launch) => {
+                self.set_invite_entry(false);
+                self.invite_code_input.clear();
+                Some(launch)
+            }
+            Err(error) => {
+                self.status = error;
+                None
+            }
+        }
     }
 
     fn clamp_selection_to_rows(&mut self) {
@@ -804,15 +859,16 @@ impl MultiplayerMenuState {
             );
         } else {
             if let MenuMode::Games = &self.mode {
-                let can_join = self
-                    .games
-                    .get(self.selected)
-                    .is_some_and(|game| connected || game.state == "direct_invite");
+                let can_join = !self.entering_invite_code
+                    && self
+                        .games
+                        .get(self.selected)
+                        .is_some_and(|game| connected || game.state == "direct_invite");
                 add(ID_JOIN, "Join game".into(), can_join, x, 76, w, h);
                 add(
                     ID_CREATE,
                     "Host online".into(),
-                    connected,
+                    connected && !self.entering_invite_code,
                     x,
                     76 + h + 12,
                     w,
@@ -821,9 +877,26 @@ impl MultiplayerMenuState {
                 add(
                     ID_LOCAL,
                     "Local co-op".into(),
-                    true,
+                    !self.entering_invite_code,
                     x,
                     76 + 2 * (h + 12),
+                    w,
+                    h,
+                );
+                // Native-only: browsers already enter through the signed
+                // direct-invite listing. While entering, this button is the
+                // submit action for the pasted code.
+                #[cfg(not(target_arch = "wasm32"))]
+                add(
+                    ID_JOIN_WITH_CODE,
+                    if self.entering_invite_code {
+                        "Connect with invite code".into()
+                    } else {
+                        "Join with invite code".into()
+                    },
+                    !self.entering_invite_code || !self.invite_code_input.trim().is_empty(),
+                    x,
+                    76 + 3 * (h + 12),
                     w,
                     h,
                 );
@@ -1162,6 +1235,27 @@ impl MultiplayerMenuState {
                     _ => {}
                 }
             }
+            if self.entering_invite_code {
+                // All input edits or submits the pasted invite code until
+                // Enter connects or Esc cancels; list navigation is paused.
+                match ScreenKey::from_event(event) {
+                    Some(ScreenKey::Confirm) => activated = Some(ID_JOIN_WITH_CODE),
+                    Some(ScreenKey::Cancel | ScreenKey::Quit) => activated = Some(ID_INVITE_CANCEL),
+                    _ => match event {
+                        GameEvent::TextInput { text } => {
+                            self.push_invite_code_text(text);
+                        }
+                        GameEvent::KeyDown {
+                            keycode: Keycode::Backspace,
+                            ..
+                        } => {
+                            self.invite_code_input.pop();
+                        }
+                        _ => {}
+                    },
+                }
+                continue;
+            }
             if self.hero_setup || self.edit_assignments {
                 let key = self.input_state.gamepad_direction(event).or(match event {
                     GameEvent::KeyDown { keycode, .. } => Some(*keycode),
@@ -1442,8 +1536,29 @@ impl MultiplayerMenuState {
                 self.team_focus = None;
                 return None;
             }
+            ID_JOIN_WITH_CODE if matches!(self.mode, MenuMode::Games) => {
+                if self.entering_invite_code {
+                    // Validation failure keeps the entry open with the typed
+                    // reason in the status line; nothing dials from here.
+                    if let Some(launch) = self.submit_invite_code() {
+                        return Some(MultiplayerMenuTick::Finished(Some(launch)));
+                    }
+                } else {
+                    self.set_invite_entry(true);
+                    self.status = "Paste a host invite code, then press Enter".into();
+                }
+                return None;
+            }
+            ID_INVITE_CANCEL => {
+                self.set_invite_entry(false);
+                self.status = self.matchmaking_label.clone();
+                return None;
+            }
             ID_BACK => match self.mode {
-                MenuMode::Games => return Some(MultiplayerMenuTick::Finished(None)),
+                MenuMode::Games => {
+                    self.set_invite_entry(false);
+                    return Some(MultiplayerMenuTick::Finished(None));
+                }
                 _ => {
                     if matches!(self.mode, MenuMode::Hosted { .. } | MenuMode::Joined { .. })
                         && let Some(session) = self.matchmaking_client.as_ref()
@@ -1868,6 +1983,66 @@ fn signed_direct_listing(address: &str) -> Option<GameListing> {
         state: "direct_invite".to_owned(),
         start_at_epoch_ms: None,
     })
+}
+
+/// Build the client launch for a pasted native invite code. Validates the
+/// signed ticket for first use at `now_epoch_s` (signature, expiry, and
+/// protocol/build are covered by that check, and the ticket's host/session
+/// must parse) before any dial is requested; the launch carries the exact
+/// code as its connect address, which session setup presents in `Hello`
+/// with the session pinned from the same ticket. A ticket that does not
+/// name a mission profile cannot select a menu mission and is refused here
+/// rather than guessed at.
+fn invite_code_launch(code: &str, now_epoch_s: u64) -> Result<MultiplayerLaunch, String> {
+    let code = code.trim();
+    let ticket = crate::multiplayer::join_ticket::BrowserJoinTicket::decode_for_initial_use(
+        code,
+        now_epoch_s,
+    )
+    .map_err(|error| format!("Invalid invite code: {error}"))?;
+    ticket
+        .session_id()
+        .and_then(|_| ticket.endpoint_addr().map(|_| ()))
+        .map_err(|error| format!("Invalid invite code: {error}"))?;
+    let payload = ticket.payload();
+    let mission_id = payload.mission_profile_id.ok_or_else(|| {
+        "Invite code does not name a mission profile; ask the host for a new invite code".to_owned()
+    })?;
+    Ok(MultiplayerLaunch {
+        campaign_save: None,
+        coop: Default::default(),
+        local_custom: None,
+        mission_id,
+        mission_name: payload.mission_id.clone(),
+        role: MultiplayerRole::Client {
+            connect_addr: code.to_owned(),
+        },
+        expected_players: payload.expected_players,
+        start_at_epoch_ms: None,
+        distributed_mod: None,
+        distributed_installed_locator: None,
+    })
+}
+
+/// The editable tail shown for a long pasted code: tickets are far longer
+/// than the status line, so only the end (where paste errors show) renders.
+fn invite_code_tail(code: &str) -> String {
+    const TAIL_CHARS: usize = 72;
+    if code.is_empty() {
+        return "(blank)".to_owned();
+    }
+    let mut tail: String = code
+        .chars()
+        .rev()
+        .take(TAIL_CHARS)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if code.chars().count() > TAIL_CHARS {
+        tail.insert(0, '…');
+    }
+    tail
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2501,7 +2676,7 @@ impl MultiplayerMenuState {
                 58,
             );
             let help = if matches!(mode, MenuMode::Games) {
-                "Join an online game, host your own, or play locally on one screen."
+                "Join an online game, host your own, paste a host invite code, or play locally on one screen."
             } else {
                 match rules.control {
                     robin_engine::coop::CharacterControl::Shared => {
@@ -2537,13 +2712,25 @@ impl MultiplayerMenuState {
                     format!("Team: {team}. {help}")
                 }
             };
-            let text = match self.requirements_text() {
-                Some(requirements) if !matches!(mode, MenuMode::Games) => {
-                    format!("{status}\n{requirements}")
+            let text = if self.entering_invite_code {
+                format!(
+                    "{status}\nInvite code: {}\nEnter: connect · Esc: cancel",
+                    invite_code_tail(&self.invite_code_input)
+                )
+            } else {
+                match self.requirements_text() {
+                    Some(requirements) if !matches!(mode, MenuMode::Games) => {
+                        format!("{status}\n{requirements}")
+                    }
+                    _ => format!("{status}\n{detail}"),
                 }
-                _ => format!("{status}\n{detail}"),
             };
-            let wrapped = wrap_text_font(font, &text, LIST_RECT.w, 3);
+            let wrapped = wrap_text_font(
+                font,
+                &text,
+                LIST_RECT.w,
+                if self.entering_invite_code { 5 } else { 3 },
+            );
             for (line, text) in wrapped.lines.iter().enumerate() {
                 render_text_virt_font(
                     renderer,
@@ -3360,6 +3547,83 @@ mod tests {
         assert_eq!(listing.max_players, 2);
         assert_eq!(listing.state, "direct_invite");
     }
+
+    fn issued_invite_code(issued_at_epoch_s: u64, mission_profile_id: Option<u32>) -> String {
+        let key = iroh::SecretKey::from_bytes(&[7; 32]);
+        let address = iroh::EndpointAddr::from(key.public())
+            .with_relay_url("https://relay.example.invalid/".parse().unwrap());
+        crate::multiplayer::join_ticket::BrowserJoinTicket::issue(
+            &key,
+            &address,
+            [9; 32],
+            issued_at_epoch_s,
+            crate::multiplayer::join_ticket::BrowserJoinTicketContent {
+                content_edition: crate::multiplayer::join_ticket::BrowserContentEdition::Demo,
+                content_identity_sha256: "01".repeat(32),
+                mission_id: "Dem_Lei_MP".to_owned(),
+                mission_profile_id,
+                expected_players: 2,
+            },
+            crate::multiplayer::join_ticket::InvitationLifetime::Timed,
+        )
+        .unwrap()
+        .encode()
+    }
+
+    #[test]
+    fn invite_code_gate_refuses_invalid_expired_and_profile_less_codes() {
+        use super::invite_code_launch;
+        const NOW: u64 = 2_000_000_000;
+        // Not a ticket at all: refused before any launch is built.
+        let error = invite_code_launch("rhmp3-not-a-ticket", NOW).unwrap_err();
+        assert!(error.contains("Invalid invite code"), "{error}");
+        // A tampered signed payload fails authentication.
+        let mut tampered = issued_invite_code(NOW, Some(4)).into_bytes();
+        let at = tampered.len() / 2;
+        tampered[at] = if tampered[at] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(tampered).unwrap();
+        assert!(invite_code_launch(&tampered, NOW).is_err());
+        // Past the 30-minute first-use window the typed reason is expiry.
+        let expired = issued_invite_code(NOW, Some(4));
+        let error = invite_code_launch(&expired, NOW + 30 * 60).unwrap_err();
+        assert!(error.contains("expired"), "{error}");
+        // A ticket without a mission profile cannot select a menu mission.
+        let profile_less = issued_invite_code(NOW, None);
+        let error = invite_code_launch(&profile_less, NOW).unwrap_err();
+        assert!(error.contains("mission profile"), "{error}");
+    }
+
+    #[test]
+    fn invite_code_builds_a_ticket_bearing_client_launch() {
+        use super::{MultiplayerRole, invite_code_launch};
+        const NOW: u64 = 2_000_000_000;
+        let code = issued_invite_code(NOW, Some(4));
+        let launch =
+            invite_code_launch(&format!("  {code}\n"), NOW).expect("valid invite code launches");
+        assert_eq!(launch.mission_id, 4);
+        assert_eq!(launch.mission_name, "Dem_Lei_MP");
+        assert_eq!(launch.expected_players, 2);
+        // The exact code is the connect request: session setup presents it
+        // in Hello and pins the Welcome to the ticket's session.
+        assert_eq!(
+            launch.role,
+            MultiplayerRole::Client {
+                connect_addr: code.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn invite_code_tail_only_renders_the_editable_end() {
+        use super::invite_code_tail;
+        assert_eq!(invite_code_tail(""), "(blank)");
+        assert_eq!(invite_code_tail("rhmp3-short"), "rhmp3-short");
+        let long = format!("{}-end", "x".repeat(100));
+        let tail = invite_code_tail(&long);
+        assert!(tail.starts_with('…'), "{tail}");
+        assert!(tail.ends_with("-end"), "{tail}");
+        assert!(tail.chars().count() <= 73, "{tail}");
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -3565,6 +3829,8 @@ mod visual_tests {
                 matchmaking_client: None,
                 prepared_host_content: None,
                 missions: mission_choices(&campaign, &profiles, &context),
+                entering_invite_code: false,
+                invite_code_input: String::new(),
             };
             state.selected = state
                 .missions

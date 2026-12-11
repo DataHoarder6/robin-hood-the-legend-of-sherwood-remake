@@ -53,6 +53,135 @@ pub fn connect_client_in_campaign(
     )
 }
 
+/// Connect presenting a host-signed browser join ticket (`rhmp3-…`) in
+/// `Hello`, for hosts that require ticket auth for fresh seats. `addr` is
+/// the dialed host endpoint (bare id or full endpoint-address string); the
+/// ticket must belong to that exact host, or the passed `addr` may itself
+/// be the ticket code, in which case the ticket's signed relay endpoint is
+/// dialed. Ticket validation (signature, expiry, protocol/build) runs
+/// before any dial; the seat proof is signed with the campaign's durable
+/// client transport key, and every `Welcome` is pinned to the ticket's
+/// session — the native mirror of the browser flow in `multiplayer/wasm.rs`.
+/// Bare [`connect_client_in_campaign`] stays the entry for open-mode hosts.
+pub fn connect_client_in_campaign_with_ticket(
+    campaign: &MultiplayerCampaignSession,
+    addr: impl AsRef<str>,
+    ticket_code: impl AsRef<str>,
+    nickname: String,
+    incoming_tx: Sender<NetEvent>,
+    outgoing_rx: Receiver<NetOutbound>,
+) -> std::io::Result<ClientHandle> {
+    connect_client_with_ticket_key(
+        campaign
+            .client_transport_key()
+            .map_err(std::io::Error::other)?,
+        addr,
+        ticket_code,
+        nickname,
+        incoming_tx,
+        outgoing_rx,
+    )
+}
+
+/// The seat-proof auth and pinned session derived from one ticket.
+struct NativeTicketAuth {
+    ticket: crate::multiplayer::join_ticket::BrowserJoinTicket,
+    auth: BrowserPeerAuth,
+    expected_session: MultiplayerSessionId,
+}
+
+/// Authenticate `ticket_code` for first use at the current wall clock and
+/// sign the browser seat-proof message with `transport_key`. No dialing.
+fn native_ticket_auth(
+    ticket_code: &str,
+    transport_key: &SecretKey,
+) -> Result<NativeTicketAuth, MultiplayerError> {
+    let now_epoch_s = try_current_epoch_ms()? / 1000;
+    let ticket = crate::multiplayer::join_ticket::BrowserJoinTicket::decode_for_initial_use(
+        ticket_code,
+        now_epoch_s,
+    )?;
+    ticket_auth_for(&ticket, transport_key)
+}
+
+fn ticket_auth_for(
+    ticket: &crate::multiplayer::join_ticket::BrowserJoinTicket,
+    transport_key: &SecretKey,
+) -> Result<NativeTicketAuth, MultiplayerError> {
+    let session_id = ticket.session_id()?;
+    let host_endpoint_id = ticket.endpoint_addr()?.id;
+    let transport_endpoint_id = transport_key.public();
+    let message = browser_seat_proof_message(
+        session_id,
+        *host_endpoint_id.as_bytes(),
+        *transport_endpoint_id.as_bytes(),
+    );
+    let signature = transport_key.sign(&message);
+    Ok(NativeTicketAuth {
+        ticket: ticket.clone(),
+        auth: BrowserPeerAuth {
+            join_code: ticket.encode(),
+            durable_public_key: *transport_endpoint_id.as_bytes(),
+            signature: signature.to_bytes().to_vec(),
+        },
+        expected_session: MultiplayerSessionId(session_id),
+    })
+}
+
+/// Resolve the endpoint to dial for a ticket join, refusing a dialed host
+/// other than the ticket's signed host. When `addr` is itself a ticket
+/// code it must be the same ticket, and its signed relay endpoint is used.
+fn dial_addr_for_ticket(
+    addr: &str,
+    ticket: &crate::multiplayer::join_ticket::BrowserJoinTicket,
+) -> Result<EndpointAddr, MultiplayerError> {
+    let ticket_addr = ticket.endpoint_addr()?;
+    if addr
+        .trim()
+        .starts_with(crate::multiplayer::join_ticket::JOIN_CODE_PREFIX)
+    {
+        let addr_ticket =
+            crate::multiplayer::join_ticket::BrowserJoinTicket::decode_authenticated(addr)?;
+        if addr_ticket.encode() != ticket.encode() {
+            return Err(MultiplayerError::Invitation(
+                "invite code belongs to a different host than the dialed endpoint".into(),
+            ));
+        }
+        return Ok(ticket_addr);
+    }
+    let parsed = parse_connect_addr(addr)?;
+    if parsed.id != ticket_addr.id {
+        return Err(MultiplayerError::Invitation(
+            "invite code belongs to a different host than the dialed endpoint".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn connect_client_with_ticket_key(
+    transport_key: SecretKey,
+    addr: impl AsRef<str>,
+    ticket_code: impl AsRef<str>,
+    nickname: String,
+    incoming_tx: Sender<NetEvent>,
+    outgoing_rx: Receiver<NetOutbound>,
+) -> std::io::Result<ClientHandle> {
+    robin_engine::multiplayer::validate_display_name(&nickname).map_err(std::io::Error::other)?;
+    let ticket_auth =
+        native_ticket_auth(ticket_code.as_ref(), &transport_key).map_err(std::io::Error::other)?;
+    let server_addr =
+        dial_addr_for_ticket(addr.as_ref(), &ticket_auth.ticket).map_err(std::io::Error::other)?;
+    connect_client_inner_with_auth(
+        transport_key,
+        server_addr,
+        addr.as_ref().to_string(),
+        nickname,
+        Some((ticket_auth.auth, ticket_auth.expected_session)),
+        incoming_tx,
+        outgoing_rx,
+    )
+}
+
 /// Explicit-key client entry used by transport tests.
 #[cfg(test)]
 pub fn connect_client_with_key(
@@ -65,6 +194,19 @@ pub fn connect_client_with_key(
     connect_client_inner(key, addr, nickname, incoming_tx, outgoing_rx)
 }
 
+/// Explicit-key ticket client entry used by transport tests.
+#[cfg(test)]
+pub fn connect_client_with_key_and_ticket(
+    key: SecretKey,
+    addr: impl AsRef<str>,
+    ticket_code: impl AsRef<str>,
+    nickname: String,
+    incoming_tx: Sender<NetEvent>,
+    outgoing_rx: Receiver<NetOutbound>,
+) -> std::io::Result<ClientHandle> {
+    connect_client_with_ticket_key(key, addr, ticket_code, nickname, incoming_tx, outgoing_rx)
+}
+
 pub(super) fn connect_client_inner(
     transport_key: SecretKey,
     addr: impl AsRef<str>,
@@ -74,7 +216,27 @@ pub(super) fn connect_client_inner(
 ) -> std::io::Result<ClientHandle> {
     robin_engine::multiplayer::validate_display_name(&nickname).map_err(std::io::Error::other)?;
     let server_addr = parse_connect_addr(addr.as_ref()).map_err(std::io::Error::other)?;
-    let addr_display = addr.as_ref().to_string();
+    connect_client_inner_with_auth(
+        transport_key,
+        server_addr,
+        addr.as_ref().to_string(),
+        nickname,
+        None,
+        incoming_tx,
+        outgoing_rx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn connect_client_inner_with_auth(
+    transport_key: SecretKey,
+    server_addr: EndpointAddr,
+    addr_display: String,
+    nickname: String,
+    ticket_auth: Option<(BrowserPeerAuth, MultiplayerSessionId)>,
+    incoming_tx: Sender<NetEvent>,
+    outgoing_rx: Receiver<NetOutbound>,
+) -> std::io::Result<ClientHandle> {
     let slots = ClientSlots::new();
     let slots_for_thread = slots.clone();
     let cancellation = Arc::clone(&slots.cancellation);
@@ -106,6 +268,7 @@ pub(super) fn connect_client_inner(
                         server_addr,
                         nickname,
                     },
+                    ticket_auth,
                     ClientIo {
                         incoming_tx,
                         outgoing_rx: &mut outgoing_async_rx,
@@ -180,6 +343,7 @@ pub(super) struct ClientIo<'a> {
 pub(super) async fn run_client_io_async(
     transport_key: SecretKey,
     config: ClientConfig,
+    ticket_auth: Option<(BrowserPeerAuth, MultiplayerSessionId)>,
     io: ClientIo<'_>,
 ) {
     let ClientIo {
@@ -196,9 +360,15 @@ pub(super) async fn run_client_io_async(
         }
     };
 
+    let (browser_auth, expected_session) = match ticket_auth {
+        Some((auth, expected_session)) => (Some(auth), Some(expected_session)),
+        None => (None, None),
+    };
     let transport = NativeClientTransport {
         endpoint: &endpoint,
         config,
+        browser_auth,
+        expected_session,
         initial_handshake_tx,
         cancellation: Arc::clone(&slots.cancellation),
     };
@@ -220,6 +390,11 @@ impl ClientTimer for NativeTimer {
 pub(super) struct NativeClientTransport<'a> {
     endpoint: &'a Endpoint,
     config: ClientConfig,
+    /// `Some` only on the ticket-presenting entry point: sent in every
+    /// `Hello` (initial and reconnects), mirroring the browser transport.
+    browser_auth: Option<BrowserPeerAuth>,
+    /// Session of the signed invitation; every `Welcome` must belong to it.
+    expected_session: Option<MultiplayerSessionId>,
     /// Unblocks [`connect_client_inner`] once the first handshake resolves.
     initial_handshake_tx: std::sync::mpsc::SyncSender<Result<InitialHandshake, MultiplayerError>>,
     cancellation: Arc<AtomicBool>,
@@ -259,12 +434,12 @@ impl ClientTransport for NativeClientTransport<'_> {
         NetMsg::Hello {
             protocol_version: NET_PROTOCOL_VERSION,
             nickname: self.config.nickname.clone(),
-            browser_auth: None,
+            browser_auth: self.browser_auth.clone(),
         }
     }
 
     fn expected_session(&self) -> Option<MultiplayerSessionId> {
-        None
+        self.expected_session
     }
 
     async fn recv_outbound(outbound: &mut Self::Outbound) -> Option<NetOutbound> {
