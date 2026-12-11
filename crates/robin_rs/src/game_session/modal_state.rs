@@ -73,6 +73,15 @@ pub(super) trait ModalScreen: Sized {
 
     fn item_kind(item: &Self::Item) -> engine_player_command::ModalKind;
 
+    /// Whether this item can never produce a widget (a dialogue resolving
+    /// to zero sentences, a debriefing whose text lookup failed, an empty
+    /// Sherwood report). Such items stay in the batch so their admitted
+    /// occurrence is auto-completed by the driver instead of orphaning the
+    /// active session instance `take_ready_story_announcements` marked.
+    fn is_unrenderable(_item: &Self::Item) -> bool {
+        false
+    }
+
     /// Open the screen for `item`.  Only called after the driver has
     /// verified `ctx.menu_resources` is populated.
     fn begin(host: &mut Host, ctx: &mut ModalContext<'_>, item: Self::Item) -> Self;
@@ -126,9 +135,32 @@ fn discard_aborted_batch<T>(
         && let Some(net) = host.transport.net()
     {
         for pending in lifecycle.pending_kinds(item_kind) {
-            net.discard_pending_modal(&pending)
-                .expect("aborted batch owns its pending story reservations");
+            // The aborted batch owns these reservations; a failure means the
+            // session state no longer matches the batch, which is a genuine
+            // session error. Queue it as fatal for the mission drain (the
+            // transport-Fatal path) instead of panicking the UI tick.
+            if let Err(error) = net.discard_pending_modal(&pending) {
+                crate::ingame_menu::modal_net::enqueue_modal_fatal(
+                    net,
+                    format!(
+                        "aborted batch lost its pending story reservation for {pending:?}: {error}"
+                    ),
+                );
+            }
         }
+    }
+}
+
+/// Auto-complete one occurrence that will get no widget, through the
+/// session layer (client proposes, host decides/discards). A failure is
+/// queued as a fatal session error by the modal-net helper.
+fn auto_complete_kind(host: &Host, kind: &engine_player_command::ModalKind) {
+    if let Some(net) = host.transport.net() {
+        crate::ingame_menu::modal_net::retire_unrenderable_modal(
+            net,
+            kind,
+            host.transport.local_seat() == engine_player_command::PlayerId::HOST,
+        );
     }
 }
 
@@ -189,8 +221,23 @@ impl<S: ModalScreen> ModalBatch<S> {
     ) {
         if ctx.menu_resources.is_none() {
             tracing::warn!("{}", S::MISSING_RESOURCES_WARN);
+            // Resources vanishing mid-batch must not orphan the occurrences
+            // already marked active on this peer: auto-complete the current
+            // item and every pending one through the session layer (exactly
+            // once per occurrence, in batch order) before dropping the batch.
+            let mut kinds = Vec::new();
+            if self.lifecycle.has_active_item()
+                && let Some(kind) = self.lifecycle.current_kind(S::item_kind)
+            {
+                kinds.push(kind);
+            }
+            kinds.extend(self.lifecycle.pending_kinds(S::item_kind));
+            for kind in &kinds {
+                auto_complete_kind(host, kind);
+            }
             self.lifecycle.clear();
             self.current = None;
+            self.dismissal.retire();
             return;
         }
 
@@ -200,8 +247,22 @@ impl<S: ModalScreen> ModalBatch<S> {
             let kind = S::item_kind(&item);
             let is_host = host.transport.local_seat() == engine_player_command::PlayerId::HOST;
             if let Some(net) = host.transport.net() {
-                net.present_modal(&kind, is_host)
-                    .expect("session admitted the next modal before constructing its surface");
+                if let Err(error) = net.present_modal(&kind, is_host) {
+                    // The session did not admit this occurrence, so no widget
+                    // can be bound to it. Queue the failure as a fatal session
+                    // error for the mission drain (the transport-Fatal path),
+                    // retire whatever stage the occurrence reached, and finish
+                    // the batch item locally instead of panicking the UI tick.
+                    crate::ingame_menu::modal_net::enqueue_modal_fatal(
+                        net,
+                        format!("modal presentation failed for {kind:?}: {error}"),
+                    );
+                    crate::ingame_menu::modal_net::retire_unrenderable_modal(net, &kind, is_host);
+                    self.lifecycle
+                        .finish(&kind, engine_player_command::DialogResult::Completed);
+                    self.dismissal.retire();
+                    return;
+                }
                 // Session-shared pages only: a single-player modal is not a
                 // multiplayer event and must not appear in the ring.
                 crate::observability::event(
@@ -212,6 +273,32 @@ impl<S: ModalScreen> ModalBatch<S> {
                 .field("modal", format!("{kind:?}"))
                 .field("role", if is_host { "host" } else { "peer" })
                 .record();
+            }
+            if S::is_unrenderable(&item) {
+                // No widget can exist for this item (zero dialogue sentences,
+                // missing debriefing text, empty Sherwood report), and some
+                // constructors index sentence 0. The occurrence was already
+                // marked active by announcement, so complete it here instead
+                // of orphaning the barrier. Replay keeps the old filtered
+                // shape: a recorded dismissal applies normally, a strict
+                // replay awaiting one skips the item with no command (live
+                // filtered items record no dismissal either).
+                match replay_modal_dismissals.admit_screen(&kind) {
+                    ModalScreenAdmission::Recorded(result) => {
+                        self.apply_replay_result(host, kind, result, ctx);
+                    }
+                    ModalScreenAdmission::AwaitRecorded => {
+                        self.lifecycle
+                            .finish(&kind, engine_player_command::DialogResult::Completed);
+                    }
+                    ModalScreenAdmission::Interactive => {
+                        auto_complete_kind(host, &kind);
+                        self.lifecycle
+                            .finish(&kind, engine_player_command::DialogResult::Completed);
+                        self.dismissal.retire();
+                    }
+                }
+                return;
             }
             let screen = S::begin(host, ctx, item);
             self.current = Some((kind, screen));
@@ -308,6 +395,10 @@ impl ModalScreen for DialogueModalState {
 
     fn item_kind(item: &Self::Item) -> engine_player_command::ModalKind {
         item.kind.clone()
+    }
+
+    fn is_unrenderable(item: &Self::Item) -> bool {
+        item.sentences.is_empty()
     }
 
     fn begin(_host: &mut Host, ctx: &mut ModalContext<'_>, item: Self::Item) -> Self {
@@ -434,6 +525,12 @@ impl ModalScreen for PopupScrollModalState {
         item.kind.clone()
     }
 
+    fn is_unrenderable(item: &Self::Item) -> bool {
+        // Popup items always carry placeholder text, so only an empty body
+        // (the Sherwood report built without menu resources) is unrenderable.
+        item.body.is_empty()
+    }
+
     fn begin(_host: &mut Host, ctx: &mut ModalContext<'_>, item: Self::Item) -> Self {
         let ModalContext {
             window,
@@ -519,6 +616,10 @@ pub(super) struct ActiveDebriefingItem {
     kind: engine_player_command::ModalKind,
     body: String,
     won: bool,
+    /// False when the text lookup failed or no descriptors were available:
+    /// the batch keeps the item so its occurrence auto-completes instead of
+    /// orphaning the active session instance.
+    renderable: bool,
 }
 
 impl ModalScreen for DebriefingModalState {
@@ -529,6 +630,10 @@ impl ModalScreen for DebriefingModalState {
 
     fn item_kind(item: &Self::Item) -> engine_player_command::ModalKind {
         item.kind.clone()
+    }
+
+    fn is_unrenderable(item: &Self::Item) -> bool {
+        !item.renderable
     }
 
     fn begin(_host: &mut Host, ctx: &mut ModalContext<'_>, item: Self::Item) -> Self {
@@ -734,11 +839,23 @@ pub(super) fn start_active_dialogue_batch(
         return None;
     }
     let Some(descriptors) = level_descriptors else {
+        // Keep the items as unrenderable (zero sentences) rather than
+        // dropping them: `take_ready_story_announcements` already marked
+        // each occurrence active on a client, and dropping it here would
+        // orphan that instance behind the story barrier forever. The batch
+        // driver auto-completes unrenderable items without a widget.
         tracing::warn!(
-            "DisplayDialog: level descriptors unavailable — dropping {} dialogue(s)",
+            "DisplayDialog: level descriptors unavailable — {} dialogue(s) cannot render",
             dialog_ids.len()
         );
-        return None;
+        let pending = dialog_ids
+            .into_iter()
+            .map(|dialog_id| ActiveDialogueItem {
+                kind: engine_player_command::ModalKind::Dialog { dialog_id },
+                sentences: Vec::new(),
+            })
+            .collect();
+        return Some(ModalBatch::new(pending));
     };
 
     let mut pending = VecDeque::with_capacity(dialog_ids.len());
@@ -749,9 +866,9 @@ pub(super) fn start_active_dialogue_batch(
             text_res,
             &game.global_options.text_directory,
         );
-        if sentences.is_empty() {
-            continue;
-        }
+        // Zero-sentence dialogues stay in the batch as unrenderable items
+        // (see the descriptors-unavailable branch above) so their admitted
+        // occurrence auto-completes instead of orphaning the barrier.
         let kind = engine_player_command::ModalKind::Dialog { dialog_id };
         pending.push_back(ActiveDialogueItem { kind, sentences });
     }
@@ -866,11 +983,15 @@ pub(super) fn start_active_popup_scroll_batch(
         return None;
     }
     if ctx.menu_resources.is_none() {
+        // Keep the items (without pictures) rather than dropping them: each
+        // occurrence was already marked active by announcement on a client.
+        // If resources are still unavailable when the batch ticks, the
+        // driver's resources-vanished path auto-completes them; if they
+        // return first, the placeholder body renders as before.
         tracing::warn!(
-            "DisplayPopupText: menu resources unavailable — dropping {} popup(s)",
+            "DisplayPopupText: menu resources unavailable — {} popup(s) cannot render yet",
             text_ids.len()
         );
-        return None;
     }
 
     let mut pending = VecDeque::with_capacity(text_ids.len());
@@ -908,8 +1029,7 @@ pub(super) fn start_active_popup_scroll_batch(
         let picture = ctx
             .menu_resources
             .as_mut()
-            .expect("checked above")
-            .picture_from(ctx.renderer, text_res, picture_id);
+            .and_then(|resources| resources.picture_from(ctx.renderer, text_res, picture_id));
         let narration_path = narration_clip(text_res, popup_table, text_id);
         let kind = engine_player_command::ModalKind::PopupText { text_id };
         let replay_result = None;
@@ -951,8 +1071,22 @@ pub(super) fn start_active_sherwood_report(
     profiles: &engine_profiles::ProfileManager,
 ) -> Option<ActivePopupScrollBatch> {
     let Some(resources) = ctx.menu_resources.as_ref() else {
-        tracing::warn!("DisplaySherwoodReport: menu resources unavailable — skipped");
-        return None;
+        // Keep an empty-bodied (unrenderable) item rather than skipping: the
+        // occurrence was already marked active by announcement on a client,
+        // and the batch driver auto-completes unrenderable items.
+        tracing::warn!("DisplaySherwoodReport: menu resources unavailable — report cannot render");
+        let item = PopupScrollItem {
+            kind: engine_player_command::ModalKind::SherwoodReport,
+            title: None,
+            picture: None,
+            body: String::new(),
+            body_font_name: Some("Debrief".to_string()),
+            align: TextAlign::Left,
+            universal_frame: engine.frame_counter(),
+            narration_path: None,
+            replay_result: None,
+        };
+        return Some(ModalBatch::new(VecDeque::from([item])));
     };
     let (score_info, show_production_forecast, sherwood_trading) = host
         .application_context()
@@ -1066,22 +1200,35 @@ pub(super) fn start_active_debriefing_batch(
     if ids.is_empty() {
         return None;
     }
-    let Some(descriptors) = level_descriptors else {
-        tracing::warn!(
-            "DisplayDebriefing: level descriptors or menu resources unavailable — \
-             dropping {} debriefing(s)",
-            ids.len()
-        );
-        return None;
-    };
+    // Items whose body cannot be built stay in the batch as unrenderable
+    // rather than being dropped: each occurrence was already marked active
+    // by announcement on a client, and the batch driver auto-completes
+    // unrenderable items without a widget. Menu resources are not needed to
+    // build the body; if they are still missing when the batch ticks, the
+    // driver's resources-vanished path auto-completes the item instead.
     if ctx.menu_resources.is_none() {
         tracing::warn!(
-            "DisplayDebriefing: level descriptors or menu resources unavailable — \
-             dropping {} debriefing(s)",
+            "DisplayDebriefing: menu resources unavailable — {} debriefing(s) cannot render yet",
             ids.len()
         );
-        return None;
     }
+    let Some(descriptors) = level_descriptors else {
+        tracing::warn!(
+            "DisplayDebriefing: level descriptors unavailable — \
+             {} debriefing(s) cannot render",
+            ids.len()
+        );
+        let pending = ids
+            .into_iter()
+            .map(|text_id| ActiveDebriefingItem {
+                kind: engine_player_command::ModalKind::Debriefing { text_id },
+                body: String::new(),
+                won: matches!(text_id, DebriefingTextId::Win { .. }),
+                renderable: false,
+            })
+            .collect();
+        return Some(ModalBatch::new(pending));
+    };
 
     let mut pending = VecDeque::new();
     for text_id in ids {
@@ -1098,9 +1245,16 @@ pub(super) fn start_active_debriefing_batch(
                 kind: engine_player_command::ModalKind::Debriefing { text_id },
                 body: body.to_string(),
                 won,
+                renderable: true,
             }),
             Err(error) => {
-                tracing::warn!("DisplayDebriefing({text_id:?}): text lookup failed: {error}")
+                tracing::warn!("DisplayDebriefing({text_id:?}): text lookup failed: {error}");
+                pending.push_back(ActiveDebriefingItem {
+                    kind: engine_player_command::ModalKind::Debriefing { text_id },
+                    body: String::new(),
+                    won,
+                    renderable: false,
+                });
             }
         }
     }
@@ -1922,5 +2076,130 @@ mod tests {
         queue.begin_replay_frame();
 
         queue.assert_consumed();
+    }
+
+    /// A dialogue resolving to zero sentences must stay in the batch as an
+    /// unrenderable item — dropping it here orphaned the occurrence the
+    /// client announcement had already marked active — and so must every
+    /// dialogue when no descriptors are available at all.
+    #[test]
+    fn filtered_dialogue_is_kept_as_unrenderable_batch_item() {
+        use super::{Game, ResourceManager, assets_res_descr};
+        use robin_assets::res_descr::DialogueDescriptor;
+        let descriptors = assets_res_descr::LevelDescriptors {
+            dialogues: vec![
+                DialogueDescriptor {
+                    text_table_id: 0,
+                    sound_table_id: 0,
+                    portrait_ids: Vec::new(),
+                },
+                DialogueDescriptor {
+                    text_table_id: 0,
+                    sound_table_id: 0,
+                    portrait_ids: vec![1],
+                },
+            ],
+            custom_dialogue_texts: vec![None, Some(vec!["hello".to_string()])],
+            ..Default::default()
+        };
+        let game = Game::default();
+        let mut text_res = ResourceManager::default();
+        let mut batch = super::start_active_dialogue_batch(
+            vec![0, 1],
+            &mut text_res,
+            &game,
+            &Some(descriptors),
+        )
+        .expect("filtered dialogue must keep its batch");
+        type DialogueScreen = crate::ingame_menu::DialogueModalState;
+        let item_kind = <DialogueScreen as super::ModalScreen>::item_kind;
+        assert_eq!(
+            batch.lifecycle.pending_kinds(item_kind),
+            vec![
+                ModalKind::Dialog { dialog_id: 0 },
+                ModalKind::Dialog { dialog_id: 1 }
+            ]
+        );
+        let first = batch.lifecycle.start_next(item_kind).unwrap();
+        assert!(
+            <DialogueScreen as super::ModalScreen>::is_unrenderable(&first),
+            "zero-sentence dialogue is unrenderable"
+        );
+        batch.lifecycle.finish(&first.kind, DialogResult::Completed);
+        let second = batch.lifecycle.start_next(item_kind).unwrap();
+        assert!(!<DialogueScreen as super::ModalScreen>::is_unrenderable(
+            &second
+        ));
+
+        let mut batch = super::start_active_dialogue_batch(vec![0, 1], &mut text_res, &game, &None)
+            .expect("descriptors-unavailable dialogues must keep their batch");
+        assert_eq!(batch.lifecycle.pending_kinds(item_kind).len(), 2);
+        for _ in 0..2 {
+            let item = batch.lifecycle.start_next(item_kind).unwrap();
+            assert!(
+                <DialogueScreen as super::ModalScreen>::is_unrenderable(&item),
+                "descriptors-unavailable dialogue is unrenderable"
+            );
+            batch.lifecycle.finish(&item.kind, DialogResult::Completed);
+        }
+    }
+
+    /// Resources vanishing mid-batch: the driver auto-completes the current
+    /// and pending occurrences through `auto_complete_kind` before clearing
+    /// the batch. Each occurrence proposes exactly once and retires, so no
+    /// widget-less instance stays behind the story barrier.
+    #[test]
+    fn resources_vanish_mid_batch_retires_instance() {
+        use crate::host::{Host, HostTransport};
+        use crate::multiplayer::NetChannels;
+        use robin_engine::multiplayer::NetOutbound;
+        use robin_engine::player_command::PlayerId;
+
+        let (net, incoming, outgoing, _cursor, _snapshot) = NetChannels::new();
+        net.install_session_id(robin_engine::multiplayer::MultiplayerSessionId([9; 32]))
+            .unwrap();
+        net.set_modal_player_count(2);
+        net.session_seats().publish(0b11);
+        let first = ModalKind::PopupText { text_id: 21 };
+        let second = ModalKind::Dialog { dialog_id: 5 };
+        for kind in [&first, &second] {
+            net.modal_effect_admission()
+                .admit(std::slice::from_ref(kind))
+                .unwrap();
+            let instance = net.present_modal(kind, false).unwrap();
+            assert_eq!(instance, net.current_modal_instance(kind).unwrap());
+        }
+        assert!(net.story_barrier_pending(), "both occurrences are active");
+        for _ in outgoing.try_iter() {}
+
+        let mut host = Host::scratch(640.0, 480.0);
+        host.transport = HostTransport::test_session(net, PlayerId(1));
+        for kind in [&first, &second] {
+            super::auto_complete_kind(&host, kind);
+        }
+        let net = host.transport.net().unwrap();
+        assert!(
+            !net.story_barrier_pending(),
+            "vanished batch leaves no barrier"
+        );
+        let proposals: Vec<_> = outgoing
+            .try_iter()
+            .filter_map(|message| match message {
+                NetOutbound::ModalProposal(proposal) => Some(proposal),
+                other => panic!("unexpected output {other:?}"),
+            })
+            .collect();
+        assert_eq!(proposals.len(), 2, "exactly one proposal per occurrence");
+        assert!(
+            proposals
+                .iter()
+                .all(|proposal| proposal.result == DialogResult::Completed)
+        );
+        // Repeating the retirement for the same occurrences sends nothing.
+        for kind in [&first, &second] {
+            super::auto_complete_kind(&host, kind);
+        }
+        assert!(outgoing.try_recv().is_err());
+        drop(incoming);
     }
 }

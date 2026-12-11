@@ -699,6 +699,141 @@ impl NetChannels {
         Ok(())
     }
 
+    /// Complete exactly one occurrence that will never get a widget: the
+    /// presentation builder filtered it (empty dialogue, missing debriefing
+    /// text) or the menu resources vanished mid-batch. `take_ready_story_
+    /// announcements` marks a client occurrence active before any widget
+    /// exists, so filtering alone would orphan it behind `story_barrier_
+    /// pending` forever.
+    ///
+    /// Protocol shape is unchanged: a client *proposes* `Completed` (the
+    /// host decision still governs a renderable host copy) and retires its
+    /// local projection; a host whose page was already presented *decides*
+    /// `Completed` so waiting clients close, and a host whose page was
+    /// never presented merely discards the reservation, mirroring the
+    /// existing filtered-story cleanup. Call once per occurrence, in batch
+    /// order. Already-decided instances retire without resending, and an
+    /// already-proposed client instance is not proposed twice, so a repeat
+    /// call for the same occurrence resolves the next one or `None`.
+    pub fn auto_complete_unrenderable_modal(
+        &self,
+        kind: &ModalKind,
+        is_host: bool,
+    ) -> Result<Option<ModalInstanceId>, String> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Stage {
+            Active,
+            PendingOpening,
+            PendingReservation,
+        }
+        let (instance, stage, decided, already_proposed) = {
+            let sync = self
+                .modal_sync
+                .lock()
+                .map_err(|_| "modal state lock poisoned")?;
+            let state = sync.occurrences.iter().find(|state| state.kind == *kind);
+            let resolved = match state.and_then(|state| state.active) {
+                Some(instance) => Some((instance, Stage::Active)),
+                None => sync
+                    .pending_openings
+                    .iter()
+                    .find(|progress| progress.kind == *kind)
+                    .map(|progress| (progress.instance, Stage::PendingOpening))
+                    .or_else(|| {
+                        state
+                            .and_then(|state| state.pending.front())
+                            .map(|instance| (*instance, Stage::PendingReservation))
+                    }),
+            };
+            let Some((instance, stage)) = resolved else {
+                return Ok(None);
+            };
+            let decided = sync
+                .decisions
+                .iter()
+                .any(|decision| decision.instance == instance && decision.kind == *kind);
+            let already_proposed = sync
+                .local_proposals
+                .iter()
+                .any(|proposal| proposal.instance == instance && proposal.kind == *kind);
+            (instance, stage, decided, already_proposed)
+        };
+        if is_host && stage == Stage::PendingReservation {
+            // Never presented, so no peer was ever announced this occurrence:
+            // discarding the reservation is the whole completion.
+            let mut sync = self
+                .modal_sync
+                .lock()
+                .map_err(|_| "modal state lock poisoned")?;
+            if let Some(state) = sync
+                .occurrences
+                .iter_mut()
+                .find(|state| state.kind == *kind)
+                && let Some(position) = state
+                    .pending
+                    .iter()
+                    .position(|pending| *pending == instance)
+            {
+                state.pending.remove(position);
+            }
+            return Ok(Some(instance));
+        }
+        if is_host {
+            if !decided {
+                self.decide_modal_dismiss(instance, kind.clone(), DialogResult::Completed)?;
+            }
+            match stage {
+                Stage::Active => {
+                    self.complete_modal_instance(kind, instance)?;
+                }
+                Stage::PendingOpening => {
+                    let mut sync = self
+                        .modal_sync
+                        .lock()
+                        .map_err(|_| "modal state lock poisoned")?;
+                    sync.pending_openings
+                        .retain(|progress| progress.instance != instance);
+                }
+                Stage::PendingReservation => unreachable!("handled above"),
+            }
+            return Ok(Some(instance));
+        }
+        if !decided && !already_proposed {
+            self.propose_modal_dismiss(instance, kind.clone(), DialogResult::Completed)?;
+        }
+        match stage {
+            Stage::Active => {
+                self.complete_modal_instance(kind, instance)?;
+            }
+            Stage::PendingOpening => {
+                let mut sync = self
+                    .modal_sync
+                    .lock()
+                    .map_err(|_| "modal state lock poisoned")?;
+                sync.pending_openings
+                    .retain(|progress| progress.instance != instance);
+            }
+            Stage::PendingReservation => {
+                let mut sync = self
+                    .modal_sync
+                    .lock()
+                    .map_err(|_| "modal state lock poisoned")?;
+                if let Some(state) = sync
+                    .occurrences
+                    .iter_mut()
+                    .find(|state| state.kind == *kind)
+                    && let Some(position) = state
+                        .pending
+                        .iter()
+                        .position(|pending| *pending == instance)
+                {
+                    state.pending.remove(position);
+                }
+            }
+        }
+        Ok(Some(instance))
+    }
+
     /// Bind a presentation to an admitted story occurrence. Only non-story
     /// choice screens allocate here; story identities belong to effect delivery.
     pub fn open_modal_instance(&self, kind: &ModalKind) -> Result<ModalInstanceId, String> {
@@ -1722,6 +1857,30 @@ mod tests {
         assert_eq!(future.occurrence, 3);
         host.complete_modal_instance(&story(), first).unwrap();
         assert_eq!(host.current_modal_instance(&story()).unwrap(), future);
+    }
+
+    /// An unrenderable host occurrence that was never presented completes by
+    /// discarding exactly its reservation; the next occurrence is untouched
+    /// and a repeat call with nothing left resolves `None`.
+    #[test]
+    fn auto_complete_discards_unpresented_host_reservation_once() {
+        let (host, _input, _output) = fixture();
+        host.modal_effect_admission()
+            .admit(&[story(), story()])
+            .unwrap();
+        let first = host
+            .auto_complete_unrenderable_modal(&story(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.occurrence, 1);
+        let second = host.present_modal(&story(), true).unwrap();
+        assert_eq!(second.occurrence, 2, "later batch identity is preserved");
+        host.complete_modal_instance(&story(), second).unwrap();
+        assert_eq!(
+            host.auto_complete_unrenderable_modal(&story(), true)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
