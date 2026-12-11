@@ -3,6 +3,38 @@
 //! are substituted: each peer owns real session channels, timeline and engine.
 //! The default tests need no threads, sleeps, game data or network services.
 //! The ignored authored-mission test additionally requires full game data.
+//!
+//! # Tier-0 fault/soak harness (`soak_*` tests)
+//!
+//! `Link` generalizes from a modal-only FIFO into a fault-injecting transport
+//! for the full `NetEvent`/`NetOutbound` surface while keeping the legacy
+//! modal API (`capture`/`pump`/`reconnect`, duplicate-on-deliver) byte-for-byte
+//! in behavior when faults are disabled. Fault model (seeded `fastrand`, no
+//! wall clock):
+//!
+//! - Production QUIC is reliable and ordered per stream, so faults are modeled
+//!   at the `NetEvent` layer where production recovery actually lives:
+//!   control lane (BeginSim, snapshots, transitions, coop-pause) gets delay
+//!   only — never drop/reorder — which is why BeginSim-before-snapshot (a
+//!   documented Fatal ordering) cannot occur: both ride one FIFO-clamped
+//!   lane. Modal lane gets delay + duplication (the modal session dedups by
+//!   instance; existing tests prove it). Gameplay lane (`Input`) gets delay
+//!   (= reorder, recovered by the target-frame queue / late-input rollback),
+//!   duplication and loss; loss/duplication that diverges is *loss-with-
+//!   reconnect*: the harness takes the production snapshot-reconnect path and
+//!   asserts bounded recovery. Advisory lane (statehash/latency/chat/cursor)
+//!   gets drop/dup/delay freely; hashes are also compared directly.
+//! - One pump = one capture+deliver+drain cycle. In the soak loop a pump is
+//!   a frame step; modal/reconnect/settle phases pump without stepping.
+//! - Invariants per run: `state_hash` equality at every 25-frame boundary
+//!   after deliveries settle (an unexplained mismatch with no recorded
+//!   gameplay fault in the segment is a production bug, not a modeled fault),
+//!   modal occurrences exactly once per peer, seats/selection preserved
+//!   across reconnects, no drain `Err` (Fatal/DESYNC recovery surfaces).
+//!
+//! Adding a scenario: pick a seed (or a `FaultConfig`), reuse `run_soak` —
+//! scripted commands are a pure function of frame number, faults are a pure
+//! function of the seed, so a failure reproduces from `(seed, config)` alone.
 
 use super::drain_mission_network;
 use crate::game_session::replay_init::ReplayAndRollback;
@@ -12,13 +44,13 @@ use crate::host::{Host, HostTransport};
 use crate::ingame_menu::modal_net::{ModalDismissalGate, ModalNet};
 use crate::multiplayer::NetChannels;
 use crate::rewind::RewindBuffer;
-use robin_engine::engine::{HostEffects, LevelAssets};
+use robin_engine::engine::{HostEffects, LevelAssets, SimulationFrameInput};
 use robin_engine::engine_manager::EngineManager;
 use robin_engine::multiplayer::{
-    ModalDecision, ModalInstanceId, ModalRecoveryState, MultiplayerSessionId, NetEvent, NetMsg,
-    NetOutbound,
+    INPUT_DELAY_FRAMES, ModalDecision, ModalInstanceId, ModalRecoveryState, MultiplayerSessionId,
+    NetEvent, NetMsg, NetOutbound,
 };
-use robin_engine::player_command::{DialogResult, ModalKind, PlayerId};
+use robin_engine::player_command::{DialogResult, ModalKind, PlayerCommand, PlayerId, PlayerInput};
 use std::collections::VecDeque;
 use std::sync::{Arc, mpsc};
 
@@ -186,11 +218,223 @@ impl Peer {
         effects.modals.extend_from_slice(kinds);
         self.host.apply_side_effects(effects);
     }
+
+    /// Tier-0 soak drain: like [`Peer::drain`] but returns the inputs due at
+    /// the current frame instead of asserting there are none, so the soak
+    /// loop can stage them into the engine tick exactly as the live driver
+    /// stages `drain.inputs` into its frame. Errors are returned (not
+    /// panicked) so the harness can classify Fatal vs. modeled recovery.
+    fn drain_soak(&mut self) -> Result<(Vec<PlayerInput>, bool, bool, Vec<String>), String> {
+        drain_mission_network(
+            &mut self.timeline,
+            &mut self.host,
+            &mut self.manager,
+            &mut self.assets,
+            false,
+            u64::MAX,
+        )
+        .map(|result| {
+            (
+                result.inputs,
+                result.rewrote_sim_state,
+                result.rollback.is_some(),
+                result
+                    .admission_events
+                    .iter()
+                    .map(|event| format!("{event:?}"))
+                    .collect(),
+            )
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    /// Queue one local command on the wire (`NetOutbound::Input`), the same
+    /// publication the live dispatch path performs. Recording waits for the
+    /// server echo, which `Link::capture_faulted` stamps and broadcasts.
+    fn issue_soak(&mut self, command: PlayerCommand) {
+        self.net().publish_frame(self.timeline.frame_number());
+        self.net()
+            .send_input(command)
+            .expect("local input channel open");
+    }
+
+    /// Advance one authoritative frame: journal the frame in the timeline
+    /// rewind history (so late-input rollback can reconstruct it), tick the
+    /// real engine with the drained inputs, fold host side effects, commit
+    /// history, then advance the timeline cursor. Mirrors the live driver's
+    /// begin/advance/commit ordering.
+    fn step_soak(&mut self, inputs: Vec<PlayerInput>) {
+        let frame = self.timeline.frame_number();
+        let frame_input = SimulationFrameInput::from_player_inputs(inputs);
+        self.timeline
+            .begin_history_frame(frame, &self.manager.engine);
+        let output = self
+            .manager
+            .engine
+            .advance_frame(&self.assets, frame_input.clone())
+            .expect("synthetic engine frame must advance");
+        self.host.apply_side_effects(output.events);
+        self.host.apply_side_effects(output.post_boundary_events);
+        if let Some(events) = output.post_initialize_events {
+            self.host.apply_side_effects(events);
+        }
+        self.timeline
+            .history_mut()
+            .commit(frame_input, &self.manager.engine);
+        self.timeline.advance_frame();
+    }
+}
+
+/// Delivery lane of a [`NetEvent`] for fault purposes. See the module doc
+/// for the modeling rationale per lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    /// BeginSim, snapshots, snapshot transitions, coop-pause: delay only,
+    /// FIFO-clamped per direction. QUIC's ordered reliable stream means a
+    /// BeginSim can never overtake the snapshot that precedes it, so the
+    /// documented Fatal ordering is excluded by construction here.
+    Control,
+    /// ModalProgress/Decision/Proposal: delay + duplication, FIFO-clamped.
+    Modal,
+    /// Broadcast inputs: delay (hence reorder), duplication, loss-with-
+    /// reconnect. Reorder is recovered by target-frame queuing and the
+    /// late-input rollback journal.
+    Gameplay,
+    /// StateHash, latency, chat notes, cursors: drop/dup/delay freely.
+    Advisory,
+}
+
+fn lane_of(event: &NetEvent) -> Lane {
+    match event {
+        NetEvent::Input { .. } => Lane::Gameplay,
+        NetEvent::ModalProgress(_)
+        | NetEvent::ModalDecision(_)
+        | NetEvent::ModalProposal { .. } => Lane::Modal,
+        NetEvent::PeerStateHash(_)
+        | NetEvent::Latency { .. }
+        | NetEvent::Note(_)
+        | NetEvent::TeammateCursor { .. } => Lane::Advisory,
+        NetEvent::BeginSim { .. }
+        | NetEvent::InitialSnapshot { .. }
+        | NetEvent::PrepareSnapshotTransition { .. }
+        | NetEvent::CommitSnapshotTransition { .. }
+        | NetEvent::CoopPauseDecision(_)
+        | NetEvent::CoopPauseAck { .. }
+        | NetEvent::AssignedLocalSeat(_)
+        | NetEvent::Disconnected
+        | NetEvent::Reconnected
+        | NetEvent::MissionConfig { .. }
+        | NetEvent::ContentOffer(_)
+        | NetEvent::ContentChunk(_)
+        | NetEvent::Fatal(_) => Lane::Control,
+    }
+}
+
+/// Seeded fault parameters for one soak run. Pure function of the seed (see
+/// [`soak_fault_config`]); seed 0 is the zero-fault baseline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FaultConfig {
+    control_delay_max_pumps: u32,
+    gameplay_delay_max_pumps: u32,
+    gameplay_drop_pct: f64,
+    gameplay_dup_pct: f64,
+    advisory_drop_pct: f64,
+    modal_dup_pct: f64,
+}
+
+impl FaultConfig {
+    const ZERO: Self = Self {
+        control_delay_max_pumps: 0,
+        gameplay_delay_max_pumps: 0,
+        gameplay_drop_pct: 0.0,
+        gameplay_dup_pct: 0.0,
+        advisory_drop_pct: 0.0,
+        modal_dup_pct: 0.0,
+    };
+}
+
+struct ScheduledEvent {
+    event: NetEvent,
+    deliver_at_pump: u64,
+    seq: u64,
+    duplicate: bool,
+}
+
+/// Fault-injection state: seeded RNG, pump clock, scheduled queues and the
+/// loss/duplication ledger the soak invariants attribute divergences to.
+struct FaultState {
+    config: FaultConfig,
+    rng: fastrand::Rng,
+    pump: u64,
+    seq: u64,
+    to_host: Vec<ScheduledEvent>,
+    to_client: Vec<ScheduledEvent>,
+    /// Per-direction FIFO floors for Control/Modal lanes (index by lane).
+    floor_to_host: [u64; 4],
+    floor_to_client: [u64; 4],
+    dropped_gameplay: u64,
+    duplicated_gameplay: u64,
+    dropped_advisory: u64,
+    delivered: u64,
+    /// Target frames of gameplay inputs lost or duplicated since the last
+    /// reconnect. A fault targeting frame T can only explain a hash
+    /// mismatch at boundaries after T, so boundary attribution compares
+    /// these against the last verified-equal boundary frame instead of a
+    /// wall-of-pumps segment window (a drop counted just before a boundary
+    /// manifests at the following one).
+    fault_targets: Vec<u32>,
+    /// Server-internal publications with no `NetEvent` representation
+    /// (content admission, snapshot-transition acks, host-only refusals):
+    /// counted here, delivered nowhere, exactly as production routes them
+    /// to server state instead of a peer event stream.
+    ledgered: u64,
+    /// A `ReconnectForSnapshot`/`ReconnectAllForSnapshot` publication was
+    /// captured; the soak loop performs the modeled reconnect.
+    reconnect_requested: bool,
+}
+
+impl FaultState {
+    fn new(config: FaultConfig, seed: u64) -> Self {
+        Self {
+            config,
+            rng: fastrand::Rng::with_seed(seed ^ 0x4641_554C_5454_3A30),
+            pump: 0,
+            seq: 0,
+            to_host: Vec::new(),
+            to_client: Vec::new(),
+            floor_to_host: [0; 4],
+            floor_to_client: [0; 4],
+            dropped_gameplay: 0,
+            duplicated_gameplay: 0,
+            dropped_advisory: 0,
+            delivered: 0,
+            fault_targets: Vec::new(),
+            ledgered: 0,
+            reconnect_requested: false,
+        }
+    }
+
+    fn reset_segment(&mut self) {
+        self.fault_targets.clear();
+    }
+
+    /// Whether any recorded gameplay fault can explain a mismatch at
+    /// boundary `now` given the last verified-equal boundary `verified`.
+    fn explains_mismatch(&self, verified: u32, now: u32) -> bool {
+        self.fault_targets
+            .iter()
+            .any(|&target| target >= verified && target < now)
+    }
 }
 
 /// Ordered delivery in each direction, with explicit delay, duplication and
 /// disconnection. The production recovery cache retains what was sent even if
 /// its final delivery was lost. No replacement implementation of modal consensus.
+///
+/// With faults enabled ([`Link::enable_faults`]) `capture` routes the full
+/// `NetOutbound` surface through the seeded fault queues instead; the legacy
+/// FIFO fields above stay untouched and drive the modal tests exactly as
+/// before.
 #[derive(Default)]
 struct Link {
     to_host: VecDeque<NetEvent>,
@@ -198,10 +442,15 @@ struct Link {
     recovery: ModalRecoveryState,
     decisions: Vec<ModalDecision>,
     started: bool,
+    faults: Option<FaultState>,
 }
 
 impl Link {
     fn capture(&mut self, host: &Peer, client: &Peer) {
+        if self.faults.is_some() {
+            self.capture_faulted(host, client);
+            return;
+        }
         for message in host.outgoing.try_iter() {
             let event = match message {
                 NetOutbound::ModalProgress(progress) => {
@@ -296,6 +545,364 @@ impl Link {
             });
         }
         client.drain(); // Production reconnect hook must retransmit a lost ACK.
+    }
+
+    // ── Tier-0 fault-injecting transport ──────────────────────────
+
+    fn enable_faults(&mut self, config: FaultConfig, seed: u64) {
+        assert!(self.faults.is_none(), "faults enabled twice");
+        self.faults = Some(FaultState::new(config, seed));
+    }
+
+    fn faults(&self) -> &FaultState {
+        self.faults.as_ref().expect("faults enabled")
+    }
+
+    fn faults_mut(&mut self) -> &mut FaultState {
+        self.faults.as_mut().expect("faults enabled")
+    }
+
+    /// Mirror of production `bounded_input_target_frame`
+    /// (`multiplayer/native/server_protocol.rs`): the server stamp is the
+    /// authoritative target every seat applies identically.
+    fn stamp_target(server_frame: u32, origin_frame: u32) -> u32 {
+        let ceiling = server_frame
+            .saturating_add(INPUT_DELAY_FRAMES)
+            .saturating_add(250);
+        server_frame
+            .max(origin_frame)
+            .saturating_add(INPUT_DELAY_FRAMES)
+            .min(ceiling)
+    }
+
+    /// Schedule one event in one direction. `local_loopback` marks the
+    /// host-process echo of the host's own publication (production delivers
+    /// it on an in-process channel, so no network fault applies).
+    fn schedule(&mut self, to_client: bool, local_loopback: bool, event: NetEvent) {
+        let state = self.faults_mut();
+        state.seq += 1;
+        let seq = state.seq;
+        let lane = lane_of(&event);
+        let duplicate = if local_loopback {
+            false
+        } else {
+            match lane {
+                Lane::Control => false,
+                Lane::Modal => state.rng.f64() < state.config.modal_dup_pct,
+                Lane::Gameplay => {
+                    if state.rng.f64() < state.config.gameplay_drop_pct {
+                        state.dropped_gameplay += 1;
+                        if let NetEvent::Input { target_frame, .. } = &event {
+                            state.fault_targets.push(*target_frame);
+                            if std::env::var_os("SOAK_TRACE").is_some() {
+                                eprintln!(
+                                    "soak FAULT DROP to_client={to_client} target={target_frame} event={event:?}"
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    state.rng.f64() < state.config.gameplay_dup_pct
+                }
+                Lane::Advisory => {
+                    if state.rng.f64() < state.config.advisory_drop_pct {
+                        state.dropped_advisory += 1;
+                        return;
+                    }
+                    state.rng.f64() < 0.1
+                }
+            }
+        };
+        if lane == Lane::Gameplay && duplicate {
+            state.duplicated_gameplay += 1;
+            if let NetEvent::Input { target_frame, .. } = &event {
+                state.fault_targets.push(*target_frame);
+                if std::env::var_os("SOAK_TRACE").is_some() {
+                    eprintln!(
+                        "soak FAULT DUP to_client={to_client} target={target_frame} event={event:?}"
+                    );
+                }
+            }
+        }
+        let delay = if local_loopback {
+            0
+        } else {
+            match lane {
+                Lane::Control | Lane::Modal => {
+                    state.rng.u32(0..=state.config.control_delay_max_pumps)
+                }
+                Lane::Gameplay | Lane::Advisory => {
+                    state.rng.u32(0..=state.config.gameplay_delay_max_pumps)
+                }
+            }
+        };
+        let mut deliver_at = state.pump + u64::from(delay);
+        if matches!(lane, Lane::Control | Lane::Modal) {
+            let floors = if to_client {
+                &mut state.floor_to_client
+            } else {
+                &mut state.floor_to_host
+            };
+            let slot = &mut floors[lane as usize];
+            deliver_at = deliver_at.max(*slot);
+            *slot = deliver_at;
+        }
+        let scheduled = ScheduledEvent {
+            event,
+            deliver_at_pump: deliver_at,
+            seq,
+            duplicate,
+        };
+        if to_client {
+            state.to_client.push(scheduled);
+        } else {
+            state.to_host.push(scheduled);
+        }
+    }
+
+    /// Deliver every event whose pump has come due, in (due pump, capture
+    /// order). Duplication sends the extra copy first, as the legacy modal
+    /// path does. Returns how many events were delivered.
+    fn deliver_due(&mut self, host: &Peer, client: &Peer) -> usize {
+        let mut delivered = 0usize;
+        for to_client in [false, true] {
+            let state = self.faults_mut();
+            let queue = if to_client {
+                &mut state.to_client
+            } else {
+                &mut state.to_host
+            };
+            let pump = state.pump;
+            let mut due: Vec<ScheduledEvent> = Vec::new();
+            let mut pending: Vec<ScheduledEvent> = Vec::with_capacity(queue.len());
+            for item in queue.drain(..) {
+                if item.deliver_at_pump <= pump {
+                    due.push(item);
+                } else {
+                    pending.push(item);
+                }
+            }
+            *queue = pending;
+            due.sort_by_key(|item| (item.deliver_at_pump, item.seq));
+            let peer = if to_client { client } else { host };
+            for item in due {
+                if item.duplicate {
+                    peer.incoming.send(item.event.clone()).unwrap();
+                }
+                peer.incoming.send(item.event).unwrap();
+                delivered += 1;
+            }
+        }
+        self.faults_mut().delivered += delivered as u64;
+        delivered
+    }
+
+    fn fault_queues_empty(&self) -> bool {
+        let state = self.faults();
+        state.to_host.is_empty() && state.to_client.is_empty()
+    }
+
+    /// Connection drop: everything in flight dies with the old connection.
+    fn clear_scheduled(&mut self) {
+        let state = self.faults_mut();
+        state.to_host.clear();
+        state.to_client.clear();
+    }
+
+    /// Full-surface capture for the faulted transport. Each outbound maps
+    /// to the `NetEvent` production's server/client dispatch would deliver
+    /// (see module doc); publications production refuses or keeps in server
+    /// state are ledgered, never fabricated into a peer event.
+    fn capture_faulted(&mut self, host: &Peer, client: &Peer) {
+        self.faults_mut().pump += 1;
+        let server_frame = host.timeline.frame_number();
+        let client_seat = client.host.transport.local_seat();
+        for message in host.outgoing.try_iter() {
+            match message {
+                NetOutbound::Input {
+                    origin_frame,
+                    command,
+                } => {
+                    let target = Self::stamp_target(server_frame, origin_frame);
+                    let input = PlayerInput::new(PlayerId::HOST, command);
+                    let event = NetEvent::Input {
+                        server_frame,
+                        origin_frame,
+                        target_frame: target,
+                        input,
+                    };
+                    self.schedule(false, true, event.clone());
+                    self.schedule(true, false, event);
+                }
+                NetOutbound::StateHash(report) => {
+                    self.schedule(true, false, NetEvent::PeerStateHash(report));
+                }
+                NetOutbound::InitialSnapshot {
+                    frame,
+                    engine_bytes,
+                } => {
+                    self.schedule(
+                        true,
+                        false,
+                        NetEvent::InitialSnapshot {
+                            frame,
+                            engine_bytes,
+                        },
+                    );
+                }
+                NetOutbound::ReadyToSim { frame } => {
+                    let begin = NetEvent::BeginSim {
+                        frame,
+                        start_epoch_ms: 0,
+                    };
+                    self.schedule(false, false, begin.clone());
+                    self.schedule(true, false, begin);
+                }
+                NetOutbound::ModalProgress(progress) => {
+                    self.recovery.observe_progress(progress.clone());
+                    self.schedule(true, false, NetEvent::ModalProgress(progress));
+                }
+                NetOutbound::ModalDecision(decision) => {
+                    assert!(
+                        !self
+                            .decisions
+                            .iter()
+                            .any(|old| old.instance == decision.instance
+                                && old.kind == decision.kind),
+                        "host published the same completion twice"
+                    );
+                    self.recovery.observe_decision(decision.clone());
+                    self.decisions.push(decision.clone());
+                    self.schedule(true, false, NetEvent::ModalDecision(decision));
+                }
+                NetOutbound::CoopPauseDecision(decision) => {
+                    self.schedule(true, false, NetEvent::CoopPauseDecision(decision));
+                }
+                NetOutbound::CoopPauseAck(ack) => {
+                    self.schedule(
+                        false,
+                        true,
+                        NetEvent::CoopPauseAck {
+                            seat: PlayerId::HOST,
+                            ack,
+                        },
+                    );
+                }
+                NetOutbound::BeginSnapshotTransition { id, payload } => {
+                    self.schedule(
+                        true,
+                        false,
+                        NetEvent::PrepareSnapshotTransition { id, payload },
+                    );
+                }
+                NetOutbound::ReconnectAllForSnapshot { .. } => {
+                    self.faults_mut().reconnect_requested = true;
+                }
+                NetOutbound::ReconnectForSnapshot { player_id, .. } => {
+                    if player_id == client_seat {
+                        self.faults_mut().reconnect_requested = true;
+                    } else {
+                        self.faults_mut().ledgered += 1;
+                    }
+                }
+                NetOutbound::Latency { to, nonce, reply } if to == client_seat => {
+                    self.schedule(
+                        true,
+                        false,
+                        NetEvent::Latency {
+                            from: PlayerId::HOST,
+                            nonce,
+                            reply,
+                        },
+                    );
+                }
+                NetOutbound::Chat { text } => {
+                    self.schedule(true, false, NetEvent::Note(format!("Desktop: {text}")));
+                }
+                NetOutbound::Cursor { seat, state } => {
+                    self.schedule(true, false, NetEvent::TeammateCursor { seat, state });
+                }
+                // Host-only refusals and server-internal state (see ledger
+                // doc on FaultState): ModalProposal/StateHash-adjacent
+                // client traffic authored by the host, content admission
+                // and transition acks the server owns.
+                _ => {
+                    self.faults_mut().ledgered += 1;
+                }
+            }
+        }
+        for message in client.outgoing.try_iter() {
+            match message {
+                NetOutbound::Input {
+                    origin_frame,
+                    command,
+                } => {
+                    let target = Self::stamp_target(server_frame, origin_frame);
+                    let input = PlayerInput::new(client_seat, command);
+                    let event = NetEvent::Input {
+                        server_frame,
+                        origin_frame,
+                        target_frame: target,
+                        input,
+                    };
+                    self.schedule(false, false, event.clone());
+                    self.schedule(true, false, event);
+                }
+                NetOutbound::ReadyToSim { frame } => {
+                    assert_eq!(frame, host.timeline.frame_number());
+                    let begin = NetEvent::BeginSim {
+                        frame,
+                        start_epoch_ms: 0,
+                    };
+                    self.schedule(false, false, begin.clone());
+                    self.schedule(true, false, begin);
+                }
+                NetOutbound::ModalProposal(proposal) => {
+                    self.schedule(
+                        false,
+                        false,
+                        NetEvent::ModalProposal {
+                            from: client_seat,
+                            proposal,
+                        },
+                    );
+                }
+                NetOutbound::CoopPauseAck(ack) => {
+                    self.schedule(
+                        false,
+                        false,
+                        NetEvent::CoopPauseAck {
+                            seat: client_seat,
+                            ack,
+                        },
+                    );
+                }
+                NetOutbound::ReconnectForSnapshot { .. }
+                | NetOutbound::ReconnectAllForSnapshot { .. } => {
+                    self.faults_mut().reconnect_requested = true;
+                }
+                NetOutbound::Latency { to, nonce, reply } if to == PlayerId::HOST => {
+                    self.schedule(
+                        false,
+                        false,
+                        NetEvent::Latency {
+                            from: client_seat,
+                            nonce,
+                            reply,
+                        },
+                    );
+                }
+                NetOutbound::Chat { text } => {
+                    self.schedule(false, false, NetEvent::Note(format!("Laptop: {text}")));
+                }
+                NetOutbound::Cursor { seat, state } => {
+                    self.schedule(false, false, NetEvent::TeammateCursor { seat, state });
+                }
+                _ => {
+                    self.faults_mut().ledgered += 1;
+                }
+            }
+        }
     }
 }
 
@@ -1312,4 +1919,736 @@ fn stock_five_player_navigation_tick_cost() {
             "{mission_name}: wall p99={wall_p99_ms:.3} ms p99.9={wall_p99_9_ms:.3} ms exceeds 20.0 ms budget"
         );
     }
+}
+
+// ── Tier-0 soak driver ────────────────────────────────────────────
+//
+// A scripted two-peer session on the synthetic scriptless level (two real
+// PCs added to the host engine before the snapshot the client adopts).
+// Commands are a pure function of frame number; faults are a pure function
+// of the seed. Wall-clock pacing is the only substituted piece: frames step
+// when the harness says so, while admission/clock pauses still gate the
+// *modal* and *reconnect* phases exactly as production gates simulation.
+
+/// Soak sessions start at frame 0 so both peers' rewind journals seed from
+/// the frame-0 checkpoint (see `soak_pair`).
+const SOAK_START_FRAME: u32 = 0;
+
+fn soak_fault_config(seed: u64) -> FaultConfig {
+    if seed == 0 {
+        return FaultConfig::ZERO;
+    }
+    let mut rng =
+        fastrand::Rng::with_seed(0x534F_414B_434F_4E46 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let pick = |rng: &mut fastrand::Rng, values: &[f64]| values[rng.usize(0..values.len())];
+    FaultConfig {
+        control_delay_max_pumps: rng.u32(0..=5),
+        gameplay_delay_max_pumps: rng.u32(2..=8),
+        gameplay_drop_pct: pick(&mut rng, &[0.0, 0.02, 0.05]),
+        gameplay_dup_pct: pick(&mut rng, &[0.0, 0.02, 0.05]),
+        advisory_drop_pct: pick(&mut rng, &[0.0, 0.1, 0.25]),
+        modal_dup_pct: 0.25,
+    }
+}
+
+/// Pair two engines that both carry one real PC (host seat's and client
+/// seat's), using the legacy link for the snapshot/BeginSim handshake, then
+/// hand over to faulted delivery. Returns each seat's PC id.
+fn soak_pair() -> (
+    Peer,
+    Peer,
+    Link,
+    robin_engine::element::EntityId,
+    robin_engine::element::EntityId,
+) {
+    use robin_engine::element::Posture;
+    // Soak sessions start at frame 0, not RESTORED_FRAME: the timeline
+    // journal only records frames once a checkpoint exists, and the first
+    // sparse checkpoint lands at frame 0 (every 250 thereafter). Starting
+    // at 133 would leave the host journal empty until frame 250, so every
+    // host late-input splice would fail into a resync — a fixture artifact,
+    // not production behavior (production hosts journal from mission
+    // frame 0). The client journal is seeded by snapshot adoption either
+    // way.
+    let mut host = Peer::new_at(PlayerId::HOST, SOAK_START_FRAME);
+    let mut client = Peer::new_at(PlayerId(1), SOAK_START_FRAME);
+    let host_pc = crate::host::test_support::add_pc_with_status(
+        &mut host.manager.engine,
+        100.0,
+        100.0,
+        Posture::Upright,
+        true,
+        100,
+    );
+    let client_pc = crate::host::test_support::add_pc_with_status(
+        &mut host.manager.engine,
+        200.0,
+        100.0,
+        Posture::Upright,
+        true,
+        100,
+    );
+    // The synthetic PCs carry profile_index 0; give both peers' assets the
+    // matching character profile so engine titbit sync can resolve them.
+    for peer in [&mut host, &mut client] {
+        let assets = Arc::make_mut(&mut peer.assets);
+        Arc::make_mut(&mut assets.profile_manager)
+            .characters
+            .push(Default::default());
+    }
+    let mut link = Link::default();
+    client
+        .incoming
+        .send(NetEvent::InitialSnapshot {
+            frame: SOAK_START_FRAME,
+            engine_bytes: host.manager.engine.encode_native_snapshot(),
+        })
+        .unwrap();
+    for _ in 0..20 {
+        assert!(host.drain());
+        assert_eq!(host.timeline.frame_number(), SOAK_START_FRAME);
+        assert_eq!(client.timeline.frame_number(), 0);
+    }
+    for _ in 0..4 {
+        link.pump(&mut host, &mut client, false);
+    }
+    assert!(!host.drain());
+    assert_eq!(client.timeline.frame_number(), SOAK_START_FRAME);
+    assert_eq!(
+        robin_engine::replay::state_hash(&host.manager.engine),
+        robin_engine::replay::state_hash(&client.manager.engine)
+    );
+    host.publish_simulation_seats(0b11);
+    (host, client, link, host_pc, client_pc)
+}
+
+/// The scripted command rotation: a pure function of frame number (issue
+/// cadence 10 frames, alternating seats offset by 5), covering selection,
+/// stopping, posture, quick groups and the alt-lock toggle the live input
+/// path emits. A live-driver `GroupMove` is intentionally absent: the
+/// synthetic scriptless level has no sector topology, and movement
+/// construction panics by fixture invariant (`group_move_source_sector` in
+/// `engine/movement.rs`) on any PC placed here — identically on both peers,
+/// so it can neither run nor diverge in Tier-0. Move-order construction is
+/// covered by the authored-level bench/live drivers instead.
+fn soak_command(
+    _peer_engine: &robin_engine::engine::Engine,
+    pc: robin_engine::element::EntityId,
+    issue_frame: u32,
+) -> PlayerCommand {
+    match (issue_frame / 10) % 7 {
+        0 => PlayerCommand::SelectPc {
+            pc_id: pc,
+            append: false,
+        },
+        1 => PlayerCommand::StopPc { pc_id: pc },
+        2 => PlayerCommand::CrouchDown,
+        3 => PlayerCommand::StandUp,
+        4 => PlayerCommand::AssignQuickGroup {
+            index: ((issue_frame / 10) % 4) as u8,
+        },
+        5 => PlayerCommand::RecallQuickGroup {
+            index: ((issue_frame / 10) % 4) as u8,
+        },
+        _ => PlayerCommand::SetLockAlt((issue_frame / 70) % 2 == 0),
+    }
+}
+
+#[derive(Default, Debug)]
+struct SoakReport {
+    frames_run: u32,
+    recoveries: u32,
+    injected_disconnects: u32,
+    dropped_gameplay: u64,
+    duplicated_gameplay: u64,
+    dropped_advisory: u64,
+    delivered: u64,
+}
+
+/// One faulted pump cycle without stepping: capture, deliver due, drain both
+/// peers and accumulate due inputs into the held staging (the live driver's
+/// frame staging does the same across drains within one frame).
+fn soak_pump(
+    host: &mut Peer,
+    client: &mut Peer,
+    link: &mut Link,
+    held_host: &mut Vec<PlayerInput>,
+    held_client: &mut Vec<PlayerInput>,
+    seed: u64,
+    phase: &str,
+) {
+    link.capture_faulted(host, client);
+    link.deliver_due(host, client);
+    let trace = std::env::var_os("SOAK_TRACE").is_some();
+    match host.drain_soak() {
+        Ok((inputs, rewrote, rollback, admissions)) => {
+            if trace && (rewrote || rollback || !admissions.is_empty()) {
+                eprintln!(
+                    "soak seed {seed} HOST REWRITE frame={} rewrote={rewrote} rollback={rollback} admissions={admissions:?} inputs={inputs:?}",
+                    host.timeline.frame_number()
+                );
+            }
+            held_host.extend(inputs);
+        }
+        Err(error) => panic!("soak seed {seed} {phase}: host drain failed (Fatal class): {error}"),
+    }
+    match client.drain_soak() {
+        Ok((inputs, rewrote, rollback, admissions)) => {
+            if trace && (rewrote || rollback || !admissions.is_empty()) {
+                eprintln!(
+                    "soak seed {seed} CLIENT REWRITE frame={} rewrote={rewrote} rollback={rollback} admissions={admissions:?} inputs={inputs:?}",
+                    client.timeline.frame_number()
+                );
+            }
+            held_client.extend(inputs);
+        }
+        Err(error) => {
+            panic!("soak seed {seed} {phase}: client drain failed (Fatal class): {error}")
+        }
+    }
+}
+
+/// Pump (without stepping) until both scheduled queues flush. Bounded; the
+/// delivery horizon is max-delay pumps, so exceeding it means wedged faults.
+fn soak_settle(
+    host: &mut Peer,
+    client: &mut Peer,
+    link: &mut Link,
+    held_host: &mut Vec<PlayerInput>,
+    held_client: &mut Vec<PlayerInput>,
+    seed: u64,
+) {
+    for _ in 0..64 {
+        soak_pump(host, client, link, held_host, held_client, seed, "settle");
+        if link.fault_queues_empty() {
+            return;
+        }
+    }
+    panic!("soak seed {seed}: scheduled queues never settled");
+}
+
+fn soak_hashes_equal(host: &Peer, client: &Peer) -> bool {
+    robin_engine::replay::state_hash(&host.manager.engine)
+        == robin_engine::replay::state_hash(&client.manager.engine)
+}
+
+/// Modeled disconnect/reconnect through the production path: in-flight
+/// traffic dies with the connection, the client takes Disconnected, adopts a
+/// fresh host snapshot at the host's current frame, republishes ReadyToSim,
+/// and the synthesized BeginSim releases it. Recovery is asserted bounded
+/// (64 pumps), seats unchanged, and per-seat selection equal to the host's
+/// authoritative selection at the drop.
+fn soak_reconnect(
+    host: &mut Peer,
+    client: &mut Peer,
+    link: &mut Link,
+    held_host: &mut Vec<PlayerInput>,
+    held_client: &mut Vec<PlayerInput>,
+    seed: u64,
+) {
+    if std::env::var_os("SOAK_TRACE").is_some() {
+        eprintln!(
+            "soak seed {seed} RECONNECT at frame {}",
+            host.timeline.frame_number()
+        );
+    }
+    let host_selection: Vec<_> = host.manager.engine.hero_selection(PlayerId::HOST).to_vec();
+    let client_selection: Vec<_> = host.manager.engine.hero_selection(PlayerId(1)).to_vec();
+    link.capture_faulted(host, client);
+    link.clear_scheduled();
+    held_host.clear();
+    held_client.clear();
+    // The resync generation abandons every predicted future input on both
+    // sides (production: the client's Disconnected clears its queue and the
+    // host's resync abandons prediction likewise). Inputs already delivered
+    // but not yet due are lost with the old connection, symmetrically.
+    host.timeline.network_mut().discard_pending_inputs();
+    client.incoming.send(NetEvent::Disconnected).unwrap();
+    let _ = client.drain_soak().expect("disconnect drain must succeed");
+    client.incoming.send(NetEvent::Reconnected).unwrap();
+    let _ = client.drain_soak().expect("reconnect drain must succeed");
+    let frame = host.timeline.frame_number();
+    client
+        .incoming
+        .send(NetEvent::InitialSnapshot {
+            frame,
+            engine_bytes: host.manager.engine.encode_native_snapshot(),
+        })
+        .unwrap();
+    let _ = client.drain_soak().expect("snapshot adoption must succeed");
+    // Production recovery retransmits retained modal progress/decisions so a
+    // lost ACK/decision survives the drop (legacy reconnect path does this).
+    for message in link.recovery.messages() {
+        let event = match message {
+            NetMsg::ModalProgress(progress) => NetEvent::ModalProgress(progress),
+            NetMsg::ModalDecision(decision) => NetEvent::ModalDecision(decision),
+            other => panic!("unexpected recovery message {other:?}"),
+        };
+        link.schedule(true, true, event);
+    }
+    use crate::game_session::runtime::MultiplayerAdmission;
+    let mut recovered = false;
+    for _ in 0..64 {
+        soak_pump(
+            host,
+            client,
+            link,
+            held_host,
+            held_client,
+            seed,
+            "reconnect",
+        );
+        if client.timeline.multiplayer().admission() == MultiplayerAdmission::Running
+            && client.timeline.frame_number() == host.timeline.frame_number()
+        {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "soak seed {seed}: client did not recover within 64 pumps"
+    );
+    held_host.clear();
+    held_client.clear();
+    assert_eq!(host.host.transport.local_seat(), PlayerId::HOST);
+    assert_eq!(client.host.transport.local_seat(), PlayerId(1));
+    assert_eq!(host.net().session_seats().mask(), 0b11);
+    assert_eq!(
+        host.manager.engine.hero_selection(PlayerId::HOST),
+        host_selection.as_slice()
+    );
+    assert_eq!(
+        client.manager.engine.hero_selection(PlayerId::HOST),
+        host_selection.as_slice(),
+        "soak seed {seed}: host-seat selection preserved across reconnect"
+    );
+    assert_eq!(
+        client.manager.engine.hero_selection(PlayerId(1)),
+        client_selection.as_slice(),
+        "soak seed {seed}: client-seat selection preserved across reconnect"
+    );
+    assert!(
+        soak_hashes_equal(host, client),
+        "soak seed {seed}: hashes must agree immediately after snapshot recovery"
+    );
+}
+
+/// Drive one host-emitted modal to completion under faults without stepping
+/// either engine (production pauses simulation at the story barrier).
+fn soak_modal_phase(
+    host: &mut Peer,
+    client: &mut Peer,
+    link: &mut Link,
+    held_host: &mut Vec<PlayerInput>,
+    held_client: &mut Vec<PlayerInput>,
+    seed: u64,
+) {
+    let kind = ModalKind::PopupText { text_id: 17 };
+    let before = host.completed.len();
+    host.emit(std::slice::from_ref(&kind));
+    for _ in 0..400 {
+        soak_pump(host, client, link, held_host, held_client, seed, "modal");
+        host.draw();
+        client.draw();
+        if host.visible.is_some() && !host.gate.is_pending() {
+            host.click();
+        }
+        if client.visible.is_some() && !client.gate.is_pending() {
+            client.click();
+        }
+        if host.completed.len() > before && client.completed.len() > before {
+            break;
+        }
+    }
+    assert_eq!(
+        host.completed.len(),
+        before + 1,
+        "soak seed {seed}: host modal stuck"
+    );
+    assert_eq!(
+        client.completed.len(),
+        before + 1,
+        "soak seed {seed}: client modal stuck"
+    );
+    assert_eq!(
+        host.opened, client.opened,
+        "soak seed {seed}: modal occurrences diverge"
+    );
+    assert_eq!(host.opened, host.completed);
+    assert_eq!(client.opened, client.completed);
+}
+
+fn run_soak(
+    seed: u64,
+    frames: u32,
+    config: FaultConfig,
+    inject_modal: bool,
+    inject_disconnect: bool,
+) -> SoakReport {
+    use crate::game_session::runtime::MultiplayerAdmission;
+    let (mut host, mut client, mut link, host_pc, client_pc) = soak_pair();
+    link.enable_faults(config, seed);
+    let mut report = SoakReport::default();
+    let mut script_rng = fastrand::Rng::with_seed(seed ^ 0xBEEF_0000_0000_0001);
+    let modal_frame = SOAK_START_FRAME + 150 + script_rng.u32(0..200);
+    let disconnect_frame = SOAK_START_FRAME + 100 + script_rng.u32(0..200);
+    let mut held_host: Vec<PlayerInput> = Vec::new();
+    let mut held_client: Vec<PlayerInput> = Vec::new();
+    let mut modal_done = !inject_modal;
+    let mut disconnect_done = !inject_disconnect;
+    // Last boundary at which hash equality was verified. Gameplay faults
+    // recorded since the last reconnect explain a mismatch at `now` only
+    // when their target lies in [verified_frame, now).
+    let mut verified_frame = SOAK_START_FRAME;
+    let mut trace_equal = true;
+    let mut iterations = 0u32;
+    while report.frames_run < frames {
+        iterations += 1;
+        assert!(
+            iterations <= frames + 4096,
+            "soak seed {seed}: exceeded iteration budget at {} frames",
+            report.frames_run
+        );
+        let frame = host.timeline.frame_number();
+        assert_eq!(
+            client.timeline.frame_number(),
+            frame,
+            "soak seed {seed}: cursors drifted"
+        );
+        if !modal_done && frame >= modal_frame {
+            soak_modal_phase(
+                &mut host,
+                &mut client,
+                &mut link,
+                &mut held_host,
+                &mut held_client,
+                seed,
+            );
+            modal_done = true;
+        }
+        if !disconnect_done && frame >= disconnect_frame {
+            soak_reconnect(
+                &mut host,
+                &mut client,
+                &mut link,
+                &mut held_host,
+                &mut held_client,
+                seed,
+            );
+            report.injected_disconnects += 1;
+            report.recoveries += 1;
+            disconnect_done = true;
+            link.faults_mut().reset_segment();
+        }
+        // Admission/story pause gate: pump without stepping (clock pacing is
+        // substituted by stepping when unpaused; story/admission are not).
+        if host.timeline.multiplayer().admission() != MultiplayerAdmission::Running
+            || client.timeline.multiplayer().admission() != MultiplayerAdmission::Running
+            || host.net().story_barrier_pending()
+            || client.net().story_barrier_pending()
+        {
+            if iterations % 256 == 0 {
+                eprintln!(
+                    "soak seed {seed} paused iter={iterations} frame={frame} host_adm={:?} client_adm={:?} host_story={} client_story={} reconnect_req={} queues_empty={} visible={:?}/{:?}",
+                    host.timeline.multiplayer().admission(),
+                    client.timeline.multiplayer().admission(),
+                    host.net().story_barrier_pending(),
+                    client.net().story_barrier_pending(),
+                    link.faults().reconnect_requested,
+                    link.fault_queues_empty(),
+                    host.visible,
+                    client.visible,
+                );
+            }
+            soak_pump(
+                &mut host,
+                &mut client,
+                &mut link,
+                &mut held_host,
+                &mut held_client,
+                seed,
+                "paused",
+            );
+            if link.faults().reconnect_requested {
+                link.faults_mut().reconnect_requested = false;
+                soak_reconnect(
+                    &mut host,
+                    &mut client,
+                    &mut link,
+                    &mut held_host,
+                    &mut held_client,
+                    seed,
+                );
+                report.recoveries += 1;
+                link.faults_mut().reset_segment();
+                continue;
+            }
+            if host.visible.is_some() && !host.gate.is_pending() {
+                host.click();
+            }
+            if client.visible.is_some() && !client.gate.is_pending() {
+                client.click();
+            }
+            continue;
+        }
+        if frame % 10 == 0 {
+            let command = soak_command(&host.manager.engine, host_pc, frame);
+            host.issue_soak(command);
+        }
+        if frame % 10 == 5 {
+            let command = soak_command(&client.manager.engine, client_pc, frame);
+            client.issue_soak(command);
+        }
+        if frame % 25 == 0 {
+            let hash = robin_engine::replay::state_hash(&host.manager.engine);
+            host.net().send_state_hash(frame, hash, frame, 0).unwrap();
+            let client_hash = robin_engine::replay::state_hash(&client.manager.engine);
+            client
+                .timeline
+                .network_mut()
+                .remember_local_hash(frame, client_hash);
+        }
+        soak_pump(
+            &mut host,
+            &mut client,
+            &mut link,
+            &mut held_host,
+            &mut held_client,
+            seed,
+            "step",
+        );
+        if link.faults().reconnect_requested {
+            link.faults_mut().reconnect_requested = false;
+            soak_reconnect(
+                &mut host,
+                &mut client,
+                &mut link,
+                &mut held_host,
+                &mut held_client,
+                seed,
+            );
+            report.recoveries += 1;
+            link.faults_mut().reset_segment();
+            continue;
+        }
+        // A drain can move admission out of Running mid-iteration (host
+        // resync from a below-horizon late input, story barrier). Production
+        // pauses before the next tick; stepping here would strand the
+        // resync: its BeginSim names the pre-step frame and a stepped
+        // cursor makes that BeginSim stale. Pump through the paused branch
+        // instead, with held inputs retained.
+        if host.timeline.multiplayer().admission() != MultiplayerAdmission::Running
+            || client.timeline.multiplayer().admission() != MultiplayerAdmission::Running
+            || host.net().story_barrier_pending()
+            || client.net().story_barrier_pending()
+        {
+            continue;
+        }
+        for held in [&mut held_host, &mut held_client] {
+            held.sort_by_key(|input| input.player_id.0);
+        }
+        let host_inputs = std::mem::take(&mut held_host);
+        let client_inputs = std::mem::take(&mut held_client);
+        let trace = std::env::var_os("SOAK_TRACE").is_some();
+        if trace {
+            eprintln!(
+                "soak seed {seed} step frame={frame} host_in={host_inputs:?} client_in={client_inputs:?}"
+            );
+        }
+        host.step_soak(host_inputs);
+        client.step_soak(client_inputs);
+        if trace {
+            let equal = soak_hashes_equal(&host, &client);
+            if equal != trace_equal {
+                trace_equal = equal;
+                eprintln!(
+                    "soak seed {seed} HASH {} after frame {frame}: host={:016x} client={:016x}",
+                    if equal { "RECONVERGED" } else { "DIVERGED" },
+                    robin_engine::replay::state_hash(&host.manager.engine),
+                    robin_engine::replay::state_hash(&client.manager.engine)
+                );
+            }
+        }
+        report.frames_run += 1;
+        let now = host.timeline.frame_number();
+        if now % 25 == 0 {
+            soak_settle(
+                &mut host,
+                &mut client,
+                &mut link,
+                &mut held_host,
+                &mut held_client,
+                seed,
+            );
+            // A settle drain can itself request the production resync (host
+            // below-horizon late input). That recovery runs before the
+            // boundary comparison, exactly as a live session resyncs before
+            // its next hash boundary.
+            if link.faults().reconnect_requested {
+                link.faults_mut().reconnect_requested = false;
+                soak_reconnect(
+                    &mut host,
+                    &mut client,
+                    &mut link,
+                    &mut held_host,
+                    &mut held_client,
+                    seed,
+                );
+                report.recoveries += 1;
+                link.faults_mut().reset_segment();
+            }
+            // Consume due hash comparisons: a present local hash must match.
+            let current = client.timeline.current_frame();
+            for (compared_frame, remote, local) in
+                client.timeline.network_mut().take_due_comparisons(current)
+            {
+                if let Some(local) = local {
+                    assert_eq!(
+                        local, remote,
+                        "soak seed {seed}: StateHash lane mismatch at frame {compared_frame}"
+                    );
+                }
+            }
+            if !soak_hashes_equal(&host, &client) {
+                assert!(
+                    link.faults().explains_mismatch(verified_frame, now),
+                    "soak seed {seed}: unexplained DESYNC at frame {now} (verified at {verified_frame}); recorded fault targets {:?}",
+                    link.faults().fault_targets
+                );
+                soak_reconnect(
+                    &mut host,
+                    &mut client,
+                    &mut link,
+                    &mut held_host,
+                    &mut held_client,
+                    seed,
+                );
+                report.recoveries += 1;
+                link.faults_mut().reset_segment();
+            }
+            verified_frame = now;
+            assert!(
+                soak_hashes_equal(&host, &client),
+                "soak seed {seed}: hashes diverge at settled boundary frame {now}"
+            );
+        }
+    }
+    if inject_modal {
+        assert!(modal_done, "soak seed {seed}: modal phase never ran");
+        assert_eq!(host.opened.len(), 1);
+        assert_eq!(host.opened, client.opened);
+    }
+    if inject_disconnect {
+        assert!(
+            disconnect_done,
+            "soak seed {seed}: disconnect never injected"
+        );
+    }
+    assert_eq!(host.net().session_seats().mask(), 0b11);
+    assert_eq!(
+        host.manager.engine.hero_selection(PlayerId(1)),
+        client.manager.engine.hero_selection(PlayerId(1))
+    );
+    let state = link.faults();
+    report.dropped_gameplay = state.dropped_gameplay;
+    report.duplicated_gameplay = state.duplicated_gameplay;
+    report.dropped_advisory = state.dropped_advisory;
+    report.delivered = state.delivered;
+    report
+}
+
+#[test]
+fn soak_zero_fault_baseline_completes_with_equality() {
+    let started = std::time::Instant::now();
+    let report = run_soak(0, 600, FaultConfig::ZERO, true, false);
+    eprintln!("soak baseline: {:?} {:?}", started.elapsed(), report);
+    assert_eq!(report.frames_run, 600);
+    assert_eq!(report.dropped_gameplay, 0);
+    assert_eq!(report.duplicated_gameplay, 0);
+    assert_eq!(report.recoveries, 0);
+}
+
+#[test]
+fn soak_disconnect_reconnect_preserves_seats_and_selection() {
+    let config = FaultConfig {
+        control_delay_max_pumps: 3,
+        gameplay_delay_max_pumps: 2,
+        gameplay_drop_pct: 0.0,
+        gameplay_dup_pct: 0.0,
+        advisory_drop_pct: 0.1,
+        modal_dup_pct: 0.25,
+    };
+    let report = run_soak(42, 400, config, false, true);
+    assert_eq!(report.injected_disconnects, 1);
+    assert!(
+        report.recoveries >= 1,
+        "disconnect must recover: {report:?}"
+    );
+}
+
+#[test]
+fn soak_fault_matrix_seeds_0_to_19() {
+    for seed in 0..20u64 {
+        let started = std::time::Instant::now();
+        let config = soak_fault_config(seed);
+        eprintln!("soak seed {seed}: config={config:?}");
+        let report = run_soak(seed, 600, config, true, true);
+        eprintln!(
+            "soak seed {seed}: {:?} config={config:?} dropped={} dup={} adv_dropped={} recoveries={}",
+            started.elapsed(),
+            report.dropped_gameplay,
+            report.duplicated_gameplay,
+            report.dropped_advisory,
+            report.recoveries
+        );
+        assert_eq!(report.frames_run, 600, "soak seed {seed}");
+        assert!(
+            report.recoveries >= 1,
+            "soak seed {seed}: injected disconnect must recover"
+        );
+    }
+}
+
+#[test]
+fn soak_fault_config_and_lanes_are_deterministic() {
+    assert_eq!(soak_fault_config(7), soak_fault_config(7));
+    assert_ne!(soak_fault_config(7), soak_fault_config(8));
+    assert_eq!(soak_fault_config(0), FaultConfig::ZERO);
+    let input = NetEvent::Input {
+        server_frame: 0,
+        origin_frame: 0,
+        target_frame: 2,
+        input: PlayerInput::new(PlayerId::HOST, PlayerCommand::Noop),
+    };
+    assert_eq!(lane_of(&input), Lane::Gameplay);
+    assert_eq!(
+        lane_of(&NetEvent::BeginSim {
+            frame: 1,
+            start_epoch_ms: 0
+        }),
+        Lane::Control
+    );
+    let decision = NetEvent::ModalDecision(ModalDecision {
+        instance: ModalInstanceId {
+            session_id: MultiplayerSessionId([1; 32]),
+            opened_frame: 133,
+            occurrence: 1,
+        },
+        kind: ModalKind::PopupText { text_id: 1 },
+        result: DialogResult::Completed,
+        decision_frame: 133,
+    });
+    assert_eq!(lane_of(&decision), Lane::Modal);
+    assert_eq!(
+        lane_of(&NetEvent::PeerStateHash(
+            robin_engine::multiplayer::StateHashReport {
+                frame: 25,
+                hash: Some(1),
+                clock_frame: None,
+                ms_until_next_frame: None,
+            }
+        )),
+        Lane::Advisory
+    );
 }

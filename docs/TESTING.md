@@ -436,6 +436,18 @@ The tests need no sockets, sleeps, display, saved player profile or external gam
 data. The renderer-free surface adapter checks lifecycle state, not graphical
 scroll layout or input-device dispatch.
 
+The same harness carries a Tier-0 fault/soak matrix (`soak_*` tests in
+`story_regression.rs`): the in-process `Link` becomes a seeded fault-injecting
+transport for the full `NetEvent` surface (control lane delay-only, modal
+delay+dup, gameplay delay/reorder/loss-with-reconnect, advisory drop/dup), and
+20 seeds × 600 scripted two-peer frames must keep state-hash equality at every
+25-frame settled boundary, modal exactly-once, and seat/selection across
+injected disconnects. It runs in seconds with no sockets, sleeps or game data:
+
+```sh
+cargo test -p robin_rs --lib --features multiplayer soak
+```
+
 ### Legacy Linux save fixtures
 
 The five Linux i386 v48 save-parser cases are ignored in the ordinary engine
