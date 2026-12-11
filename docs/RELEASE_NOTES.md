@@ -586,6 +586,13 @@ Tag summary: v0.10.0
 
 ### Source commits
 
+- `916b71788` fix(H39/H40): walk peasants into the zone before Pseudo conversion; brief timeouts are dismiss failures
+- `516621cdf` fix(H39/H40): prove conversion dispatch consumes the Pseudo; dev blazon cheat cascades too
+- `fbd9c6263` docs: mark D30 fixed with re-derivation regressions
+- `22679640a` test: complete injected budget in mislabelled-v96 test; fix broken doc links
+- `3f5bb47b6` fix(engine): capture scalars in offmap budget re-derivation
+- `1be7460ea` fix(save): re-derive offmap budget for pre-feature saves (D30/RH-028)
+- `5ca6bd04c` release: name the Pseudo consume fix in the v0.10.0 manifest
 - `8a5d31843` fix(H39/H40): consume the armed Pseudo after a peasant conversion credits its blazons
 - `8fa94d918` release: name the evidence keeper fix in the v0.10.0 manifest
 - `f944ac54b` fix(release): keep the e2e checkout alive for the whole evidence run
