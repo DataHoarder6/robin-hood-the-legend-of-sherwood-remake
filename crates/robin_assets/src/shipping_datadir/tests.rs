@@ -1008,7 +1008,7 @@ fn native_shipping_format_roundtrips_and_rejects_legacy_payloads() {
     datadir.locales.insert("de-DE".into(), german);
 
     let encoded = encode_native(&datadir);
-    assert_eq!(&encoded[..8], b"RHDDNA24");
+    assert_eq!(&encoded[..8], b"RHDDNA25");
     let mut previous_version = encoded.clone();
     previous_version[..8].copy_from_slice(b"RHDDNA22");
     previous_version[8..12].copy_from_slice(&22u32.to_le_bytes());
