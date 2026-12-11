@@ -762,6 +762,11 @@ class HqStartMissionTest(unittest.TestCase):
         run = object.__new__(suite.ScenarioRun)
         run.run = Path("/tmp")
         run.events = self.Events()
+        # dismiss_held_surface reads the announcement counters __init__ seeds;
+        # this double skips __init__, so it carries the same zeroed state.
+        run.modal_announcements = 0
+        run.dismissed_modal_announcements = 0
+        run.modal_events_cursor = 0
         surfaces = list(surfaces)
         states = list(states or [{"frame": 0}])
         def answer(peer, path, body, description):
