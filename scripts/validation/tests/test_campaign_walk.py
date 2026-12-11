@@ -137,9 +137,12 @@ class PseudoBlazonGateTest(unittest.TestCase):
             budget, event: (held, dismissals))
         return run, host
 
-    def tracking_answer(self, run, deployment, resolved=False):
+    def tracking_answer(self, run, deployment, resolved=False,
+                        speech_eats_first_walk=False):
         live = {"selected": set(), "frame": 100, "reads": 0,
-                "converted": False, "walked": False}
+                "converted": False, "walked": False,
+                "walked_selected": set(), "sweep_at_frame": None,
+                "walk_posts": 0}
         completed_before = 13
 
         def answer(peer, path, body, description):
@@ -147,6 +150,16 @@ class PseudoBlazonGateTest(unittest.TestCase):
             if path == "/state":
                 frame = live["frame"]
                 live["frame"] += 1
+                # Measured in-engine (H39 @ ab4c81516): ~25 frames after a
+                # Pseudo commit and/or blazon-on, the Sherwood script's
+                # own scenes clear the seat selection (post-map LockUser
+                # scene; Robin-speech `Select(0)`). Model that sweep here
+                # so a driver that selects before those posts sees the
+                # selection vanish — exactly the live failure.
+                if live["sweep_at_frame"] is not None \
+                        and frame >= live["sweep_at_frame"]:
+                    live["selected"].clear()
+                    live["sweep_at_frame"] = None
                 # The conversion takes effect when the driver confirms it
                 # (the Return keypress, mocked separately): model that
                 # boundary explicitly, so pre-conversion readbacks publish
@@ -180,13 +193,14 @@ class PseudoBlazonGateTest(unittest.TestCase):
             # The Sherwood zone admits a selected PC into the mission
             # team only after the msg-1000 walk (`EnterZone` ->
             # `AddPCToMissionTeam`): publish the admitted team from the
-            # selection once walked, empty before it — the seam the
-            # H39 fix waits on.
+            # selection *at dispatch time* once walked, empty before it —
+            # the seam the H39 fix waits on. Snapshotting at dispatch is
+            # what makes a post-selection sweep visible as an empty team.
             if live["walked"]:
                 published["mission_team_indices"] = [
                     next(c["campaign_character"] for c in deployment["candidates"]
                          if c["pc_id"] == pc_id)
-                    for pc_id in sorted(live["selected"])
+                    for pc_id in sorted(live["walked_selected"])
                 ]
             else:
                 published["mission_team_indices"] = []
@@ -201,9 +215,27 @@ class PseudoBlazonGateTest(unittest.TestCase):
                 live["selected"].clear()
             elif isinstance(body, dict) and "SelectPc" in body:
                 live["selected"].add(body["SelectPc"]["pc_id"]["Pc"])
+            elif isinstance(body, dict) and (
+                    "CampaignSelectNextMission" in body
+                    or "SetMenToBlazonConversionMode" in body):
+                # Arm the scripted selection sweep ~25 frames out.
+                if live["sweep_at_frame"] is None:
+                    live["sweep_at_frame"] = live["frame"] + 25
             elif isinstance(body, dict) and "DispatchStartupMessage" in body \
                     and body["DispatchStartupMessage"].get("msg") == 1000:
+                live["walk_posts"] += 1
                 live["walked"] = True
+                # The Robin-speech gather Move (Timer-expired, ~frame
+                # 181 in-engine) interrupts the first deployment run
+                # before zone entry: model it as an empty dispatch-time
+                # snapshot on the first walk only, so a driver that
+                # posts msg-1000 once and waits forever sees the H39
+                # hang and a driver that re-posts after re-selecting
+                # sees the admission land.
+                if speech_eats_first_walk and live["walk_posts"] == 1:
+                    live["walked_selected"] = set()
+                else:
+                    live["walked_selected"] = set(live["selected"])
             return {"ok": True}
 
         return answer, post
@@ -287,14 +319,82 @@ class PseudoBlazonGateTest(unittest.TestCase):
         self.assertIn({"SetMenToBlazonConversionMode": {"on": True}}, bodies)
         self.assertIn({"CampaignSelectNextMission": {"mission_idx": 2}},
                       bodies)
+        # H39 @ ab4c81516: the commit/blazon scenes clear the seat
+        # selection ~25 frames after those posts (fake sweep above), so
+        # the driver must re-select the conversion team *after* blazon-on
+        # settles and *before* msg-1000 reads the selection.
+        blazon_at = bodies.index(
+            {"SetMenToBlazonConversionMode": {"on": True}})
+        deploy_at = bodies.index(
+            {"DispatchStartupMessage": {"msg": 1000, "arg1": 0, "arg2": 0}})
+        reselects = [body for body in bodies[blazon_at:deploy_at]
+                     if isinstance(body, dict) and "SelectPc" in body]
+        self.assertEqual(
+            [body["SelectPc"]["pc_id"]["Pc"] for body in reselects],
+            [52, 53, 54, 55, 56, 57, 58, 59, 60])
         self.assertEqual(clicks, [(5, 5)])
         self.assertEqual(keys, ["Return"])
         names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_pseudo_blazon_settled", names)
+        self.assertIn("hq_pseudo_team_held", names)
         self.assertIn("hq_pseudo_team_admitted", names)
         self.assertIn("hq_pseudo_resolved", names)
         self.assertIn("campaign_pseudo_resolved", names)
         # No entry is ever bound for a level that never launched.
         self.assertEqual(run.choices, [])
+
+    def test_pseudo_walk_eaten_by_robin_speech_is_reposted(self):
+        # H39 in-engine @ ab4c81516: the Robin-speech gather Move
+        # (Timer(50..249) expired at frame ~181) interrupts the first
+        # deployment run (Normal-vs-Normal InterruptCurrent) before
+        # zone entry; the peasant stops at the gather point. The fake
+        # models the first msg-1000 snapshot as empty
+        # (`speech_eats_first_walk`). The driver must re-post the walk
+        # (bounded) and still prove the admission before clicking —
+        # a one-shot post would hang to the deadline.
+        run, host = self.bare_run()
+        deployment = self.pseudo_deployment()
+        answer, track_post = self.tracking_answer(
+            run, deployment, resolved=True, speech_eats_first_walk=True)
+        run.answer = mock.Mock(side_effect=answer)
+        posts = []
+
+        def post(peer, name, path, body, description):
+            posts.append((name, path, body))
+            return track_post(peer, name, path, body, description)
+
+        run.post = mock.Mock(side_effect=post)
+        facts = campaign_facts(current_mission=0, awaiting_choice=True,
+                               suggested_choice=2,
+                               accessible_mission_indices=[2])
+        sample = state(facts, map="sherwood")
+        step = suite.campaign_walk_step(sample, "won")
+
+        def converted_key(display, name, evidence):
+            for cell in answer.__closure__ or ():
+                try:
+                    value = cell.cell_contents
+                except ValueError:
+                    continue
+                if isinstance(value, dict) and "converted" in value:
+                    value["converted"] = True
+
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite.input_worker, "client_xtest_click",
+                                  lambda display, x, y, evidence, button=1:
+                                  None), \
+                mock.patch.object(suite.input_worker, "client_key",
+                                  converted_key):
+            run.commit_choice(sample, step, host)
+        bodies = [body for _name, _path, body in posts]
+        walks = [body for body in bodies
+                 if isinstance(body, dict)
+                 and "DispatchStartupMessage" in body]
+        self.assertEqual(len(walks), 2)
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_pseudo_deploy_reposted", names)
+        self.assertIn("hq_pseudo_team_admitted", names)
+        self.assertIn("hq_pseudo_resolved", names)
 
     def test_pseudo_selection_eaten_by_transition_is_reposted_and_proven(self):
         # H39 at 92e2d80cb: the 30 selects were posted while the previous

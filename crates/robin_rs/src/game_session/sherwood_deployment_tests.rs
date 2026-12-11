@@ -41,6 +41,14 @@ struct FrameState {
 }
 
 fn sherwood_engine() -> (Engine, LevelAssets) {
+    sherwood_engine_opts(&[], true, &[0, 1, 2, 3, 4])
+}
+
+fn sherwood_engine_opts(
+    extra_accessible: &[usize],
+    prefill_team: bool,
+    gang: &[usize],
+) -> (Engine, LevelAssets) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -68,12 +76,17 @@ fn sherwood_engine() -> (Engine, LevelAssets) {
         robin_engine::player_profile::DifficultyLevel::Medium,
     );
     campaign.current_mission_idx = Some(mission);
+    campaign
+        .accessible_mission_indices
+        .extend(extra_accessible.iter().copied());
     // `GetNumberOfBeamMes` answers the retail default of 5 while no next
     // mission is chosen, so a five-man team already fills the quota: the
     // deployment zone walks the arriving PC back out instead of recruiting it.
-    let team: Vec<usize> = (0..5).collect();
+    let team: Vec<usize> = gang.to_vec();
     campaign.gang_indices = team.clone();
-    campaign.mission_team_indices = team;
+    if prefill_team {
+        campaign.mission_team_indices = team;
+    }
 
     let mut assets = LevelAssets::new();
     assets.profile_manager = profiles.clone();
@@ -198,6 +211,157 @@ fn assert_never_moves(frames: &[FrameState], pc: EntityId, what: &str) {
     assert!(
         moved.is_empty(),
         "{pc:?} must stand still {what}, observed {moved:?}"
+    );
+}
+
+/// The Pseudo conversion sequence the driver now mirrors from the HUD:
+/// commit the Pseudo, turn blazon mode on, let the scripted scenes settle,
+/// *then* select the convertible peasant and send the rail message. The
+/// settling matters — measured in-engine (H39 @ ab4c81516): ~25 frames
+/// after the commit/blazon posts, Sherwood's own scenes clear the seat
+/// selection (post-map LockUser scene; Robin-speech `Select(0)`), so a
+/// selection made before those posts is gone when msg-1000 reads it and
+/// the zone admits nobody. Selecting after the settle admits him
+/// (`EnterZone` -> `AddPCToMissionTeam`, gated on
+/// `GetNextPlayedMission() != 0`).
+///
+/// The walk itself still races the Robin-speech gather: the speech
+/// records `Timer(50..249)` + `RecordMove(gather)` + `Turn` per PC, and
+/// when the Timer expires (~frame 181 measured) the gather Move
+/// (Normal) interrupts the deployment run (Normal) before zone entry —
+/// the peasant stops at the gather point. A retail player re-presses
+/// GoToExit; this test does the same, bounded, and asserts admission.
+#[test]
+#[ignore = "requires full game data via ROBINHOOD_DATA_DIR"]
+fn pseudo_blazon_walk_admits_peasant_selected_after_settle() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let data = robin_test_support::original_data::data_directory("");
+    let (_c, catalog, _ctx) =
+        crate::main_entry::rust_init_with_roots(Some(&data), Some(root)).unwrap();
+    let scout = robin_engine::campaign::Campaign::from_profiles(
+        &catalog,
+        robin_engine::player_profile::DifficultyLevel::Medium,
+    );
+    let pseudo_campaign_idx = if scout.mission_is_pseudo(2, &catalog) {
+        2
+    } else {
+        (0..scout.missions.len())
+            .find(|&idx| scout.mission_is_pseudo(idx, &catalog))
+            .expect("retail campaign must contain a Pseudo mission")
+    };
+    // Prefilled construction, as in the rail tests and live Sherwood
+    // entry: with an empty starting team the spawn plan instances only a
+    // single non-playable peasant entity, which no selection can ever
+    // admit — a construction artifact, not the conversion path.
+    let (mut engine, assets) =
+        sherwood_engine_opts(&[pseudo_campaign_idx], true, &[0, 5, 6, 7, 8, 9]);
+    let step = |engine: &mut Engine, inputs: Vec<PlayerInput>| {
+        engine
+            .advance_frame_without_hash(&assets, SimulationFrameInput::from_player_inputs(inputs))
+            .unwrap();
+    };
+    engine
+        .advance_frame_without_hash(
+            &assets,
+            SimulationFrameInput::default().with_post_initialize(true),
+        )
+        .unwrap();
+    // PCs become playable/active only once the opening script beat has run,
+    // so choose the conversion peasant after post-initialization rather
+    // than against the freshly constructed engine.
+    //
+    // The conversion team is the gang's playable non-VIP peasants.
+    // (Robin, `pc_ids().first()`, is a VIP and therefore unselectable
+    // while blazon mode is on; some gang entities are not instanced as
+    // playable PCs at all. Selecting either would test a reject, not
+    // the admission.)
+    let pc: EntityId = engine
+        .pc_ids()
+        .iter()
+        .copied()
+        .find(|&id| {
+            engine
+                .get_entity(id)
+                .and_then(|e| e.pc_data())
+                .is_some_and(|pc| {
+                    pc.playable
+                        && assets
+                            .profile_manager
+                            .get_character(pc.profile_index)
+                            .is_some_and(|character| !character.vip)
+                })
+        })
+        .expect("Sherwood must construct a playable non-VIP convertible peasant");
+    step(
+        &mut engine,
+        vec![PlayerInput::host(
+            PlayerCommand::CampaignSelectNextMission {
+                mission_idx: Some(pseudo_campaign_idx),
+            },
+        )],
+    );
+    assert_eq!(
+        engine.campaign().next_mission_idx,
+        Some(pseudo_campaign_idx)
+    );
+    step(
+        &mut engine,
+        vec![PlayerInput::host(
+            PlayerCommand::SetMenToBlazonConversionMode { on: true },
+        )],
+    );
+    assert!(engine.is_men_to_blazon_conversion_mode());
+    // Let the commit/blazon scenes sweep (their selection clear lands
+    // ~25 frames after those posts; 150 frames covers the LockUser
+    // scene's unlock restore as well).
+    for _ in 0..150 {
+        step(&mut engine, Vec::new());
+    }
+    // Bounded HUD-order loop: select, send the rail message, watch for
+    // the admission; if the speech gather ate the walk, re-select and
+    // re-post (what a player pressing GoToExit again does).
+    let mut admitted = false;
+    for _attempt in 0..6 {
+        step(
+            &mut engine,
+            vec![PlayerInput::host(PlayerCommand::SelectPc {
+                pc_id: pc,
+                append: false,
+            })],
+        );
+        step(
+            &mut engine,
+            vec![PlayerInput::host(PlayerCommand::DispatchStartupMessage {
+                msg: GO_TO_EXIT_STARTUP_MESSAGE,
+                arg1: 0,
+                arg2: 0,
+            })],
+        );
+        // One walk had its chance (the rail run is ~110 frames; the
+        // speech Timer expires within 50..249).
+        for _frame in 0..400 {
+            step(&mut engine, Vec::new());
+            if !engine.campaign().mission_team_indices.is_empty() {
+                admitted = true;
+                break;
+            }
+        }
+        if admitted {
+            break;
+        }
+    }
+    assert!(
+        admitted,
+        "peasant selected after the blazon settle must be admitted by the deployment zone (bounded re-posts); team stayed {:?} (order {:?}, pos {:?})",
+        engine.campaign().mission_team_indices,
+        engine.actor_order_type(pc),
+        engine
+            .get_entity(pc)
+            .map(|entity| entity.element_data().position_map())
     );
 }
 

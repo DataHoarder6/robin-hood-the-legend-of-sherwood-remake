@@ -3315,47 +3315,170 @@ class ScenarioRun:
         self.post(host, "walk_blazon_on", "/command",
                   {"SetMenToBlazonConversionMode": {"on": True}},
                   f"campaign walk blazon on {index}")
-        self.post(host, "walk_pseudo_deploy", "/command",
-                  {"DispatchStartupMessage": {"msg": 1000, "arg1": 0, "arg2": 0}},
-                  f"campaign walk pseudo deploy {index}")
-        # Bounded wait for the zone admission the walk just requested:
-        # the published team must reach the convertible roster size
-        # before the click. A frame held by a story popup is driven
-        # through `dismiss_held_surface` exactly as the readiness loop
-        # below; a team that never fills fails here with the last
-        # surface named, never at the conversion proof 90s later.
-        team_deadline = time.monotonic() + BARRIER_DEADLINE_S
-        held_team = (None, time.monotonic())
-        team_dismissals = 0
-        admitted = None
-        while time.monotonic() < team_deadline:
-            surface = self.hq_surface(host, "Pseudo mission-team admission")
+        # The game's own scripted scenes clear the seat selection shortly
+        # after the commit/blazon state changes: the post-map Hourglass
+        # plays a LockUser camera scene (saving then clearing selection,
+        # restoring ~80 frames later), and entering blazon mode plays the
+        # Robin-speech scene (`Select(0)` — unselect-all). Measured
+        # in-engine at ab4c81516: a selection made before those posts is
+        # gone ~25 frames later, so the msg-1000 below read an empty
+        # selection and the zone admitted nobody (H39: 30 proof-held
+        # selects, team [] forever). The HUD flow never hits this because
+        # the player selects peasants only *after* conversion mode is on.
+        # Mirror it: let the committed-state scenes settle, re-select any
+        # convertible the scenes cleared, prove the team held, and only
+        # then send the rail's deployment message.
+        def selected_convertibles(surface):
             deployment = (surface.get("deployment")
                           if isinstance(surface, dict) else None)
-            if isinstance(deployment, dict):
-                admitted = deployment.get("mission_team_indices")
-                if isinstance(admitted, list) and len(admitted) >= len(team):
-                    break
+            if not isinstance(deployment, dict):
+                return None
+            held = {candidate["pc_id"]
+                    for candidate in deployment.get("candidates") or []
+                    if isinstance(candidate, dict)
+                    and isinstance(candidate.get("pc_id"), int)
+                    and not isinstance(candidate.get("pc_id"), bool)
+                    and candidate.get("selected") is True}
+            return held & set(team)
+
+        settle_deadline = time.monotonic() + BARRIER_DEADLINE_S
+        settle_frame = None
+        while time.monotonic() < settle_deadline:
             try:
                 sample = self.answer(host, "/state", None,
-                                     "Pseudo mission-team admission state")
+                                     "Pseudo blazon settle state")
             except RuntimeError:
                 sample = None
             frame = sample.get("frame") if isinstance(sample, dict) else None
-            admission = ((sample or {}).get("multiplayer") or {}).get("admission")
-            held_team, team_dismissals = self.dismiss_held_surface(
-                frame, admission, held_team, team_dismissals,
-                HQ_DISMISSAL_BUDGET, "hq_pseudo_team_dismissed")
+            if settle_frame is None and isinstance(frame, int):
+                settle_frame = frame
+            surface = self.hq_surface(host, "Pseudo blazon settle surface")
+            held_now = selected_convertibles(surface)
+            settled = (isinstance(frame, int) and isinstance(settle_frame, int)
+                       and frame >= settle_frame + 120)
+            if settled or held_now == set():
+                break
             time.sleep(0.1)
+        else:
+            raise ScenarioDeadline(
+                f"{host.name}: Pseudo mission {index} blazon-mode scenes "
+                f"never settled after conversion mode turned on (frame "
+                f"{settle_frame}); cannot re-select the conversion team "
+                f"honestly — failing before deploy")
+        self.events.event("hq_pseudo_blazon_settled", peer=host.name,
+                          mission_idx=index, frame=frame)
+        team_set = set(team)
+        for round_no in range(3):
+            surface = self.hq_surface(host, "Pseudo team re-selection")
+            held_now = selected_convertibles(surface) or set()
+            for pc_id in team:
+                if pc_id not in held_now:
+                    self.post(host, "hq_pseudo_reselect", "/command",
+                              {"SelectPc": {"pc_id": {"Pc": pc_id},
+                                            "append": True}},
+                              f"Pseudo team re-select {pc_id}")
+            prove_deadline = time.monotonic() + HQ_SELECTION_PROOF_WINDOW_S
+            while time.monotonic() < prove_deadline:
+                surface = self.hq_surface(
+                    host, "Pseudo team held proof")
+                held_now = selected_convertibles(surface) or set()
+                if team_set <= held_now:
+                    break
+                time.sleep(0.1)
+            else:
+                continue
+            break
+        else:
+            raise ScenarioDeadline(
+                f"{host.name}: Pseudo mission {index} conversion team "
+                f"never held in the host selection after blazon mode "
+                f"settled and re-selection (missing "
+                f"{sorted(team_set - held_now)}); the deployment walk "
+                f"would read an empty selection — failing before deploy")
+        self.events.event("hq_pseudo_team_held", peer=host.name,
+                          mission_idx=index, pc_ids=list(team))
+        # The deployment walk itself races the Robin-speech gather: the
+        # speech scene (Hourglass, first blazon Hourglass) records
+        # Timer(50..249) + RecordMove(gather point) + Turn per PC. The
+        # Timer is ownerless/immediate, so the Move sits in the hourglass
+        # queue until it expires — measured in-engine at ab4c81516: the
+        # deployment run (seq 23, ~110 frames to the zone) is
+        # interrupted at frame ~181 by the speech Move (seq 16,
+        # Normal-vs-Normal InterruptCurrent), and the peasant stops
+        # mid-map at the gather point (1282,640), never entering zone
+        # 14. A retail player re-presses GoToExit after the speech; the
+        # driver does the same, bounded: post msg-1000, watch for the
+        # admission, and if the speech Move ate the walk (team still
+        # short after the walk had time to land), re-select any
+        # convertible the scenes cleared and re-post. No assertion is
+        # weakened — the team must still fill before the click.
+        admitted = None
+        surface = None
+        deploy_deadline = time.monotonic() + BARRIER_DEADLINE_S
+        deploy_attempts = 0
+        held_team = (None, time.monotonic())
+        team_dismissals = 0
+        while time.monotonic() < deploy_deadline:
+            self.post(host, "walk_pseudo_deploy", "/command",
+                      {"DispatchStartupMessage": {"msg": 1000, "arg1": 0,
+                                                   "arg2": 0}},
+                      f"campaign walk pseudo deploy {index}")
+            deploy_attempts += 1
+            self.events.event("hq_pseudo_deploy_posted", peer=host.name,
+                              mission_idx=index, attempt=deploy_attempts)
+            # One walk had its chance: the rail run to the zone is
+            # ~110 frames; give it a bounded window past that before
+            # concluding the speech Move ate it.
+            attempt_deadline = time.monotonic() + HQ_SELECTION_PROOF_WINDOW_S
+            while time.monotonic() < attempt_deadline:
+                surface = self.hq_surface(
+                    host, "Pseudo mission-team admission")
+                deployment = (surface.get("deployment")
+                              if isinstance(surface, dict) else None)
+                if isinstance(deployment, dict):
+                    admitted = deployment.get("mission_team_indices")
+                    if isinstance(admitted, list) and len(admitted) >= len(team):
+                        break
+                try:
+                    sample = self.answer(
+                        host, "/state", None,
+                        "Pseudo mission-team admission state")
+                except RuntimeError:
+                    sample = None
+                frame = sample.get("frame") if isinstance(sample, dict) else None
+                admission = ((sample or {}).get("multiplayer") or {}).get(
+                    "admission")
+                held_team, team_dismissals = self.dismiss_held_surface(
+                    frame, admission, held_team, team_dismissals,
+                    HQ_DISMISSAL_BUDGET, "hq_pseudo_team_dismissed")
+                time.sleep(0.1)
+            else:
+                # Interrupted (or still walking): re-establish the held
+                # selection the walk reads, then re-post msg-1000.
+                surface = self.hq_surface(
+                    host, "Pseudo mission-team re-selection")
+                held_now = selected_convertibles(surface) or set()
+                for pc_id in team:
+                    if pc_id not in held_now:
+                        self.post(host, "hq_pseudo_reselect", "/command",
+                                  {"SelectPc": {"pc_id": {"Pc": pc_id},
+                                                "append": True}},
+                                  f"Pseudo team re-select {pc_id}")
+                self.events.event(
+                    "hq_pseudo_deploy_reposted", peer=host.name,
+                    mission_idx=index, attempt=deploy_attempts,
+                    admitted=admitted)
+                continue
+            break
         else:
             self.events.event("hq_pseudo_team_surface", peer=host.name,
                               mission_idx=index, surface=surface)
             raise ScenarioDeadline(
                 f"{host.name}: Pseudo mission {index} mission team never "
-                f"filled after the deployment walk (admitted "
-                f"{admitted!r}, selected convertible {len(team)}); the "
-                f"zone admission that fills `mission_team_indices` never "
-                f"landed, so the conversion would credit zero")
+                f"filled after {deploy_attempts} deployment walk(s) "
+                f"(admitted {admitted!r}, selected convertible {len(team)}); "
+                f"the zone admission that fills `mission_team_indices` "
+                f"never landed, so the conversion would credit zero")
         self.events.event("hq_pseudo_team_admitted", peer=host.name,
                           mission_idx=index,
                           mission_team_indices=list(admitted))
