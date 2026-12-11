@@ -994,6 +994,28 @@ fn mixed_enemy_walk_rejects_missing_detectable_target_with_context() {
 }
 
 #[test]
+fn removing_an_entity_purges_detectable_references_so_detection_does_not_panic() {
+    use crate::element::DetectableType;
+
+    let (mut engine, assets, observer_id, pc_id, _) = mixed_enemy_fifo_fixture(true);
+    engine.remove_entity(pc_id);
+
+    let remaining: Vec<_> = engine.npc(observer_id).detectable_lists
+        [DetectableType::Enemy as usize]
+        .iter()
+        .map(|detectable| detectable.element)
+        .collect();
+    assert!(
+        !remaining.contains(&Some(pc_id)),
+        "removal must purge the removed PC from every detectable list: {remaining:?}"
+    );
+
+    crate::sim_rng::with_seed(0xA013_BAD3, |sim| {
+        engine.tick_enemy_ai(TickCtx::new(sim, &assets))
+    });
+}
+
+#[test]
 #[should_panic(expected = "eligible civilian NPC 0 has no FriendlyAi brain during detection")]
 fn mixed_enemy_walk_rejects_missing_observer_ai_with_context() {
     use crate::element::{Camp, Detectable, DetectableType, Entity};

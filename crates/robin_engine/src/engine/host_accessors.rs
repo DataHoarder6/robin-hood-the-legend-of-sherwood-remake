@@ -703,6 +703,14 @@ impl EngineInner {
             if let Some(ai) = entity.ai_controller_mut() {
                 ai.remove_entity(id);
             }
+            // Detectable lists are live references scanned every detection
+            // tick; a removed target must leave them here, at the removal
+            // seam, or the next scan panics on the stale id (D36).
+            if let Some(ai_actor) = entity.ai_actor_data_mut() {
+                for list in &mut ai_actor.detectable_lists {
+                    list.retain(|detectable| detectable.element != Some(id));
+                }
+            }
         }
     }
 
