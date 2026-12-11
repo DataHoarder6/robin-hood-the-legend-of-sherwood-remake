@@ -1657,8 +1657,19 @@ impl InteractiveFrameSimulation {
             if let Some(net) = host.transport.net()
                 && host.transport.local_seat() == engine_player_command::PlayerId::HOST
             {
-                net.set_initial_snapshot(next_frame, engine);
+                // Lazy: record the frame only. A waiting handshake makes
+                // this tick encode once (outside the snapshot mutex);
+                // otherwise no per-tick encode happens at all.
+                net.mark_initial_snapshot_dirty(next_frame, engine);
             }
+        } else if execution == FrameExecutionMode::Paused
+            && let Some(net) = host.transport.net()
+            && host.transport.local_seat() == engine_player_command::PlayerId::HOST
+        {
+            // Paused frames still service a pending join request (reusing
+            // the slot when it is already at this frame), so a handshake
+            // during pause never waits for the sim to resume.
+            net.mark_initial_snapshot_dirty(runtime.frame_number(), engine);
         }
         frame.commit_timeline_after(runtime.current_frame());
 
