@@ -2809,11 +2809,11 @@ impl EngineInner {
             if dx * dx + dy * dy + dz * dz > view_radius * view_radius {
                 continue;
             }
-            if !crate::sight_obstacle::is_reachable_3d(
-                self.sight_obstacles(tcx.assets),
-                [eye.x, eye.y, eye.z],
-                [detection.x, detection.y, detection.z],
+            if !self.world.fast_grid.is_reachable_3d(
+                eye,
+                detection,
                 crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
+                self.sight_obstacles(tcx.assets),
             ) {
                 continue;
             }

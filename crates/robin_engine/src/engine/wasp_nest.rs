@@ -615,15 +615,13 @@ impl EngineInner {
                 y: wasp_pos.y + mv.y * DIRECTION_CHANGE_TIMEOUT as f32,
                 z: wasp_pos.z + mv.z * DIRECTION_CHANGE_TIMEOUT as f32,
             };
-            let origin = [wasp_pos.x, wasp_pos.y, wasp_pos.z];
-            let dest = [estimated.x, estimated.y, estimated.z];
             let clear = {
                 let obstacles = self.sight_obstacles(tcx.assets);
-                crate::sight_obstacle::is_reachable_3d(
-                    obstacles,
-                    origin,
-                    dest,
+                self.world.fast_grid.is_reachable_3d(
+                    wasp_pos,
+                    estimated,
                     crate::sight_obstacle::SIGHTOBSTACLE_SOLID,
+                    obstacles,
                 )
             };
             if clear {

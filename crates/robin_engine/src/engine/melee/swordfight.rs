@@ -1017,11 +1017,11 @@ impl EngineInner {
                     .get_entity(opponent)
                     .and_then(|e| e.compute_eyes_point(Some(Posture::Upright)));
                 if let (Some(a), Some(b)) = (eye_a, eye_b)
-                    && !crate::sight_obstacle::is_reachable_3d(
-                        self.sight_obstacles(tcx.assets),
-                        [a.x, a.y, a.z],
-                        [b.x, b.y, b.z],
+                    && !self.world.fast_grid.is_reachable_3d(
+                        a,
+                        b,
                         crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
+                        self.sight_obstacles(tcx.assets),
                     )
                 {
                     tracing::debug!(

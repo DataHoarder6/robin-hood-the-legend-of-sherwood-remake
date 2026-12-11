@@ -800,15 +800,15 @@ impl EngineInner {
                 .compute_eyes_point(None)
                 .expect("ambush owner requires eyes");
             let anchor = self.ai.global.ambush_points[idx].position_3d;
-            let reachable = crate::sight_obstacle::is_reachable_3d(
+            let reachable = self.world.fast_grid.is_reachable_3d(
+                eyes,
+                anchor,
+                crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
                 crate::sight_obstacle::ObstacleList {
                     static_obstacles: &tcx.assets.environment.static_sight_obstacles,
                     dynamic_obstacles: &self.world.dynamic_sight_obstacles,
                     static_active: &self.world.static_sight_obstacle_active,
                 },
-                [eyes.x, eyes.y, eyes.z],
-                [anchor.x, anchor.y, anchor.z],
-                crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
             );
             if status == AmbushPointStatus::Far {
                 let ai = self.observation_ai_mut(npc_id);

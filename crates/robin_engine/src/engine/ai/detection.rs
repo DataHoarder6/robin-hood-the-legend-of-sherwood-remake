@@ -961,6 +961,7 @@ impl EngineInner {
         let radius = self.ai.standard_view_polygon_radius as f32;
         let square_standard_view_radius = radius * radius;
         let sight_obstacles = self.sight_obstacles(assets);
+        let fast_grid = &self.world.fast_grid;
         let discovered = self
             .world
             .original_pc_registry()
@@ -992,11 +993,11 @@ impl EngineInner {
                     1.0
                 } * square_standard_view_radius;
                 dx * dx + dy * dy + dz * dz < threshold
-                    && crate::sight_obstacle::is_reachable_3d(
-                        sight_obstacles,
-                        [bonus_position.x, bonus_position.y, bonus_position.z],
-                        [eyes.x, eyes.y, eyes.z],
+                    && fast_grid.is_reachable_3d(
+                        bonus_position,
+                        eyes,
                         crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
+                        sight_obstacles,
                     )
             });
         if discovered {
@@ -1092,11 +1093,11 @@ impl EngineInner {
                 super_detection,
             );
             if in_range
-                && crate::sight_obstacle::is_reachable_3d(
-                    sight_obstacles,
-                    [pc_eye_world.x, pc_eye_world.y, pc_eye_world.z],
-                    [blip_eye_world.x, blip_eye_world.y, blip_eye_world.z],
+                && self.world.fast_grid.is_reachable_3d(
+                    pc_eye_world,
+                    blip_eye_world,
                     crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
+                    sight_obstacles,
                 )
             {
                 detecting_pc = Some((pc_id, pc.element.posture() == Posture::OnShoulders));

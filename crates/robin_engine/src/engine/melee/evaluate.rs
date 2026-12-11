@@ -1292,11 +1292,11 @@ impl EngineInner {
                         "swordfight evaluation principal {first_principal:?} for owner {entity_id:?} has no upright eye point"
                     )
                 });
-            range_or_los_prune = !crate::sight_obstacle::is_reachable_3d(
-                self.sight_obstacles(tcx.assets),
-                [self_eye.x, self_eye.y, self_eye.z],
-                [principal_eye.x, principal_eye.y, principal_eye.z],
+            range_or_los_prune = !self.world.fast_grid.is_reachable_3d(
+                self_eye,
+                principal_eye,
                 crate::sight_obstacle::SIGHTOBSTACLE_OPAQUE,
+                self.sight_obstacles(tcx.assets),
             );
         }
         if range_or_los_prune {
