@@ -1950,11 +1950,13 @@ impl EngineInner {
             .occupied()
             .map(|(entity_id, _)| entity_id)
             .collect::<Vec<_>>();
-        original_slots.sort_by_key(|&entity_id| self.world.original_creation_order(entity_id));
+        original_slots
+            .sort_by_cached_key(|&entity_id| self.world.original_creation_order(entity_id));
         let mut observed_creation_counter = self.world.next_original_creation_order;
         let mut slot = 0;
         while slot < original_slots.len() {
             let entity_id = original_slots[slot];
+            let removal_epoch_before_slot = WorldState::entity_removal_epoch();
             if self.world.entities.get(entity_id).is_some() {
                 observe_ordered_gameplay_entity(entity_id);
                 let entity = self
@@ -1979,11 +1981,21 @@ impl EngineInner {
             // Original-game element removal compacts the element collection immediately, so
             // incrementing the loop index skips the element shifted into the
             // removed position. Retaining before incrementing reproduces that
-            // behavior. Registration appends newly created elements; their
+            // behavior, including for removals of the current owner (a wasp
+            // killing itself) and of already-visited owners. The retain is
+            // only observable when an entity was removed during this slot:
+            // with no removal, every snapshot entry is still live and the
+            // retain would be the identity, so the O(slots) scan is skipped
+            // unless the removal epoch moved or this slot's owner is gone.
+            // Registration appends newly created elements; their
             // monotonically increasing creation identities let us discover
             // only the new tail without confusing stable Rust slots for
             // Original array positions.
-            original_slots.retain(|&id| self.world.entities.get(id).is_some());
+            if WorldState::entity_removal_epoch() != removal_epoch_before_slot
+                || self.world.entities.get(entity_id).is_none()
+            {
+                original_slots.retain(|&id| self.world.entities.get(id).is_some());
+            }
             if self.world.next_original_creation_order != observed_creation_counter {
                 assert!(
                     self.world.next_original_creation_order > observed_creation_counter,
@@ -1999,7 +2011,7 @@ impl EngineInner {
                             .then_some(id)
                         }),
                 );
-                original_slots.sort_by_key(|&id| self.world.original_creation_order(id));
+                original_slots.sort_by_cached_key(|&id| self.world.original_creation_order(id));
                 observed_creation_counter = self.world.next_original_creation_order;
             }
             slot += 1;
