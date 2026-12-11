@@ -533,6 +533,31 @@ mod native {
 
     const TICK: std::time::Duration = std::time::Duration::from_millis(250);
 
+    /// Rendezvous-loop rounds between DHT re-bootstraps while the
+    /// gossip swarm already has neighbors.  One round is one
+    /// `rendezvous_loop` iteration (≈ [`ANNOUNCE_INTERVAL`], 30s, plus
+    /// DHT round trips), so 4 rounds ≈ every 2 minutes the peer
+    /// re-reads the DHT slot and joins a fresh, capped candidate set
+    /// even when `neighbors > 0`.  This closes the eclipse where one
+    /// answering (attacker) neighbor permanently suppresses
+    /// re-bootstrap, without re-reading/joining on every announce
+    /// round while the swarm is healthy.
+    pub(crate) const REBOOTSTRAP_INTERVAL_TICKS: u64 = 4;
+
+    /// Whether the rendezvous loop should re-read the DHT slot and
+    /// ask gossip to join the returned candidates this round.
+    ///
+    /// Pure decision extracted for unit testing (the loop itself
+    /// drives `TopicRendezvous`/`GossipSender`, neither unit-testable
+    /// as-is).  The `neighbors == 0` fast path is preserved: an
+    /// isolated peer re-bootstraps every round.  Otherwise it
+    /// re-bootstraps once `ticks_since_last_bootstrap` reaches
+    /// [`REBOOTSTRAP_INTERVAL_TICKS`].  Fan-out per round is bounded
+    /// by the rendezvous cap (`bootstrap_ids` returns at most 64 ids).
+    pub(crate) fn should_rebootstrap(neighbors: usize, ticks_since_last_bootstrap: u64) -> bool {
+        neighbors == 0 || ticks_since_last_bootstrap >= REBOOTSTRAP_INTERVAL_TICKS
+    }
+
     /// The local player's current involvement.
     enum Role {
         Browsing,
@@ -558,8 +583,9 @@ mod native {
         /// Live listings by game id, with the last refresh time.
         listings: HashMap<String, (GameListing, Instant)>,
         neighbors: usize,
-        /// Mirrors `neighbors` for the DHT rendezvous task, which only
-        /// re-bootstraps while the swarm is empty.
+        /// Mirrors `neighbors` for the DHT rendezvous task, which
+        /// re-bootstraps immediately while the swarm is empty and
+        /// periodically otherwise (see `should_rebootstrap`).
         neighbors_watch: tokio::sync::watch::Sender<usize>,
         events: Sender<MatchmakingEvent>,
         sender: iroh_gossip::api::GossipSender,
@@ -631,9 +657,9 @@ mod native {
         };
         let (sender, mut receiver) = topic.split();
         let (neighbors_watch, neighbors_rx) = tokio::sync::watch::channel(0usize);
-        // Keep announcing on the DHT (and re-bootstrapping while the
-        // swarm is empty) in the background.  The task dies with the
-        // worker's runtime.
+        // Keep announcing on the DHT (re-bootstrapping immediately
+        // while the swarm is empty, periodically otherwise) in the
+        // background.  The task dies with the worker's runtime.
         tokio::spawn(rendezvous_loop(rendezvous, sender.clone(), neighbors_rx));
         let _ = events.send(MatchmakingEvent::Neighbors(0));
 
@@ -1080,19 +1106,29 @@ mod native {
     }
 
     /// Background DHT presence: keep the local endpoint id announced in
-    /// the rendezvous slot, and while the gossip swarm has no neighbors
-    /// keep pulling fresh ids from the DHT and asking gossip to join
-    /// them.  Runs until the worker's runtime is dropped.
+    /// the rendezvous slot, and keep pulling fresh ids from the DHT
+    /// and asking gossip to join them — every round while the swarm
+    /// has no neighbors, and periodically (every
+    /// [`REBOOTSTRAP_INTERVAL_TICKS`] rounds, reusing this loop's
+    /// [`ANNOUNCE_INTERVAL`] cadence) even when it has some, so one
+    /// answering neighbor cannot permanently suppress re-bootstrap.
+    /// `bootstrap_ids` is capped (≤64 ids), bounding `join_peers`
+    /// fan-out per round.  Runs until the worker's runtime is dropped.
     async fn rendezvous_loop(
         rendezvous: TopicRendezvous,
         sender: iroh_gossip::api::GossipSender,
         neighbors: tokio::sync::watch::Receiver<usize>,
     ) {
+        // Start due, so the first round re-reads the DHT regardless of
+        // any neighbor that races ahead of this task.
+        let mut ticks_since_bootstrap = REBOOTSTRAP_INTERVAL_TICKS;
         loop {
             if let Err(e) = rendezvous.announce().await {
                 tracing::debug!("matchmaking rendezvous announce failed: {e:#}");
             }
-            if *neighbors.borrow() == 0 {
+            ticks_since_bootstrap = ticks_since_bootstrap.saturating_add(1);
+            if should_rebootstrap(*neighbors.borrow(), ticks_since_bootstrap) {
+                ticks_since_bootstrap = 0;
                 let bootstrap_ids = match rendezvous.bootstrap_ids().await {
                     Ok(ids) => ids,
                     Err(error) => {
@@ -1264,6 +1300,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn should_rebootstrap_keeps_fast_path_and_repeats_with_neighbors() {
+        use super::native::{REBOOTSTRAP_INTERVAL_TICKS, should_rebootstrap};
+
+        // Fast path preserved: isolated peer re-bootstraps every round.
+        assert!(should_rebootstrap(0, 0));
+        assert!(should_rebootstrap(0, REBOOTSTRAP_INTERVAL_TICKS));
+        // With neighbors (even a single answering attacker neighbor),
+        // re-bootstrap is suppressed only until the periodic tick threshold.
+        assert!(!should_rebootstrap(1, 0));
+        assert!(!should_rebootstrap(1, REBOOTSTRAP_INTERVAL_TICKS - 1));
+        assert!(should_rebootstrap(1, REBOOTSTRAP_INTERVAL_TICKS));
+        assert!(should_rebootstrap(3, REBOOTSTRAP_INTERVAL_TICKS + 10));
+    }
 
     #[test]
     fn topic_messages_roundtrip_json() {
