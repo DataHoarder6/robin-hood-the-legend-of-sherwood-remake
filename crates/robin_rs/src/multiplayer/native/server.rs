@@ -281,7 +281,9 @@ impl ServerHandle {
 
 pub(super) fn publish_context_continuation(context: &ServerContext) {
     let peers = context.peers.lock();
-    let owner_seats = peers.sessions.owner_seats();
+    let (owner_seats, parked_age_ms) = peers
+        .sessions
+        .continuation_reservations_at(i64::try_from(elapsed_ms(context)).unwrap_or(i64::MAX));
     publish_host_session_continuation(
         &context.campaign,
         HostSessionContinuation {
@@ -289,6 +291,8 @@ pub(super) fn publish_context_continuation(context: &ServerContext) {
             session_id: context.session_id,
             expected_players: peers.sessions.expected_players(),
             owner_seats,
+            parked_age_ms,
+            invite_required: context.invite_required,
             relay_url: context.relay_url.lock().clone(),
         },
     );
@@ -632,6 +636,10 @@ pub(super) struct ServerContext {
     pub(super) host_endpoint_id: EndpointId,
     pub(super) session_id: MultiplayerSessionId,
     pub(super) continued_session: bool,
+    /// Decision D-a: when this host publishes browser join links, fresh
+    /// seats require a ticket; known-owner reconnects are unaffected. Hosts
+    /// that never publish links stay open-connect by explicit configuration.
+    pub(super) invite_required: bool,
     pub(super) relay_url: Mutex<Option<iroh::RelayUrl>>,
     pub(super) speech_timing_locale: Option<String>,
     pub(super) frame_cursor: FrameCursor,
@@ -796,6 +804,14 @@ pub(super) fn start_server_inner(
         || MultiplayerSessionId(SecretKey::generate().to_bytes()),
         |continuation| continuation.session_id,
     );
+    // Decision D-a: publishing browser join links makes the session
+    // invite-required for fresh seats. A continued session inherits the
+    // policy its original transport published under.
+    let invite_required = continuation
+        .as_ref()
+        .map_or(browser_join_enabled, |continuation| {
+            continuation.invite_required
+        });
     let handle_key = key.clone();
     let handle_mission_id = mission_id.clone();
     let cancellation = Arc::new(AtomicBool::new(false));
@@ -871,6 +887,7 @@ pub(super) fn start_server_inner(
         host_endpoint_id,
         session_id,
         continued_session: continuation.is_some(),
+        invite_required,
         host_left: AtomicBool::new(false),
         connections: Mutex::new(std::collections::HashMap::new()),
         commit_drain: Mutex::new(None),
@@ -1128,9 +1145,10 @@ pub(super) fn connect_all_provisional_seats(context: &ServerContext) {
 ///
 /// Snapshot transitions expire into eviction plus a commit for the peers that
 /// remain; the ready barrier expires into eviction plus a start for the peers
-/// that loaded. Both are no-ops on a tick where nothing is pending, so one
-/// ticker serves both. Eviction is safe because an evicted seat keeps its
-/// authenticated owner and re-admits from an authoritative snapshot.
+/// that loaded; parked seat reservations expire at their TTL (decision D-b),
+/// freeing the seat number. All are no-ops on a tick where nothing is pending,
+/// so one ticker serves all. Eviction is safe because an evicted seat keeps
+/// its authenticated owner and re-admits from an authoritative snapshot.
 async fn run_barrier_watchdog(context: Arc<ServerContext>) {
     let mut ticker = tokio::time::interval(Duration::from_millis(500));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1142,6 +1160,19 @@ async fn run_barrier_watchdog(context: Arc<ServerContext>) {
         let (committed, begin) = {
             let mut peers = context.peers.lock();
             let now_ms = elapsed_ms(&context);
+            // Decision D-b: parked reservations older than the TTL expire
+            // here, on the existing watchdog cadence, freeing their seat
+            // numbers for reuse by fresh claims.
+            let expired_seats = peers
+                .sessions
+                .expire_parked_seats_at(i64::try_from(now_ms).unwrap_or(i64::MAX));
+            if !expired_seats.is_empty() {
+                tracing::warn!(
+                    expired = ?expired_seats,
+                    ttl_ms = PARKED_SEAT_BUDGET_MS,
+                    "multiplayer: parked seat reservations expired; seat numbers are reusable"
+                );
+            }
             if let Some(expired) = peers.transitions.expire(now_ms) {
                 tracing::warn!(
                     transition = ?expired.id,
@@ -1257,13 +1288,14 @@ pub(super) async fn handle_incoming_peer(
         }
     }
 
-    let (seat_claim, mut write_rx) = match prepare_peer_session(&context, owner, &nickname) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            reject_opening(&mut send, &error.to_string()).await;
-            return Err(error);
-        }
-    };
+    let (seat_claim, mut write_rx) =
+        match prepare_peer_session(&context, owner, &nickname, browser_auth.is_some()) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                reject_opening(&mut send, &error.to_string()).await;
+                return Err(error);
+            }
+        };
     let session_generation = seat_claim.generation;
     let assigned_seat = PlayerId(seat_claim.seat);
     context
@@ -1309,6 +1341,7 @@ pub(super) fn prepare_peer_session(
     context: &ServerContext,
     owner: PeerOwner,
     nickname: &str,
+    ticket_authenticated: bool,
 ) -> Result<(SeatClaim, UnboundedReceiver<NetMsg>), MultiplayerError> {
     // A connection that was in flight when shutdown retired this generation
     // must not claim a seat on a mission whose accept loop is already closed
@@ -1322,7 +1355,23 @@ pub(super) fn prepare_peer_session(
     // Claim/reclaim a seat by authenticated owner, never by editable nickname.
     let seat_claim = {
         let mut p = context.peers.lock();
+        // Expire under the authority lock, before the known-owner and
+        // fresh-claim decisions: a reservation the watchdog has not swept
+        // yet must not resurrect an expired owner or hide a freed seat.
+        let expired_seats = p
+            .sessions
+            .expire_parked_seats_at(i64::try_from(elapsed_ms(context)).unwrap_or(i64::MAX));
+        if !expired_seats.is_empty() {
+            tracing::warn!(
+                expired = ?expired_seats,
+                ttl_ms = PARKED_SEAT_BUDGET_MS,
+                "multiplayer: parked seat reservations expired; seat numbers are reusable"
+            );
+        }
         let returning_seat = p.sessions.owner_seat(owner);
+        if context.invite_required && returning_seat.is_none() && !ticket_authenticated {
+            return Err(invite_required_rejection());
+        }
         if let Some(transition) = p.transitions.pending()
             && !returning_seat.is_some_and(|seat| transition.awaiting.contains(&seat))
         {
@@ -1451,8 +1500,12 @@ pub(super) fn prepare_peer_session(
     })();
     if let Err(error) = opening_result {
         let mut p = context.peers.lock();
-        p.sessions
-            .release_seat_if_owner(assigned_seat_u8, owner, session_generation);
+        p.sessions.release_seat_if_owner_at(
+            assigned_seat_u8,
+            owner,
+            session_generation,
+            i64::try_from(elapsed_ms(context)).unwrap_or(i64::MAX),
+        );
         return Err(error);
     }
 
@@ -1472,11 +1525,15 @@ pub(super) fn release_peer_session(
     let assigned_seat_u8 = assigned_seat.0;
     // On disconnect, park the authenticated owner identity so a future
     // reconnect reclaims the same deterministic seat. Nicknames are labels.
+    // The park time starts the decision D-b TTL for this reservation.
     let release = {
         let mut p = context.peers.lock();
-        let release = p
-            .sessions
-            .release_seat_if_owner(assigned_seat_u8, owner, session_generation);
+        let release = p.sessions.release_seat_if_owner_at(
+            assigned_seat_u8,
+            owner,
+            session_generation,
+            i64::try_from(elapsed_ms(context)).unwrap_or(i64::MAX),
+        );
         if release.is_some() {
             retain_transition_peer_for_reconnect(&mut p, assigned_seat_u8);
         }
@@ -1640,13 +1697,39 @@ pub(super) async fn reject_opening(send: &mut SendStream, reason: &str) {
     }
 }
 
+/// Typed rejection for a fresh seat on an invite-required host (decision
+/// D-a). `handle_incoming_peer` sends it to the peer as `NetMsg::Reject`.
+pub(super) fn invite_required_rejection() -> MultiplayerError {
+    MultiplayerError::Invitation(
+        "this host requires a multiplayer invitation for new seats; \
+         join with a browser join link or --join <ticket>"
+            .into(),
+    )
+}
+
 pub(super) fn authenticate_peer(
     context: &ServerContext,
     remote_id: EndpointId,
     browser_auth: Option<&BrowserPeerAuth>,
 ) -> Result<PeerOwner, MultiplayerError> {
+    let native_owner = PeerOwner::Native(*remote_id.as_bytes());
     let Some(auth) = browser_auth else {
-        return Ok(PeerOwner::Native(*remote_id.as_bytes()));
+        if context.invite_required {
+            // Expire first so a reservation past its TTL cannot masquerade
+            // as a known owner (decision D-b); the watchdog sweep is the
+            // background path, this keeps the admission decision exact.
+            let known_owner = {
+                let mut peers = context.peers.lock();
+                peers
+                    .sessions
+                    .expire_parked_seats_at(i64::try_from(elapsed_ms(context)).unwrap_or(i64::MAX));
+                peers.sessions.owner_seat(native_owner).is_some()
+            };
+            if !known_owner {
+                return Err(invite_required_rejection());
+            }
+        }
+        return Ok(native_owner);
     };
     let ticket =
         crate::multiplayer::join_ticket::BrowserJoinTicket::decode_authenticated(&auth.join_code)?;
@@ -1664,11 +1747,26 @@ pub(super) fn authenticate_peer(
             "browser invitation belongs to another hosted mission".into(),
         ));
     }
-    let owner = PeerOwner::Browser(auth.durable_public_key);
-    let use_kind = if context.peers.lock().sessions.owner_seat(owner).is_some() {
-        crate::multiplayer::join_ticket::InvitationUse::RedeemedReconnect
+    // A native client presenting a ticket signs the seat proof with its
+    // transport key, so its durable key *is* the QUIC-authenticated remote
+    // id. Map it to the native owner it proved possession of; every other
+    // presenter keeps its separate durable browser identity. The signature
+    // check below binds both forms to this exact transport.
+    let owner = if auth.durable_public_key == *remote_id.as_bytes() {
+        native_owner
     } else {
-        crate::multiplayer::join_ticket::InvitationUse::Initial
+        PeerOwner::Browser(auth.durable_public_key)
+    };
+    let use_kind = {
+        let mut peers = context.peers.lock();
+        peers
+            .sessions
+            .expire_parked_seats_at(i64::try_from(elapsed_ms(context)).unwrap_or(i64::MAX));
+        if peers.sessions.owner_seat(owner).is_some() {
+            crate::multiplayer::join_ticket::InvitationUse::RedeemedReconnect
+        } else {
+            crate::multiplayer::join_ticket::InvitationUse::Initial
+        }
     };
     ticket.validate_use_at(try_current_epoch_ms()? / 1000, use_kind)?;
     let public_key = iroh::PublicKey::from_bytes(&auth.durable_public_key).map_err(|error| {

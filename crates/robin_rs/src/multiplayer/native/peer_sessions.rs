@@ -9,19 +9,33 @@ use super::{
 use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::server_protocol::PARKED_SEAT_BUDGET_MS;
+
+/// One disconnected seat kept for its authenticated owner to reclaim within
+/// [`PARKED_SEAT_BUDGET_MS`] of the disconnect (decision D-b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct ParkedSeat {
+    seat: u8,
+    /// Monotonic milliseconds (host `started` clock, see `elapsed_ms` in the
+    /// server module) at which the seat was parked. Signed so a reservation
+    /// carried across a mission continuation can be translated to before the
+    /// replacement transport's clock zero while keeping its original age.
+    parked_at_ms: i64,
+}
+
 /// Runtime authority cannot be restored from diagnostic serialization.
 #[derive(serde::Serialize)]
 pub(super) struct PeerSessions {
     next_seat: u8,
     seats: HashMap<u8, ServerSeat>,
     #[serde(serialize_with = "serialize_reservations")]
-    disconnected_seats: HashMap<PeerOwner, u8>,
+    disconnected_seats: HashMap<PeerOwner, ParkedSeat>,
     next_session_generation: u64,
     expected_players: u32,
 }
 
 fn serialize_reservations<S: serde::Serializer>(
-    reservations: &HashMap<PeerOwner, u8>,
+    reservations: &HashMap<PeerOwner, ParkedSeat>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     // JSON cannot use the tagged authenticated-owner identity as an object key.
@@ -235,13 +249,32 @@ impl PeerSessions {
     }
 
     pub(super) fn owner_seats(&self) -> HashMap<PeerOwner, u8> {
-        let mut owners = self.disconnected_seats.clone();
-        let mut occupied = owners.values().copied().collect::<HashSet<_>>();
-        assert_eq!(
-            occupied.len(),
-            owners.len(),
-            "duplicate retained seat ownership"
-        );
+        self.continuation_reservations_at(0).0
+    }
+
+    /// Seat map plus, for seats already parked, how long each has been parked
+    /// at `now_ms`. Active seats carry no age: they park at the handoff
+    /// instant itself. Ages (not raw clock values) cross a continuation, so
+    /// they survive the replacement transport's fresh monotonic clock.
+    pub(super) fn continuation_reservations_at(
+        &self,
+        now_ms: i64,
+    ) -> (HashMap<PeerOwner, u8>, HashMap<PeerOwner, i64>) {
+        let mut owners = HashMap::with_capacity(self.disconnected_seats.len() + self.seats.len());
+        let mut parked_age_ms = HashMap::with_capacity(self.disconnected_seats.len());
+        let mut occupied = HashSet::with_capacity(owners.capacity());
+        for (&owner, parked) in &self.disconnected_seats {
+            assert!(
+                occupied.insert(parked.seat),
+                "duplicate retained seat ownership"
+            );
+            assert_eq!(
+                owners.insert(owner, parked.seat),
+                None,
+                "owner has multiple seat claims"
+            );
+            parked_age_ms.insert(owner, now_ms.saturating_sub(parked.parked_at_ms).max(0));
+        }
         for (&seat, session) in &self.seats {
             assert!(
                 occupied.insert(seat),
@@ -253,7 +286,42 @@ impl PeerSessions {
                 "owner has multiple seat claims"
             );
         }
-        owners
+        (owners, parked_age_ms)
+    }
+
+    /// Expire parked reservations at or past the TTL, freeing their seat
+    /// numbers for reuse. Returns the expired `(owner, seat)` pairs sorted
+    /// by seat. Active seats are never expired here: a seat the ready
+    /// barrier evicted keeps its authenticated owner in `seats`.
+    pub(super) fn expire_parked_seats_at(&mut self, now_ms: i64) -> Vec<(PeerOwner, u8)> {
+        let ttl_ms = i64::try_from(PARKED_SEAT_BUDGET_MS).unwrap_or(i64::MAX);
+        let mut expired = self
+            .disconnected_seats
+            .iter()
+            .filter_map(|(&owner, parked)| {
+                (now_ms.saturating_sub(parked.parked_at_ms) >= ttl_ms)
+                    .then_some((owner, parked.seat))
+            })
+            .collect::<Vec<_>>();
+        expired.sort_unstable_by_key(|(_, seat)| *seat);
+        for (owner, _) in &expired {
+            self.disconnected_seats.remove(owner);
+        }
+        expired
+    }
+
+    /// The lowest seat number no active or parked owner holds, below the
+    /// configured player count. Seat 0 is the host and is never allocated.
+    fn lowest_free_seat(&self) -> Option<u8> {
+        let occupied = self
+            .seats
+            .keys()
+            .copied()
+            .chain(self.disconnected_seats.values().map(|parked| parked.seat))
+            .collect::<HashSet<_>>();
+        (1..self.expected_players)
+            .filter_map(|seat| u8::try_from(seat).ok())
+            .find(|seat| !occupied.contains(seat))
     }
 
     pub(super) fn new(expected_players: u32) -> Self {
@@ -278,7 +346,25 @@ impl PeerSessions {
         Self {
             next_seat,
             seats: HashMap::new(),
-            disconnected_seats: continuation.owner_seats.clone(),
+            // A reservation's age at handoff becomes a negative offset from
+            // this transport's clock zero, so the TTL still measures from
+            // the original disconnect across the continuation (decision
+            // D-b). Owners active at handoff have no recorded age and park
+            // at the handoff instant.
+            disconnected_seats: continuation
+                .owner_seats
+                .iter()
+                .map(|(&owner, &seat)| {
+                    let age = continuation.parked_age_ms.get(&owner).copied().unwrap_or(0);
+                    (
+                        owner,
+                        ParkedSeat {
+                            seat,
+                            parked_at_ms: -age,
+                        },
+                    )
+                })
+                .collect(),
             next_session_generation: 1,
             expected_players: continuation.expected_players,
         }
@@ -288,7 +374,11 @@ impl PeerSessions {
         self.seats
             .iter()
             .find_map(|(&seat, session)| (session.owner == owner).then_some(seat))
-            .or_else(|| self.disconnected_seats.get(&owner).copied())
+            .or_else(|| {
+                self.disconnected_seats
+                    .get(&owner)
+                    .map(|parked| parked.seat)
+            })
     }
 
     pub(super) fn claim_seat(
@@ -315,12 +405,15 @@ impl PeerSessions {
             (active, SeatClaimKind::ActiveReplacement)
         } else if let Some(disconnected) = self.disconnected_seats.remove(&owner) {
             assert!(
-                !self.seats.contains_key(&disconnected),
+                !self.seats.contains_key(&disconnected.seat),
                 "retained seat already has an active owner"
             );
-            (disconnected, SeatClaimKind::Reconnect)
+            (disconnected.seat, SeatClaimKind::Reconnect)
         } else {
-            if self.next_seat as u32 >= self.expected_players {
+            // Fresh claims reuse the lowest free seat number, so a seat
+            // freed by TTL expiry (decision D-b) is handed out again instead
+            // of stranding it behind the monotonic high-water mark.
+            let Some(next) = self.lowest_free_seat() else {
                 return Err(MultiplayerError::Handshake(
                     format!(
                         "multiplayer session already has its configured {} players",
@@ -328,11 +421,11 @@ impl PeerSessions {
                     )
                     .into(),
                 ));
-            }
-            let next = self.next_seat;
-            self.next_seat = next
-                .checked_add(1)
-                .ok_or_else(|| MultiplayerError::LocalState("multiplayer seat overflow".into()))?;
+            };
+            self.next_seat =
+                self.next_seat.max(next.checked_add(1).ok_or_else(|| {
+                    MultiplayerError::LocalState("multiplayer seat overflow".into())
+                })?);
             (next, SeatClaimKind::Fresh)
         };
         self.next_session_generation = next_generation;
@@ -359,11 +452,15 @@ impl PeerSessions {
         })
     }
 
-    pub(super) fn release_seat_if_owner(
+    /// Park a released seat at `now_ms` (host monotonic clock). The seat
+    /// stays reserved for this owner until [`Self::expire_parked_seats_at`]
+    /// sweeps it at the TTL (decision D-b).
+    pub(super) fn release_seat_if_owner_at(
         &mut self,
         seat: u8,
         owner: PeerOwner,
         generation: u64,
+        now_ms: i64,
     ) -> Option<bool> {
         let session = self.seats.get(&seat)?;
         if session.generation != generation || session.owner != owner {
@@ -373,8 +470,30 @@ impl PeerSessions {
             .seats
             .remove(&seat)
             .expect("matched active seat exists");
-        assert_eq!(self.disconnected_seats.insert(owner, seat), None);
+        assert_eq!(
+            self.disconnected_seats.insert(
+                owner,
+                ParkedSeat {
+                    seat,
+                    parked_at_ms: now_ms,
+                }
+            ),
+            None
+        );
         Some(session.sim_connected)
+    }
+
+    /// Test compatibility wrapper parking at the clock origin. Production
+    /// releases must use [`Self::release_seat_if_owner_at`] with the host
+    /// monotonic clock so the TTL measures the real disconnect.
+    #[cfg(test)]
+    pub(super) fn release_seat_if_owner(
+        &mut self,
+        seat: u8,
+        owner: PeerOwner,
+        generation: u64,
+    ) -> Option<bool> {
+        self.release_seat_if_owner_at(seat, owner, generation, 0)
     }
 
     pub(super) fn expected_players(&self) -> u32 {
@@ -789,5 +908,168 @@ mod tests {
         assert!(decoded.sender.is_none());
         assert_eq!(decoded.owner, peers.sessions.seats[&1].owner);
         assert_eq!(decoded.generation, peers.sessions.seats[&1].generation);
+    }
+
+    const PARKED_TTL_MS: i64 = 15 * 60 * 1_000;
+
+    #[test]
+    fn parked_seat_expires_after_ttl_and_number_is_reused() {
+        let mut sessions = PeerSessions::new(3);
+        let owner = PeerOwner::Native([7; 32]);
+        let (sender, _receiver) = unbounded_channel();
+        let claim = sessions.claim_seat(owner, "first", sender).unwrap();
+        assert_eq!(claim.seat, 1);
+        assert_eq!(
+            sessions.release_seat_if_owner_at(claim.seat, owner, claim.generation, 10_000),
+            Some(false)
+        );
+        // One millisecond short of the TTL the reservation still stands.
+        assert!(
+            sessions
+                .expire_parked_seats_at(10_000 + PARKED_TTL_MS - 1)
+                .is_empty()
+        );
+        assert_eq!(sessions.owner_seat(owner), Some(1));
+        // At the TTL the reservation expires and frees seat 1.
+        assert_eq!(
+            sessions.expire_parked_seats_at(10_000 + PARKED_TTL_MS),
+            vec![(owner, 1)]
+        );
+        assert_eq!(sessions.owner_seat(owner), None);
+        let (sender, _receiver) = unbounded_channel();
+        let reused = sessions
+            .claim_seat(PeerOwner::Native([8; 32]), "second", sender)
+            .unwrap();
+        assert_eq!(reused.seat, 1, "the freed seat number is reused");
+        assert_eq!(reused.kind, SeatClaimKind::Fresh);
+    }
+
+    #[test]
+    fn parked_seat_within_ttl_reclaims_same_number() {
+        let mut sessions = PeerSessions::new(3);
+        let owner = PeerOwner::Native([7; 32]);
+        let (sender, _receiver) = unbounded_channel();
+        let claim = sessions.claim_seat(owner, "first", sender).unwrap();
+        assert_eq!(
+            sessions.release_seat_if_owner_at(claim.seat, owner, claim.generation, 5_000),
+            Some(false)
+        );
+        // A fresh owner cannot take the parked seat within the TTL.
+        let (sender, _receiver) = unbounded_channel();
+        let other = sessions
+            .claim_seat(PeerOwner::Native([8; 32]), "other", sender)
+            .unwrap();
+        assert_eq!(other.seat, 2);
+        assert!(
+            sessions
+                .expire_parked_seats_at(5_000 + PARKED_TTL_MS - 1)
+                .is_empty()
+        );
+        let (sender, _receiver) = unbounded_channel();
+        let reclaimed = sessions.claim_seat(owner, "returned", sender).unwrap();
+        assert_eq!(reclaimed.seat, 1);
+        assert_eq!(reclaimed.kind, SeatClaimKind::Reconnect);
+    }
+
+    #[test]
+    fn expired_owner_cannot_reclaim_after_reuse() {
+        let mut sessions = PeerSessions::new(2);
+        let expired_owner = PeerOwner::Native([7; 32]);
+        let (sender, _receiver) = unbounded_channel();
+        let claim = sessions.claim_seat(expired_owner, "first", sender).unwrap();
+        assert_eq!(
+            sessions.release_seat_if_owner_at(claim.seat, expired_owner, claim.generation, 0),
+            Some(false)
+        );
+        assert_eq!(
+            sessions.expire_parked_seats_at(PARKED_TTL_MS),
+            vec![(expired_owner, 1)]
+        );
+        let (sender, _receiver) = unbounded_channel();
+        let replacement = sessions
+            .claim_seat(PeerOwner::Native([8; 32]), "replacement", sender)
+            .unwrap();
+        assert_eq!(replacement.seat, 1);
+        assert_ne!(replacement.generation, claim.generation);
+        // The stale owner's generation cannot release or authorize against
+        // the replacement session that reused its seat.
+        assert_eq!(
+            sessions.release_seat_if_owner_at(
+                1,
+                expired_owner,
+                claim.generation,
+                PARKED_TTL_MS + 1
+            ),
+            None
+        );
+        assert!(matches!(
+            sessions.authorize_session(PlayerId(1), claim.generation),
+            Err(PeerDispatchFailure::Inactive {
+                kind: InactivePeerSession::Superseded { .. },
+                ..
+            })
+        ));
+        assert_eq!(sessions.owner_seat(expired_owner), None);
+        // With the roster full again, the expired owner has no seat to take.
+        let (sender, _receiver) = unbounded_channel();
+        assert!(sessions.claim_seat(expired_owner, "stale", sender).is_err());
+        assert_eq!(sessions.owner_seat(PeerOwner::Native([8; 32])), Some(1));
+    }
+
+    #[test]
+    fn continuation_preserves_reservation_until_ttl() {
+        let mut sessions = PeerSessions::new(3);
+        let parked_owner = PeerOwner::Native([7; 32]);
+        let active_owner = PeerOwner::Native([8; 32]);
+        let (sender, _receiver) = unbounded_channel();
+        let claim = sessions.claim_seat(parked_owner, "first", sender).unwrap();
+        assert_eq!(
+            sessions.release_seat_if_owner_at(claim.seat, parked_owner, claim.generation, 10_000),
+            Some(false)
+        );
+        let (sender, _receiver) = unbounded_channel();
+        let active = sessions.claim_seat(active_owner, "active", sender).unwrap();
+        assert_eq!(active.seat, 2);
+
+        // Handoff at t=25_000: the parked seat has already aged 15 s, the
+        // active seat parks at the handoff instant.
+        let (owner_seats, parked_age_ms) = sessions.continuation_reservations_at(25_000);
+        assert_eq!(parked_age_ms.get(&parked_owner), Some(&15_000));
+        assert!(!parked_age_ms.contains_key(&active_owner));
+        let continuation = HostSessionContinuation {
+            host_endpoint_id: iroh::SecretKey::from_bytes(&[3; 32]).public(),
+            session_id: robin_engine::multiplayer::MultiplayerSessionId([4; 32]),
+            expected_players: 3,
+            owner_seats,
+            parked_age_ms,
+            invite_required: true,
+            relay_url: None,
+        };
+        let mut restored = PeerSessions::from_continuation(&continuation);
+        assert_eq!(restored.owner_seat(parked_owner), Some(1));
+        assert_eq!(restored.owner_seat(active_owner), Some(2));
+        // The replacement transport's clock starts at zero; the parked
+        // reservation still expires TTL after its original disconnect.
+        assert!(
+            restored
+                .expire_parked_seats_at(PARKED_TTL_MS - 15_000 - 1)
+                .is_empty()
+        );
+        assert_eq!(
+            restored.expire_parked_seats_at(PARKED_TTL_MS - 15_000),
+            vec![(parked_owner, 1)]
+        );
+        // The handoff-active owner's reservation survives, and the freed
+        // seat number is reusable by a fresh owner.
+        let (sender, _receiver) = unbounded_channel();
+        let reclaimed = restored.claim_seat(active_owner, "active", sender).unwrap();
+        assert_eq!(reclaimed.seat, 2);
+        assert_eq!(reclaimed.kind, SeatClaimKind::Reconnect);
+        let (sender, _receiver) = unbounded_channel();
+        let reused = restored
+            .claim_seat(PeerOwner::Native([9; 32]), "fresh", sender)
+            .unwrap();
+        assert_eq!(reused.seat, 1);
+        assert_eq!(reused.kind, SeatClaimKind::Fresh);
     }
 }

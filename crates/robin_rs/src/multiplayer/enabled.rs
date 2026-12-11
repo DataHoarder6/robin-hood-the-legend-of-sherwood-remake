@@ -36,7 +36,8 @@ pub(super) mod native;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     HostedModContent, MultiplayerCampaignSession, ServerChannels, ServerConfig, ServerHandle,
-    connect_client, connect_client_in_campaign, start_server_in_campaign,
+    connect_client, connect_client_in_campaign, connect_client_in_campaign_with_ticket,
+    start_server_in_campaign,
 };
 
 #[cfg(target_arch = "wasm32")]

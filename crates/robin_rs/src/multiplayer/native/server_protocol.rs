@@ -44,6 +44,12 @@ pub(super) fn bounded_input_target_frame(server_frame: u32, origin_frame: u32) -
         .min(ceiling)
 }
 
+/// How long a disconnected seat stays reserved for its authenticated owner
+/// (decision D-b). After this budget the reservation expires and the seat
+/// number is reusable by a new owner; generation guards keep the expired
+/// owner's stale streams from interfering with the replacement seat.
+pub(super) const PARKED_SEAT_BUDGET_MS: u64 = 15 * 60 * 1_000;
+
 #[cfg(test)]
 mod tests {
     use super::*;

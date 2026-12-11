@@ -50,6 +50,28 @@ pub(super) async fn establish(
     } else if let Some(addr) = args.multiplayer.connect.as_deref() {
         let (mut channels, in_tx, out_rx, _client_frame_cursor, _client_snapshot) =
             NetChannels::new();
+        // A `--join` launch already carries its canonical ticket on the
+        // route; present it natively so invite-required hosts (decision
+        // D-a) admit this fresh seat. Bare `--connect` launches stay bare.
+        #[cfg(not(target_arch = "wasm32"))]
+        let connection = match args.multiplayer.join.as_deref() {
+            Some(join_code) => crate::multiplayer::connect_client_in_campaign_with_ticket(
+                campaign,
+                addr,
+                nickname.clone(),
+                in_tx,
+                out_rx,
+                join_code,
+            ),
+            None => crate::multiplayer::connect_client_in_campaign(
+                campaign,
+                addr,
+                nickname.clone(),
+                in_tx,
+                out_rx,
+            ),
+        };
+        #[cfg(target_arch = "wasm32")]
         let connection = crate::multiplayer::connect_client_in_campaign(
             campaign,
             addr,
