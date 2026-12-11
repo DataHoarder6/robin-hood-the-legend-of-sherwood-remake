@@ -164,14 +164,13 @@ fn pending_sequence_animation_starts_after_entity_hourglass_boundary() {
 }
 
 #[test]
-#[should_panic(expected = "Entity::Net has invalid ObjectType::None")]
-fn inactive_unsupported_net_mapping_panics_before_owner_slot_retention() {
+fn unsupported_net_object_type_is_refused_without_panicking_the_tick() {
     let mut engine = EngineInner::new();
-    engine.add_test_entity(Entity::Net(crate::element::ElementNet {
+    let id = engine.add_test_entity(Entity::Net(crate::element::ElementNet {
         element: {
             let mut initial_element = crate::element::ElementData::default();
             initial_element.kind = crate::element::ElementKind::ObjectNet;
-            initial_element.active = false;
+            initial_element.active = true;
             initial_element
         },
         object: crate::element::ObjectData {
@@ -181,11 +180,22 @@ fn inactive_unsupported_net_mapping_panics_before_owner_slot_retention() {
         projectile: Default::default(),
         net: Default::default(),
     }));
+    // The full tick must survive: the slot is logged and deactivated in
+    // place, never removed, and no net update runs for it.
     engine.perform_hourglass(
         &mut HostDisplayState::default(),
         &mut InputState::default(),
         &LevelAssets::new(),
         &mut DevState::default(),
+    );
+    let entity = engine.ent(id);
+    assert!(
+        !entity.is_active(),
+        "unsupported net slot must be deactivated, not left ticking"
+    );
+    assert!(
+        matches!(entity, Entity::Net(_)),
+        "unsupported net slot must remain as an inactive tombstone"
     );
 }
 

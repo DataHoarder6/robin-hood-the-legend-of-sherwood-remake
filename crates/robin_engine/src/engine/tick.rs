@@ -2059,11 +2059,72 @@ impl EngineInner {
         retain_calls
     }
 
+    /// Refuse a projectile/net creation slot whose `ObjectType` has no
+    /// Original concrete class: name the refusal in the log (only on the
+    /// active -> inactive transition, so a tombstone revisited next frame does
+    /// not repeat it) and deactivate the slot in place, like a terminal
+    /// element update. The entity is never removed from its slot, so
+    /// outstanding references stay valid. Inventing a subtype update for an
+    /// unmapped type would fabricate behaviour the loaded object never had,
+    /// so nothing else runs for this slot.
+    fn refuse_unsupported_projectile_or_net(&mut self, id: EntityId) {
+        let Some(entity) = self.get_entity_mut(id) else {
+            return;
+        };
+        let (kind, object_type) = match entity {
+            Entity::Projectile(projectile) => ("projectile", projectile.object.object_type),
+            Entity::Net(net) => ("net", net.object.object_type),
+            _ => return,
+        };
+        if entity.element_data_mut().active {
+            tracing::error!(
+                entity = ?id,
+                kind,
+                object_type = ?object_type,
+                "unsupported projectile/net ObjectType with no Original concrete class; deactivating slot without running a subtype update"
+            );
+            entity.element_data_mut().active = false;
+        }
+    }
+
     fn tick_non_actor_owner(&mut self, tcx: TickCtx<'_>, owner: EntityId) {
         let _detail = entity_system_detail_guard(EntitySystemDetail::StaticOwners);
 
         use crate::element::OriginalHourglassClass as Class;
 
+        // `original_hourglass_class` panics on a projectile/net slot whose
+        // `ObjectType` has no Original concrete class. Refuse such a slot
+        // here, before that call, so an impossible Rust kind/ObjectType
+        // pairing deactivates instead of panicking the tick. Direct callers
+        // of `tick_projectile_or_net_hourglass` are refused there as well.
+        match self.get_entity(owner) {
+            Some(Entity::Projectile(projectile))
+                if !matches!(
+                    projectile.object.object_type,
+                    crate::element::ObjectType::Arrow
+                        | crate::element::ObjectType::Apple
+                        | crate::element::ObjectType::Stone
+                        | crate::element::ObjectType::Purse
+                        | crate::element::ObjectType::Coin
+                        | crate::element::ObjectType::WaspNest
+                        | crate::element::ObjectType::BonusWaspNest
+                        | crate::element::ObjectType::Wasp
+                ) =>
+            {
+                self.refuse_unsupported_projectile_or_net(owner);
+                return;
+            }
+            Some(Entity::Net(net))
+                if !matches!(
+                    net.object.object_type,
+                    crate::element::ObjectType::Net | crate::element::ObjectType::BonusNet
+                ) =>
+            {
+                self.refuse_unsupported_projectile_or_net(owner);
+                return;
+            }
+            _ => {}
+        }
         // The mobile master/child
         // boundary runs before the independent static owner, followed
         // by projectile/net dispatch.
@@ -2178,13 +2239,30 @@ impl EngineInner {
     /// projectile/net creation slot.  Entity kind and `ObjectType` together
     /// are the Rust vtable: accepting any other pairing here would fabricate
     /// subtype behaviour that the loaded object never had.
+    ///
+    /// Repo evidence bounds the provable headings to the eight projectile
+    /// object types (`Arrow`, `Apple`, `Stone`, `Purse`, `Coin`, `WaspNest`,
+    /// `BonusWaspNest`, `Wasp` — see the `spawn_*` constructors in
+    /// `bow_shot/projectile.rs` and `Entity::original_hourglass_class`) and
+    /// the two net types.  Every remaining `ObjectType` variant is a
+    /// Bonus/Scroll/Ale/Cape heading, a virtual marker, or the `None`
+    /// default, and has no Original projectile/net concrete class: no tick
+    /// handler can be authored for such a pairing here.  The owner walk
+    /// (`tick_non_actor_owner`) refuses the pairing before its
+    /// `original_hourglass_class` lookup; this entry point is also called
+    /// directly, so an unmapped slot is refused here as well — logged and
+    /// retired as an inactive tombstone rather than fabricating a subtype
+    /// update or panicking the frame.
     pub(super) fn tick_projectile_or_net_hourglass(&mut self, tcx: TickCtx<'_>, id: EntityId) {
         let Some(entity) = self.get_entity(id) else {
             return;
         };
-        // Validate the Rust kind/ObjectType vtable pairing before the base
-        // inactive-removal rule. Otherwise an impossible inactive object
-        // silently disappears while the same active object panics.
+        // Refuse an impossible Rust kind/ObjectType pairing before the base
+        // inactive-removal rule, consistent with `tick_non_actor_owner`.
+        // Otherwise an impossible inactive object silently disappears while
+        // the same active object would have had to fabricate subtype
+        // behaviour.  This entry point is also called directly, so its own
+        // pre-check cannot rely on the owner walk having run first.
         match entity {
             Entity::Projectile(projectile)
                 if !matches!(
@@ -2199,10 +2277,8 @@ impl EngineInner {
                         | crate::element::ObjectType::Wasp
                 ) =>
             {
-                panic!(
-                    "projectile entity {id:?} has unsupported ObjectType::{:?}; TODO(PA-013): map its Original concrete class",
-                    projectile.object.object_type
-                )
+                self.refuse_unsupported_projectile_or_net(id);
+                return;
             }
             Entity::Net(net)
                 if !matches!(
@@ -2210,10 +2286,8 @@ impl EngineInner {
                     crate::element::ObjectType::Net | crate::element::ObjectType::BonusNet
                 ) =>
             {
-                panic!(
-                    "net entity {id:?} has unsupported ObjectType::{:?}; expected Net or BonusNet",
-                    net.object.object_type
-                )
+                self.refuse_unsupported_projectile_or_net(id);
+                return;
             }
             _ => {}
         }
@@ -2260,8 +2334,12 @@ impl EngineInner {
                     self.tick_wasp_nest_or_wasp(tcx, id);
                     base_active
                 }
-                unsupported => panic!(
-                    "projectile entity {id:?} has unsupported ObjectType::{unsupported:?}; TODO(PA-013): map its Original concrete class"
+                // Unreachable: the pre-check above already refused every
+                // variant outside the provable headings (see the fn docs).
+                // `unreachable!` keeps a future `ObjectType` variant from
+                // silently inheriting this arm instead of failing loudly.
+                _ => unreachable!(
+                    "projectile entity {id:?} passed the PA-013 pre-check with an unmapped ObjectType"
                 ),
             }
         } else {
@@ -2270,8 +2348,8 @@ impl EngineInner {
                     self.tick_net(tcx, id);
                     true
                 }
-                unsupported => panic!(
-                    "net entity {id:?} has unsupported ObjectType::{unsupported:?}; expected Net or BonusNet"
+                _ => unreachable!(
+                    "net entity {id:?} passed the PA-013 pre-check with an unmapped ObjectType"
                 ),
             }
         };

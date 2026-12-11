@@ -227,14 +227,13 @@ fn earlier_projectile_runs_before_later_bow_release_and_spawned_arrow_runs_again
 }
 
 #[test]
-#[should_panic(expected = "no original-game concrete-kind mapping for ObjectType::None")]
-fn inactive_unsupported_projectile_mapping_panics_before_owner_slot_retention() {
+fn unsupported_projectile_object_type_is_refused_without_panicking_the_tick() {
     let mut engine = EngineInner::new();
-    engine.add_test_entity(Entity::Projectile(crate::element::ElementProjectile {
+    let id = engine.add_test_entity(Entity::Projectile(crate::element::ElementProjectile {
         element: {
             let mut initial_element = crate::element::ElementData::default();
             initial_element.kind = crate::element::ElementKind::ObjectProjectile;
-            initial_element.active = false;
+            initial_element.active = true;
             initial_element
         },
         object: crate::element::ObjectData {
@@ -243,12 +242,202 @@ fn inactive_unsupported_projectile_mapping_panics_before_owner_slot_retention() 
         },
         projectile: Default::default(),
     }));
+    // The full tick must survive: the slot is logged and deactivated in
+    // place, never removed, and no subtype update runs for it.
     engine.perform_hourglass(
         &mut HostDisplayState::default(),
         &mut InputState::default(),
         &LevelAssets::new(),
         &mut DevState::default(),
     );
+    let entity = engine.ent(id);
+    assert!(
+        !entity.is_active(),
+        "unsupported projectile slot must be deactivated, not left ticking"
+    );
+    assert!(
+        matches!(entity, Entity::Projectile(_)),
+        "unsupported projectile slot must remain as an inactive tombstone"
+    );
+    // Direct entry-point callers get the same refusal.
+    let direct = engine.add_test_entity(Entity::Projectile(crate::element::ElementProjectile {
+        element: {
+            let mut initial_element = crate::element::ElementData::default();
+            initial_element.kind = crate::element::ElementKind::ObjectProjectile;
+            initial_element.active = true;
+            initial_element
+        },
+        object: crate::element::ObjectData {
+            object_type: crate::element::ObjectType::BonusApple,
+            ..Default::default()
+        },
+        projectile: Default::default(),
+    }));
+    engine.tick_projectile_or_net_hourglass(
+        TickCtx::new(&crate::sim_rng::test_context(), &LevelAssets::new()),
+        direct,
+    );
+    assert!(
+        !engine.ent(direct).is_active(),
+        "direct tick of an unsupported projectile must deactivate it"
+    );
+    assert!(
+        matches!(engine.ent(direct), Entity::Projectile(_)),
+        "direct-refused projectile must remain as an inactive tombstone"
+    );
+}
+
+/// Every `ObjectType` without an Original projectile/net concrete class
+/// (virtual markers, the `None` default, and every Bonus/Scroll/Ale/Cape
+/// heading whose home is another entity variant) must be refused by the
+/// direct entry point without panicking, active or inactive, and the slot
+/// must stay in place as an inactive tombstone (PA-013).
+#[test]
+fn every_unsupported_projectile_and_net_object_type_is_refused_without_panicking() {
+    use crate::element::ObjectType;
+
+    let sim = crate::sim_rng::test_context();
+    let assets = LevelAssets::new();
+    // ObjectTypes refused on both kinds. `Net`/`BonusNet` are refused only
+    // on projectiles and the eight projectile headings only on nets; those
+    // single-kind cases are covered after the main loop below.
+    let unsupported = [
+        ObjectType::None,
+        ObjectType::VirtualJumper,
+        ObjectType::VirtualListen,
+        ObjectType::Ale,
+        ObjectType::Scroll,
+        ObjectType::Cape,
+        ObjectType::BonusAmulet,
+        ObjectType::BonusAle,
+        ObjectType::BonusApple,
+        ObjectType::BonusArrow,
+        ObjectType::BonusBlazon,
+        ObjectType::BonusLambLeg,
+        ObjectType::BonusPlants,
+        ObjectType::BonusPurse,
+        ObjectType::BonusRansom,
+        ObjectType::BonusStone,
+        ObjectType::BonusAmpulla,
+        ObjectType::BonusCoronationSpoon,
+        ObjectType::BonusRichardsCrown,
+        ObjectType::BonusRoyalSeal,
+        ObjectType::BonusRoyalSceptre,
+        ObjectType::BonusDomesdayBook,
+        ObjectType::BonusSwordOfTheState,
+    ];
+
+    for object_type in unsupported {
+        for active in [true, false] {
+            let mut engine = EngineInner::new();
+            let mut projectile_element = crate::element::ElementData::default();
+            projectile_element.kind = crate::element::ElementKind::ObjectProjectile;
+            projectile_element.active = active;
+            let projectile_id =
+                engine.add_test_entity(Entity::Projectile(crate::element::ElementProjectile {
+                    element: projectile_element,
+                    object: crate::element::ObjectData {
+                        object_type,
+                        ..Default::default()
+                    },
+                    projectile: Default::default(),
+                }));
+            engine.tick_projectile_or_net_hourglass(TickCtx::new(&sim, &assets), projectile_id);
+            // A second call on the tombstone must also stay panic-free.
+            engine.tick_projectile_or_net_hourglass(TickCtx::new(&sim, &assets), projectile_id);
+            let entity = engine
+                .get_entity(projectile_id)
+                .unwrap_or_else(|| panic!("{object_type:?} projectile slot must be retained"));
+            assert!(
+                !entity.is_active(),
+                "{object_type:?} projectile (active={active}) must be retired inactive"
+            );
+
+            let mut engine = EngineInner::new();
+            let mut net_element = crate::element::ElementData::default();
+            net_element.kind = crate::element::ElementKind::ObjectNet;
+            net_element.active = active;
+            let net_id = engine.add_test_entity(Entity::Net(crate::element::ElementNet {
+                element: net_element,
+                object: crate::element::ObjectData {
+                    object_type,
+                    ..Default::default()
+                },
+                projectile: Default::default(),
+                net: Default::default(),
+            }));
+            engine.tick_projectile_or_net_hourglass(TickCtx::new(&sim, &assets), net_id);
+            engine.tick_projectile_or_net_hourglass(TickCtx::new(&sim, &assets), net_id);
+            let entity = engine
+                .get_entity(net_id)
+                .unwrap_or_else(|| panic!("{object_type:?} net slot must be retained"));
+            assert!(
+                !entity.is_active(),
+                "{object_type:?} net (active={active}) must be retired inactive"
+            );
+        }
+    }
+
+    // Single-kind refusals: the supported headings of one kind are still
+    // unmapped pairings on the other kind.
+    let projectile_only_unsupported = [ObjectType::Net, ObjectType::BonusNet];
+    let net_only_unsupported = [
+        ObjectType::Arrow,
+        ObjectType::Apple,
+        ObjectType::Stone,
+        ObjectType::Purse,
+        ObjectType::Coin,
+        ObjectType::WaspNest,
+        ObjectType::BonusWaspNest,
+        ObjectType::Wasp,
+    ];
+    for object_type in projectile_only_unsupported {
+        let mut engine = EngineInner::new();
+        let mut element = crate::element::ElementData::default();
+        element.kind = crate::element::ElementKind::ObjectProjectile;
+        element.active = true;
+        let id = engine.add_test_entity(Entity::Projectile(crate::element::ElementProjectile {
+            element,
+            object: crate::element::ObjectData {
+                object_type,
+                ..Default::default()
+            },
+            projectile: Default::default(),
+        }));
+        engine.tick_projectile_or_net_hourglass(TickCtx::new(&sim, &assets), id);
+        engine.tick_projectile_or_net_hourglass(TickCtx::new(&sim, &assets), id);
+        let entity = engine
+            .get_entity(id)
+            .unwrap_or_else(|| panic!("{object_type:?} projectile slot must be retained"));
+        assert!(
+            !entity.is_active(),
+            "{object_type:?} projectile must be retired inactive"
+        );
+    }
+    for object_type in net_only_unsupported {
+        let mut engine = EngineInner::new();
+        let mut element = crate::element::ElementData::default();
+        element.kind = crate::element::ElementKind::ObjectNet;
+        element.active = true;
+        let id = engine.add_test_entity(Entity::Net(crate::element::ElementNet {
+            element,
+            object: crate::element::ObjectData {
+                object_type,
+                ..Default::default()
+            },
+            projectile: Default::default(),
+            net: Default::default(),
+        }));
+        engine.tick_projectile_or_net_hourglass(TickCtx::new(&sim, &assets), id);
+        engine.tick_projectile_or_net_hourglass(TickCtx::new(&sim, &assets), id);
+        let entity = engine
+            .get_entity(id)
+            .unwrap_or_else(|| panic!("{object_type:?} net slot must be retained"));
+        assert!(
+            !entity.is_active(),
+            "{object_type:?} net must be retired inactive"
+        );
+    }
 }
 
 #[test]
