@@ -766,6 +766,24 @@ impl NetDrain<'_> {
                     );
                     return Ok(());
                 }
+                if frame < self.effective_frame {
+                    // Stale cached begin: this timeline has already passed
+                    // the frame it names, so it cannot be the barrier that
+                    // releases it (a legitimate barrier names the current
+                    // frame, set by snapshot adoption earlier in this drain
+                    // or a previous one). Ignore it whole — no cursor
+                    // adoption back to the named frame, no admission event.
+                    // The at-cursor duplicate is left to admission, whose
+                    // frame-aware rule in `drain_mission_network` recognises
+                    // it only while `Running`.
+                    tracing::debug!(
+                        frame,
+                        effective_frame = self.effective_frame,
+                        start_epoch_ms,
+                        "multiplayer: ignoring stale cached BeginSim behind the local timeline"
+                    );
+                    return Ok(());
+                }
                 self.host.transport.begin_simulation();
                 crate::observability::event(
                     crate::observability::EventKind::BarrierReleased,
@@ -1094,10 +1112,29 @@ impl NetDrain<'_> {
                     })?,
             "snapshot transition prepare belongs to another session",
         )?;
-        require_protocol(
-            !host.transport.has_snapshot_transition(),
-            "received a second snapshot transition while one is pending",
-        )?;
+        if host.transport.has_snapshot_transition() {
+            // A retransmission on a still-live connection is not a second
+            // transition: only an exact id + payload match against the
+            // parked prepare may re-acknowledge it (the server already
+            // treats a duplicate ack as a no-op). Same id with a different
+            // payload, or any different id, keeps the refusal below.
+            require_protocol(
+                host.transport.pending_prepare_is_duplicate(id, &payload),
+                "received a second snapshot transition while one is pending",
+            )?;
+            host.transport
+                .net()
+                .expect("prepared transition retains session")
+                .acknowledge_snapshot_transition(id)
+                .map_err(|error| {
+                    channel_failure(
+                        "failed to acknowledge multiplayer snapshot transition",
+                        error,
+                    )
+                })?;
+            return Ok(());
+        }
+        let wire_payload = payload.clone();
         let payload = match payload {
             robin_engine::multiplayer::SnapshotTransitionPayload::Save {
                 mission_id,
@@ -1151,10 +1188,10 @@ impl NetDrain<'_> {
                 }
             }
         };
-        host.transport
-            .prepare_snapshot_transition(crate::host::PendingSnapshotTransition::new(
-                id, payload, wire_bytes,
-            ));
+        host.transport.prepare_snapshot_transition(
+            crate::host::PendingSnapshotTransition::new(id, payload, wire_bytes)
+                .with_wire_payload(wire_payload),
+        );
         host.transport
             .net()
             .expect("prepared transition retains session")
@@ -1432,6 +1469,34 @@ pub(super) fn drain_mission_network(
         timeline.multiplayer_mut().record_rollback(rollback);
     } else if drain.rewrote_sim_state {
         timeline.network_mut().clear_local_hashes();
+    }
+    // Drop duplicate cached `BeginSim`s already released by a running
+    // session before the strict timeline apply sees them: the probe replays
+    // this drain's events on a copy of admission with the cursor supplied,
+    // so only a `BeginSim` the frame-aware rule accepts as a no-op in
+    // `Running` (frame at or behind the cursor) is dropped. Everything
+    // else — including a future-frame `BeginSim` with no resync behind it —
+    // is forwarded untouched for the timeline apply to accept or refuse by
+    // name. The filtered list also feeds the start-schedule loop below, so
+    // a duplicate cannot re-arm the host clock either.
+    {
+        let mut probe = timeline.multiplayer().admission();
+        let mut filtered = Vec::with_capacity(drain.admission_events.len());
+        for event in &drain.admission_events {
+            let before = probe;
+            match probe.apply_with_current_frame(*event, timeline.frame_number()) {
+                Ok(())
+                    if before == probe
+                        && matches!(before, super::runtime::MultiplayerAdmission::Running)
+                        && matches!(event, MultiplayerAdmissionEvent::BeginSim { .. }) => {}
+                Ok(()) => filtered.push(*event),
+                Err(_) => {
+                    probe = before;
+                    filtered.push(*event);
+                }
+            }
+        }
+        drain.admission_events = filtered;
     }
     timeline.apply_multiplayer_admission_events(&drain.admission_events)?;
     if let Some(frame) = drain.adopted_frame {
@@ -2292,6 +2357,355 @@ mod tests {
         assert!(host.transport.reconnecting());
         assert!(result.admission_events.is_empty());
         assert_eq!(result.adopted_frame, None);
+        assert_eq!(
+            host.transport
+                .take_committed_snapshot_transition()
+                .unwrap()
+                .id(),
+            id
+        );
+    }
+
+    /// A `BeginSim` naming a frame this timeline has already passed cannot
+    /// release it again: the drain must not rewind the cursor to it or emit
+    /// an admission event for the strict state machine to reject.
+    #[test]
+    fn duplicate_cached_begin_sim_is_ignored_by_the_drain() {
+        let (mut host, mut manager, mut assets, incoming, _outgoing) = network_drain_fixture();
+        let mut network = super::super::runtime::reconciliation::NetworkReconciliation::default();
+        let mut rewind = RewindBuffer::new();
+        incoming
+            .send(NetEvent::BeginSim {
+                frame: 10,
+                start_epoch_ms: 1_000,
+            })
+            .unwrap();
+        let first = drain_net_inputs(
+            &mut host,
+            &mut manager,
+            10,
+            &mut network,
+            &mut assets,
+            &mut rewind,
+        )
+        .unwrap();
+        assert_eq!(
+            first.admission_events,
+            [MultiplayerAdmissionEvent::BeginSim {
+                frame: 10,
+                start_epoch_ms: 1_000,
+            }]
+        );
+
+        for (frame, start_epoch_ms) in [(10, 1_000), (37, 2_000)] {
+            incoming
+                .send(NetEvent::BeginSim {
+                    frame,
+                    start_epoch_ms,
+                })
+                .unwrap();
+            let duplicate = drain_net_inputs(
+                &mut host,
+                &mut manager,
+                50,
+                &mut network,
+                &mut assets,
+                &mut rewind,
+            )
+            .unwrap();
+            assert!(
+                duplicate.admission_events.is_empty(),
+                "cached BeginSim {frame}/{start_epoch_ms} must not reach admission"
+            );
+            assert_eq!(duplicate.adopted_frame, None);
+            assert!(!duplicate.rewrote_sim_state);
+        }
+    }
+
+    /// Mid-mission, a cached `BeginSim` delivered to an already-running peer
+    /// is a retransmission of the barrier that already released it — same
+    /// frame/epoch, or the server's recomputation naming the snapshot frame
+    /// with a freshly minted epoch — not a new barrier and not a fatal
+    /// ordering violation. A future frame with no resync behind it is still
+    /// refused.
+    #[test]
+    fn running_peer_tolerates_duplicate_cached_begin_sim() {
+        use crate::game_session::replay_init::ReplayAndRollback;
+        use crate::game_session::runtime::{
+            FrameContract, MultiplayerAdmission, TimelineFrame, TimelineRuntime,
+        };
+        let (mut host, mut manager, mut assets, incoming, _outgoing) = network_drain_fixture();
+        let mut timeline = TimelineRuntime::new(
+            ReplayAndRollback {
+                recording_control: std::sync::Arc::new(
+                    crate::replay_service::ReplayService::default(),
+                )
+                .recording(),
+                recorder: None,
+                player: None,
+                rollback_checker: None,
+                rewind_buffer: RewindBuffer::new(),
+                start_paused: false,
+            },
+            FrameContract::Graphical,
+            true,
+            false,
+        );
+        incoming
+            .send(NetEvent::InitialSnapshot {
+                frame: 10,
+                engine_bytes: manager.engine.encode_native_snapshot(),
+            })
+            .unwrap();
+        incoming
+            .send(NetEvent::BeginSim {
+                frame: 10,
+                start_epoch_ms: 0,
+            })
+            .unwrap();
+        super::drain_mission_network(
+            &mut timeline,
+            &mut host,
+            &mut manager,
+            &mut assets,
+            false,
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(
+            timeline.multiplayer().admission(),
+            MultiplayerAdmission::Running
+        );
+        timeline.adopt_frame(TimelineFrame::from_wire(50));
+
+        for (frame, start_epoch_ms) in [(10, 0), (37, 123_456), (50, 999_999)] {
+            incoming
+                .send(NetEvent::BeginSim {
+                    frame,
+                    start_epoch_ms,
+                })
+                .unwrap();
+            super::drain_mission_network(
+                &mut timeline,
+                &mut host,
+                &mut manager,
+                &mut assets,
+                false,
+                u64::MAX,
+            )
+            .unwrap_or_else(|error| panic!("duplicate cached BeginSim {frame} refused: {error}"));
+            assert_eq!(
+                timeline.multiplayer().admission(),
+                MultiplayerAdmission::Running,
+                "duplicate BeginSim {frame}/{start_epoch_ms} must be a no-op"
+            );
+            assert_eq!(timeline.frame_number(), 50);
+        }
+
+        incoming
+            .send(NetEvent::BeginSim {
+                frame: 60,
+                start_epoch_ms: 999_999,
+            })
+            .unwrap();
+        let error = super::drain_mission_network(
+            &mut timeline,
+            &mut host,
+            &mut manager,
+            &mut assets,
+            false,
+            u64::MAX,
+        )
+        .err()
+        .expect("future BeginSim without a resync must fail the drain");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid multiplayer admission ordering"),
+            "a future BeginSim without a resync must still fail: {error}"
+        );
+        assert_eq!(
+            timeline.multiplayer().admission(),
+            MultiplayerAdmission::Running
+        );
+        assert_eq!(timeline.frame_number(), 50);
+    }
+
+    /// A retransmitted `Prepare` on a live connection carries the exact id
+    /// and payload already parked and acknowledged; re-acknowledging it is
+    /// idempotent and must not replace or abort the parked transition.
+    #[test]
+    fn duplicate_prepare_on_live_connection_is_idempotent_reack() {
+        use crate::host::PendingSnapshotTransitionPayload;
+        use robin_engine::game_operation::GameCode;
+        use robin_engine::multiplayer::{
+            MultiplayerSessionId, SnapshotTransitionId, SnapshotTransitionPayload,
+        };
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        let session_id = MultiplayerSessionId([43; 32]);
+        host.transport
+            .net()
+            .unwrap()
+            .install_session_id(session_id)
+            .unwrap();
+        let id = SnapshotTransitionId {
+            session_id,
+            sequence: 7,
+        };
+        let payload = SnapshotTransitionPayload::CampaignExit {
+            exit_code: GameCode::LevelSucceeded,
+            engine_bytes: manager.engine.encode_native_snapshot(),
+        };
+        for _ in 0..2 {
+            incoming
+                .send(NetEvent::PrepareSnapshotTransition {
+                    id,
+                    payload: payload.clone(),
+                })
+                .unwrap();
+            drain_net_inputs(
+                &mut host,
+                &mut manager,
+                0,
+                &mut super::super::runtime::reconciliation::NetworkReconciliation::default(),
+                &mut assets,
+                &mut RewindBuffer::new(),
+            )
+            .unwrap();
+            assert!(
+                matches!(outgoing.try_recv().unwrap(), NetOutbound::SnapshotTransitionReady { id: ack } if ack == id),
+                "each identical Prepare must be acknowledged"
+            );
+            assert!(host.transport.has_snapshot_transition());
+            assert!(
+                host.transport
+                    .take_committed_snapshot_transition()
+                    .is_none()
+            );
+        }
+        incoming
+            .send(NetEvent::CommitSnapshotTransition { id })
+            .unwrap();
+        drain_net_inputs(
+            &mut host,
+            &mut manager,
+            0,
+            &mut super::super::runtime::reconciliation::NetworkReconciliation::default(),
+            &mut assets,
+            &mut RewindBuffer::new(),
+        )
+        .unwrap();
+        let committed = host.transport.take_committed_snapshot_transition().unwrap();
+        assert_eq!(committed.id(), id);
+        assert!(matches!(
+            committed.into_payload(),
+            PendingSnapshotTransitionPayload::CampaignExit {
+                exit_code: GameCode::LevelSucceeded,
+                ..
+            }
+        ));
+    }
+
+    /// Idempotence is exact: the same id carrying a different payload, or a
+    /// different id while one prepare is pending, is still refused by name
+    /// and leaves the parked transition untouched.
+    #[test]
+    fn different_payload_same_id_is_refused() {
+        use robin_engine::game_operation::GameCode;
+        use robin_engine::multiplayer::{
+            MultiplayerSessionId, SnapshotTransitionId, SnapshotTransitionPayload,
+        };
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        let session_id = MultiplayerSessionId([44; 32]);
+        host.transport
+            .net()
+            .unwrap()
+            .install_session_id(session_id)
+            .unwrap();
+        let id = SnapshotTransitionId {
+            session_id,
+            sequence: 3,
+        };
+        let engine_bytes = manager.engine.encode_native_snapshot();
+        let parked = SnapshotTransitionPayload::CampaignExit {
+            exit_code: GameCode::LevelSucceeded,
+            engine_bytes: engine_bytes.clone(),
+        };
+        incoming
+            .send(NetEvent::PrepareSnapshotTransition {
+                id,
+                payload: parked.clone(),
+            })
+            .unwrap();
+        drain_net_inputs(
+            &mut host,
+            &mut manager,
+            0,
+            &mut super::super::runtime::reconciliation::NetworkReconciliation::default(),
+            &mut assets,
+            &mut RewindBuffer::new(),
+        )
+        .unwrap();
+        assert!(
+            matches!(outgoing.try_recv().unwrap(), NetOutbound::SnapshotTransitionReady { id: ack } if ack == id)
+        );
+
+        for (refused_id, refused_payload) in [
+            (
+                SnapshotTransitionId {
+                    session_id,
+                    sequence: 4,
+                },
+                parked.clone(),
+            ),
+            (
+                id,
+                SnapshotTransitionPayload::CampaignExit {
+                    exit_code: GameCode::LevelFailed,
+                    engine_bytes: engine_bytes.clone(),
+                },
+            ),
+        ] {
+            incoming
+                .send(NetEvent::PrepareSnapshotTransition {
+                    id: refused_id,
+                    payload: refused_payload,
+                })
+                .unwrap();
+            let error = drain_net_inputs(
+                &mut host,
+                &mut manager,
+                0,
+                &mut super::super::runtime::reconciliation::NetworkReconciliation::default(),
+                &mut assets,
+                &mut RewindBuffer::new(),
+            )
+            .err()
+            .expect("a non-duplicate second prepare must be refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("received a second snapshot transition while one is pending"),
+                "unexpected refusal: {error}"
+            );
+            assert!(
+                host.transport.has_snapshot_transition(),
+                "a refused prepare must not replace the parked transition"
+            );
+        }
+
+        incoming
+            .send(NetEvent::CommitSnapshotTransition { id })
+            .unwrap();
+        drain_net_inputs(
+            &mut host,
+            &mut manager,
+            0,
+            &mut super::super::runtime::reconciliation::NetworkReconciliation::default(),
+            &mut assets,
+            &mut RewindBuffer::new(),
+        )
+        .unwrap();
         assert_eq!(
             host.transport
                 .take_committed_snapshot_transition()
