@@ -50,6 +50,42 @@ const PAGE_SCROLL_LINES: usize = 8;
 /// Lines moved per mouse-wheel notch.
 const WHEEL_SCROLL_LINES: usize = 3;
 
+/// User-visible refusal for a sim-affecting console action in multiplayer.
+pub(crate) const MULTIPLAYER_SIM_CONSOLE_REFUSAL: &str =
+    "multiplayer: gameplay console commands are host-only";
+
+/// Ground-truth classification, from the engine's own tables in
+/// `robin_engine::console`: presentation-only commands are
+/// [`ConsoleCommand::is_host_only`] (host display/dev state, never in the
+/// deterministic journal), and mission-ending commands are diverted by
+/// [`ConsoleCommand::mission_result`] to the authoritative
+/// `ForceMissionEnd` path before this is consulted. Everything else mutates
+/// deterministic engine/campaign state when admitted through
+/// `advance_frame`, so it is sim-affecting.
+pub(crate) fn sim_affecting_console_command(command: &ConsoleCommand) -> bool {
+    !command.is_host_only() && command.mission_result().is_none()
+}
+
+/// In multiplayer a sim-affecting console command is refused for every seat,
+/// the host included, and never applied locally. Routing host cheats through
+/// the synchronized path would need a new replicated command per cheat;
+/// applying them locally desyncs every peer until the next hash check.
+/// Mission ends are exempt: they already travel as the one authoritative
+/// `ForceMissionEnd` command (host-only broadcast in `input_handlers`).
+pub(crate) fn multiplayer_console_command_refused(
+    command: &ConsoleCommand,
+    in_multiplayer: bool,
+) -> bool {
+    in_multiplayer && sim_affecting_console_command(command)
+}
+
+/// The same multiplayer policy for sim-affecting actions staged from the host
+/// UI rather than typed into the console (the Ezekiel instakill hover in
+/// `host_mouse`): refused in multiplayer, unchanged locally in single-player.
+pub(crate) fn multiplayer_sim_action_refused(in_multiplayer: bool) -> bool {
+    in_multiplayer
+}
+
 /// Dev-mode console keyword table for tab completion.
 ///
 /// First-token keywords from `console::parse_dev`.  The parser is
@@ -561,6 +597,18 @@ impl ConsoleOverlay {
                 // dispatcher's local mutation would desync every other seat.
                 self.pending_mission_result = Some(result);
                 self.pending_close = true;
+                return;
+            }
+            // Sim-affecting cheats are never applied locally in multiplayer:
+            // the local `advance_frame` below would mutate only this seat's
+            // engine and desync every peer. Refuse before any dispatch —
+            // presentation-only (`is_host_only`) commands keep their local
+            // path, and mission ends were staged above.
+            if multiplayer_console_command_refused(&command, host.transport.net().is_some()) {
+                self.push_output(OutputLine::Error(
+                    MULTIPLAYER_SIM_CONSOLE_REFUSAL.to_owned(),
+                ));
+                self.remember_command(line);
                 return;
             }
             if command.is_host_only() {
@@ -1080,6 +1128,258 @@ mod tests {
                 overlay.take_pending_mission_result(),
                 None,
                 "{line}: the request is drained once"
+            );
+        }
+    }
+
+    fn multiplayer_console_host(seat: robin_engine::player_command::PlayerId) -> Host {
+        let mut host = Host::scratch(640.0, 480.0);
+        let (channels, _incoming, _outgoing, _frame_cursor, _initial_snapshot) =
+            crate::multiplayer::NetChannels::new();
+        host.transport = crate::host::HostTransport::test_session(channels, seat);
+        host
+    }
+
+    #[test]
+    fn console_command_classification_follows_the_engine_tables() {
+        use robin_engine::game_operation::MissionResult;
+        // Presentation-only: the engine `is_host_only` table. These stay on
+        // the local host dispatch in multiplayer.
+        for command in [
+            ConsoleCommand::Help,
+            ConsoleCommand::Fps,
+            ConsoleCommand::Elevation,
+            ConsoleCommand::Einstein,
+            ConsoleCommand::StatusPc,
+            ConsoleCommand::UsageError("usage".to_owned()),
+        ] {
+            assert!(
+                command.is_host_only(),
+                "{command:?} must stay presentation-only"
+            );
+            assert!(
+                !sim_affecting_console_command(&command),
+                "{command:?} must not classify as sim-affecting"
+            );
+            assert!(
+                !multiplayer_console_command_refused(&command, true),
+                "{command:?} must not be refused in multiplayer"
+            );
+        }
+        // Mission-end: diverted to the staged ForceMissionEnd path, exempt
+        // from the sim gate.
+        for (command, result) in [
+            (ConsoleCommand::WinMission, MissionResult::Won),
+            (ConsoleCommand::LoseMission, MissionResult::Lost),
+        ] {
+            assert_eq!(command.mission_result(), Some(result), "{command:?}");
+            assert!(
+                !sim_affecting_console_command(&command),
+                "{command:?} is staged, not locally admitted"
+            );
+            assert!(
+                !multiplayer_console_command_refused(&command, true),
+                "{command:?} must keep the mission-end path"
+            );
+        }
+        // Sim-affecting: everything else admitted through `advance_frame`.
+        // `WinCampaign` and `LoadCampaign` are included — neither is
+        // diverted to the staged mission-end path, so both would otherwise
+        // apply only to the local engine.
+        for command in [
+            ConsoleCommand::Goldeneye,
+            ConsoleCommand::DiesIrae,
+            ConsoleCommand::Freeze,
+            ConsoleCommand::Babylon,
+            ConsoleCommand::GiveMoney {
+                amount: 1,
+                show_help: false,
+            },
+            ConsoleCommand::Nuke,
+            ConsoleCommand::CampaignReport,
+            ConsoleCommand::WinCampaign,
+            ConsoleCommand::LoadCampaign {
+                filename: "x.sav".to_owned(),
+            },
+        ] {
+            assert!(
+                sim_affecting_console_command(&command),
+                "{command:?} must classify as sim-affecting"
+            );
+            assert!(
+                multiplayer_console_command_refused(&command, true),
+                "{command:?} must be refused in multiplayer"
+            );
+            assert!(
+                !multiplayer_console_command_refused(&command, false),
+                "{command:?} must stay available in single-player"
+            );
+        }
+    }
+
+    #[test]
+    fn ezekiel_instakill_activation_is_refused_in_multiplayer_only() {
+        // Gating-helper level: the host_mouse hover site consults this
+        // predicate before staging an `EzekielInstakill` external action.
+        assert!(multiplayer_sim_action_refused(true));
+        assert!(!multiplayer_sim_action_refused(false));
+    }
+
+    #[test]
+    fn multiplayer_sim_console_commands_are_refused_without_applying() {
+        use robin_engine::player_command::PlayerId;
+        // Every seat is refused, the host included: a locally-applied cheat
+        // on the host desyncs its peers exactly like a client's does.
+        for (seat, line) in [
+            (PlayerId(1), "/GOLDENEYE"),
+            (PlayerId(1), "/DIES IRAE"),
+            (PlayerId(1), "/I AM THE WINNER"),
+            (PlayerId(1), "/CAMPAIGN nowhere.sav"),
+            (PlayerId::HOST, "/GOLDENEYE"),
+        ] {
+            let (mut engine, assets) = robin_engine::test_support::fresh_engine_sized(640.0, 480.0);
+            let hash_before = robin_engine::replay::state_hash(&engine);
+            let mut host = multiplayer_console_host(seat);
+            let mut overlay = ConsoleOverlay::new();
+            let mut dev = DevState::default();
+            let mut actions = Vec::new();
+            overlay.toggle();
+            overlay.input = line.into();
+            overlay.submit(&mut host, &mut engine, &assets, &mut dev, &mut actions);
+            assert!(
+                actions.is_empty(),
+                "{line}: a refused cheat must not admit an external action"
+            );
+            assert_eq!(
+                robin_engine::replay::state_hash(&engine),
+                hash_before,
+                "{line}: a refused cheat must not touch the local engine"
+            );
+            assert!(
+                overlay.output.iter().any(|output| matches!(
+                    output,
+                    OutputLine::Error(text) if text == MULTIPLAYER_SIM_CONSOLE_REFUSAL
+                )),
+                "{line}: the refusal must be visible in the console"
+            );
+            assert_eq!(
+                overlay.take_pending_mission_result(),
+                None,
+                "{line}: a refused cheat stages no mission end"
+            );
+            assert_eq!(
+                overlay.take_pending_load_campaign(),
+                None,
+                "{line}: a refused cheat stages no campaign load"
+            );
+            assert!(
+                !engine.mission().quit_won && !engine.mission().quit_lost,
+                "{line}: a refused cheat must not end the mission locally"
+            );
+        }
+    }
+
+    #[test]
+    fn multiplayer_presentation_only_console_command_still_works() {
+        use robin_engine::player_command::PlayerId;
+        let (mut engine, assets) = robin_engine::test_support::fresh_engine_sized(640.0, 480.0);
+        let mut host = multiplayer_console_host(PlayerId(1));
+        let mut overlay = ConsoleOverlay::new();
+        let mut dev = DevState::default();
+        let mut actions = Vec::new();
+        overlay.toggle();
+        overlay.input = "/HELP".into();
+        overlay.submit(&mut host, &mut engine, &assets, &mut dev, &mut actions);
+        assert!(
+            actions.is_empty(),
+            "a presentation-only command must not enter the sim journal"
+        );
+        assert!(
+            overlay.output.iter().any(|line| matches!(
+                line,
+                OutputLine::Response(text) if text.contains("Robin Hood Console Help File.")
+            )),
+            "/HELP must still answer in multiplayer"
+        );
+        assert!(
+            !overlay
+                .output
+                .iter()
+                .any(|line| matches!(line, OutputLine::Error(text) if text == MULTIPLAYER_SIM_CONSOLE_REFUSAL)),
+            "a presentation-only command must not be refused"
+        );
+    }
+
+    #[test]
+    fn single_player_sim_console_command_still_applies() {
+        let (mut engine, assets) = robin_engine::test_support::fresh_engine_sized(640.0, 480.0);
+        let hash_before = robin_engine::replay::state_hash(&engine);
+        let mut host = Host::scratch(640.0, 480.0);
+        let mut overlay = ConsoleOverlay::new();
+        let mut dev = DevState::default();
+        let mut actions = Vec::new();
+        overlay.toggle();
+        overlay.input = "/GOLDENEYE".into();
+        overlay.submit(&mut host, &mut engine, &assets, &mut dev, &mut actions);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [ExternalAction::ConsoleCommand {
+                    command: ConsoleCommand::Goldeneye,
+                    ..
+                }]
+            ),
+            "single-player must admit the cheat exactly as before"
+        );
+        assert_ne!(
+            robin_engine::replay::state_hash(&engine),
+            hash_before,
+            "single-player must apply the cheat to the engine"
+        );
+        assert!(
+            overlay.output.iter().any(|line| matches!(
+                line,
+                OutputLine::Response(text) if text == "Invisibility On."
+            )),
+            "single-player must report the cheat as before"
+        );
+    }
+
+    #[test]
+    fn multiplayer_mission_end_console_commands_still_stage_for_the_host() {
+        use robin_engine::game_operation::MissionResult;
+        use robin_engine::player_command::PlayerId;
+        for (seat, line, result) in [
+            (PlayerId::HOST, "/WIN", MissionResult::Won),
+            (PlayerId(1), "/LOOSE", MissionResult::Lost),
+        ] {
+            let (mut engine, assets) = robin_engine::test_support::fresh_engine_sized(640.0, 480.0);
+            let mut host = multiplayer_console_host(seat);
+            let mut overlay = ConsoleOverlay::new();
+            let mut dev = DevState::default();
+            let mut actions = Vec::new();
+            overlay.toggle();
+            overlay.input = line.into();
+            overlay.submit(&mut host, &mut engine, &assets, &mut dev, &mut actions);
+            assert!(
+                actions.is_empty(),
+                "{line}: a mission end must not be a local external action"
+            );
+            assert_eq!(
+                overlay.take_pending_mission_result(),
+                Some(result),
+                "{line}: multiplayer must keep staging the authoritative mission end"
+            );
+            assert!(
+                !overlay.output.iter().any(|output| matches!(
+                    output,
+                    OutputLine::Error(text) if text == MULTIPLAYER_SIM_CONSOLE_REFUSAL
+                )),
+                "{line}: the sim gate must not swallow a mission end"
+            );
+            assert!(
+                !engine.mission().quit_won && !engine.mission().quit_lost,
+                "{line}: staging must not end the local mission"
             );
         }
     }

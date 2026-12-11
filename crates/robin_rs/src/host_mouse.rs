@@ -1096,7 +1096,16 @@ fn view_cursor(
             // Non-cheat path is pure host UI state —
             // `selected_view_element` lives on Host, not Engine, so
             // the rollback hash doesn't see it.
-            if engine.can_ezekiel_instakill(id) {
+            //
+            // In multiplayer the instakill is a sim-affecting cheat staged
+            // only into this seat's external actions — never broadcast — so
+            // it obeys the same refusal as sim console commands and falls
+            // back to the presentation-only vision-cone selection instead.
+            if engine.can_ezekiel_instakill(id)
+                && !crate::console_overlay::multiplayer_sim_action_refused(
+                    host.transport.net().is_some(),
+                )
+            {
                 external_actions
                     .push(robin_engine::engine::ExternalAction::EzekielInstakill { target: id });
             } else {
