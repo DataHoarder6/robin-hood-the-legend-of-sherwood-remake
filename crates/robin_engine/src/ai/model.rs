@@ -190,8 +190,6 @@ pub fn stimulus_to_ai_event_code(st: StimulusType) -> Option<i32> {
     strum_macros::IntoStaticStr,
 )]
 #[repr(u32)]
-#[allow(non_camel_case_types)]
-// preserve original naming for clarity
 // Overlay/log names (`Substate::log_string`). Variants whose original name
 // does not follow the plain SCREAMING-KEBAB split carry an explicit
 // `serialize`; `log_string_tests` pins every variant to the legacy table.
