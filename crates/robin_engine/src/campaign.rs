@@ -5503,6 +5503,63 @@ mod tests {
     }
 
     #[test]
+    fn winning_a_rescue_mission_recruits_its_named_characters() {
+        // H39 mission 27 requires character profile 6 (Little John):
+        // the only path to him is the S03 win-rescue. A mission won
+        // without reaching its rescue script must still recruit, or the
+        // campaign strands at the first mission that requires him.
+        let mut profiles = profile_manager_with_robin_party();
+        // Petit Jean (index 2, Little John) as in the authored cast.
+        profiles.missions.push(crate::profiles::MissionProfile {
+            id: 0x5303,
+            mission_name: "S03".into(),
+            mission_filename: "S03_FoB_MP".into(),
+            mission_type: MissionType::Historical,
+            ..Default::default()
+        });
+        let mut campaign = Campaign::new();
+        let mission_index = campaign.missions.len();
+        campaign.missions.push(Mission {
+            profile_idx: Some(mission_index as u32),
+            ..Mission::new()
+        });
+        campaign.current_mission_idx = Some(mission_index);
+        assert!(
+            !campaign.is_in_gang(CharacterProfileIdx(2)),
+            "Little John starts outside the gang"
+        );
+
+        let added = campaign.rescue_pcs_for_current_mission_win(
+            &profiles,
+            crate::player_profile::DifficultyLevel::Medium,
+        );
+        assert_eq!(added, 1, "S03 win rescues Petit Jean exactly once");
+        assert!(
+            campaign.is_in_gang(CharacterProfileIdx(2)),
+            "Little John is in the gang after the S03 win"
+        );
+
+        // Re-applying the won path (rollback replay applies the same
+        // command twice) must not duplicate him or panic.
+        let added_again = campaign.rescue_pcs_for_current_mission_win(
+            &profiles,
+            crate::player_profile::DifficultyLevel::Medium,
+        );
+        assert_eq!(added_again, 1);
+        let gang_count = campaign
+            .gang_indices
+            .iter()
+            .filter(|&&char_idx| {
+                campaign.characters[char_idx].character_profile_idx == Some(CharacterProfileIdx(2))
+            })
+            .count();
+        assert_eq!(
+            gang_count, 1,
+            "re-application must not duplicate the rescue"
+        );
+    }
+
+    #[test]
     fn campaign_last_pseudo_mission_status() {
         let mut c = Campaign::new();
         assert_eq!(c.get_last_pseudo_mission_status(), MissionStatus::Available);

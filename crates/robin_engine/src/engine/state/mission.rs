@@ -146,6 +146,24 @@ impl MissionDomain {
         self.mission_stat.new_peasant_count = recruited;
         tracing::info!("Post-mission warcrime recruitment: {recruited} new peasants");
 
+        // Story rescues are win-time campaign data, not script reach: the
+        // per-mission table names who a won mission adds to the gang
+        // (S01 -> Stutely and the Paysans, S05 -> Lady Marianne, ...).
+        // Applying it here — on the replicated won path every seat runs —
+        // keeps a mission won without reaching its rescue script (the
+        // harness's instant win, a scripted win) from stranding a later
+        // mission that requires the rescued character (H39 mission 27
+        // requires profile 6). The console WIN cheat already applied
+        // this table; the normal win path is where it belongs. It draws
+        // no RNG, and a VIP already in the gang is skipped, so replays
+        // and re-applications stay deterministic.
+        let rescued = self
+            .campaign
+            .rescue_pcs_for_current_mission_win(profiles, difficulty);
+        if rescued > 0 {
+            tracing::info!("Post-mission rescue recruitment: {rescued} new gang member(s)");
+        }
+
         self.campaign.consume_blazons_post_mission(profiles);
     }
 }
