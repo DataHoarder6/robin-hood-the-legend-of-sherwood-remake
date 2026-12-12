@@ -6,7 +6,7 @@
 //! Transitions that must also discard network reconciliation samples stay on
 //! `TimelineRuntime`, which sequences both owners.
 use super::MultiplayerAdmission;
-use super::timing::MultiplayerTiming;
+use super::timing::{MultiplayerTiming, ScheduleAcceptance};
 use crate::game_session::multiplayer::{
     MultiplayerAdmissionEvent, MultiplayerRollbackTelemetry, MultiplayerSessionError,
     SessionProtocolFailure,
@@ -32,6 +32,31 @@ pub(in crate::game_session) const ADMISSION_BUDGET_MS: u64 = 180_000;
 /// the gate opens on the first poll at or after receipt — and cached-begin
 /// replay legitimately carries the original (past) epoch.
 pub(in crate::game_session) const BEGIN_SIM_START_SKEW_WINDOW_MS: u64 = 30_000;
+
+/// Disposition of one host clock sample at the schedule-accept callsite.
+/// Kept as a value with a predicate (rather than matched by variant at
+/// call sites) because the timing owner modules are private to `runtime`;
+/// the predicate is the whole contract the callsite needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::game_session) enum HostScheduleOutcome {
+    /// Installed as the pacing schedule.
+    Accepted,
+    /// Dropped (stale, implausible delay, or an isolated far-future
+    /// sample); the last good schedule still governs pacing.
+    Ignored,
+    /// Dropped as far-future, and the consecutive-rejection latch is set:
+    /// only a snapshot adoption can re-anchor this peer.
+    ResyncRequested,
+}
+
+impl HostScheduleOutcome {
+    /// Whether the caller should request the authoritative snapshot
+    /// resync for this sample (subject to its own reconnect/admission
+    /// guards, which are what make the request exactly-once per recovery).
+    pub(in crate::game_session) fn requests_snapshot_resync(self) -> bool {
+        matches!(self, Self::ResyncRequested)
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub(in crate::game_session) struct MultiplayerSync {
@@ -195,40 +220,68 @@ impl MultiplayerSync {
         Ok(true)
     }
 
+    /// Admit one host clock sample and report its disposition.
+    ///
     /// `local_frame` is the timeline cursor at receipt; it only feeds the
     /// diagnostic deadline delta, never the accepted schedule itself.
+    /// `ResyncRequested` means repeated far-future rejections latched in
+    /// the timing owner: the host is permanently beyond this peer's
+    /// prediction window (a free-running headless host reaches that state
+    /// immediately) and the caller must request the existing authoritative
+    /// snapshot resync instead of sitting at the prediction limit forever.
+    /// The latch stays set until the resync's generation boundary clears
+    /// it, so callers see it repeated for as long as samples keep racing;
+    /// actually sending is the caller's to guard (not while reconnecting,
+    /// not outside `Running`).
     pub(in crate::game_session) fn accept_host_frame_schedule(
         &mut self,
         frame: u32,
         delay_ms: u32,
         local_frame: u32,
-    ) {
+    ) -> HostScheduleOutcome {
         let now_ms = crate::window::process_uptime_ms();
-        if !self
+        match self
             .timing
             .accept_schedule(frame, delay_ms, now_ms, local_frame)
         {
-            // Window rejections are warned at the timing choke point; this
-            // trace covers every ignored sample without misnaming it stale.
-            tracing::trace!(
-                clock_frame = frame,
-                current_sample_frame = self.timing.schedule_frame(),
-                local_frame,
-                "multiplayer: ignored host frame schedule"
-            );
-            return;
+            ScheduleAcceptance::Accepted => {
+                tracing::info!(
+                    host_clock_frame = frame,
+                    ms_until_next_frame = delay_ms,
+                    local_frame_at_receive = local_frame,
+                    deadline_delta_ms_for_local_frame = self
+                        .timing
+                        .deadline_ms(local_frame)
+                        .expect("schedule just installed")
+                        - i64::from(now_ms),
+                    "multiplayer: received host frame schedule"
+                );
+                HostScheduleOutcome::Accepted
+            }
+            ScheduleAcceptance::RejectedFarFuture if self.timing.host_ahead_resync_pending() => {
+                tracing::warn!(
+                    clock_frame = frame,
+                    ms_until_next_frame = delay_ms,
+                    local_frame,
+                    current_sample_frame = self.timing.schedule_frame(),
+                    consecutive_far_future_rejections = self.timing.far_future_rejections(),
+                    "multiplayer: host clock beyond prediction window repeatedly; \
+                     requesting authoritative snapshot resync"
+                );
+                HostScheduleOutcome::ResyncRequested
+            }
+            _ => {
+                // Window rejections are warned at the timing choke point; this
+                // trace covers every ignored sample without misnaming it stale.
+                tracing::trace!(
+                    clock_frame = frame,
+                    current_sample_frame = self.timing.schedule_frame(),
+                    local_frame,
+                    "multiplayer: ignored host frame schedule"
+                );
+                HostScheduleOutcome::Ignored
+            }
         }
-        tracing::info!(
-            host_clock_frame = frame,
-            ms_until_next_frame = delay_ms,
-            local_frame_at_receive = local_frame,
-            deadline_delta_ms_for_local_frame = self
-                .timing
-                .deadline_ms(local_frame)
-                .expect("schedule just installed")
-                - i64::from(now_ms),
-            "multiplayer: received host frame schedule"
-        );
     }
 
     /// Both graphical and headless drivers publish through this consuming
@@ -478,5 +531,57 @@ mod tests {
         // A session that requires no admission is never held either.
         let mut single_player = MultiplayerSync::new(false, false);
         assert!(!single_player.admission_paused(0, u32::MAX).unwrap());
+    }
+
+    /// The schedule-accept mapping the mission drain drives: honest samples
+    /// are accepted, isolated far-future samples are ignored, and repeated
+    /// far-future samples (the free-running headless host shape) report a
+    /// latched resync request — repeatedly, until a generation boundary
+    /// clears the latch, which is what lets the caller send exactly one
+    /// reconnect per recovery.
+    #[test]
+    fn repeated_far_future_samples_report_latched_resync_until_generation_clears() {
+        let mut sync = MultiplayerSync::new(true, false);
+        assert_eq!(
+            sync.accept_host_frame_schedule(10, 40, 10),
+            HostScheduleOutcome::Accepted
+        );
+        assert_eq!(
+            sync.accept_host_frame_schedule(100, 0, 10),
+            HostScheduleOutcome::Ignored,
+            "one far-future sample is transient evidence only"
+        );
+        assert_eq!(
+            sync.accept_host_frame_schedule(125, 0, 10),
+            HostScheduleOutcome::Ignored
+        );
+        assert_eq!(
+            sync.accept_host_frame_schedule(150, 0, 10),
+            HostScheduleOutcome::ResyncRequested
+        );
+        assert_eq!(
+            sync.accept_host_frame_schedule(175, 0, 10),
+            HostScheduleOutcome::ResyncRequested,
+            "the latch reports repeatedly; the caller guards the actual send \
+             while a reconnect is already in flight"
+        );
+        // Adoption clears the schedule, and with it the latch and streak:
+        // one far-future sample in the new generation is transient again.
+        sync.timing_mut().clear_schedule();
+        assert_eq!(
+            sync.accept_host_frame_schedule(200, 0, 10),
+            HostScheduleOutcome::Ignored
+        );
+        // An honest sample in the new generation is accepted and resets
+        // the streak, so a later isolated far-future sample still does
+        // not pend a resync.
+        assert_eq!(
+            sync.accept_host_frame_schedule(11, 40, 11),
+            HostScheduleOutcome::Accepted
+        );
+        assert_eq!(
+            sync.accept_host_frame_schedule(150, 0, 11),
+            HostScheduleOutcome::Ignored
+        );
     }
 }
