@@ -153,6 +153,7 @@ mod tests {
             source_url: "https://example.invalid".into(),
             license: "CC0-1.0".into(),
             host_endpoint_id: "endpoint-key".into(),
+            possession_nonce: [7; 16],
         }
     }
 

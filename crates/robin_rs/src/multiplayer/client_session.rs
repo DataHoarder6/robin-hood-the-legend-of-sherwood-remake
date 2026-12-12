@@ -68,6 +68,12 @@ pub(super) struct ClientSlots {
     /// game/menu must explicitly trust, download, validate, mount, and answer
     /// this exact offer; the transport never silently approves it.
     pub(super) content_offer: Arc<Mutex<Option<DistributedModOffer>>>,
+    /// Possession digest of the validated canonical package, published by
+    /// the admission workflow after hash validation and mount. The transport
+    /// reads it on reconnect to answer the new offer's fresh nonce; the
+    /// digest alone cannot answer a nonce, so publishing it gives a peer
+    /// that never held the bytes nothing.
+    pub(super) content_possession_digest: Arc<Mutex<Option<[u8; 32]>>>,
     pub(super) startup_error: Arc<Mutex<Option<MultiplayerError>>>,
     pub(super) cancellation: Arc<AtomicBool>,
 }
@@ -77,6 +83,7 @@ impl ClientSlots {
         Self {
             session_metadata: Arc::new(Mutex::new(None)),
             content_offer: Arc::new(Mutex::new(None)),
+            content_possession_digest: Arc::new(Mutex::new(None)),
             startup_error: Arc::new(Mutex::new(None)),
             cancellation: Arc::new(AtomicBool::new(false)),
         }
@@ -114,6 +121,13 @@ impl ClientHandle {
 
     pub fn content_offer(&self) -> Option<DistributedModOffer> {
         slot(&self.slots.content_offer).clone()
+    }
+
+    /// The slot admission publishes this session's validated content
+    /// possession digest into (see [`ClientSlots::content_possession_digest`]).
+    /// Admission callers pass it to the admission workflow.
+    pub(crate) fn content_possession_digest_slot(&self) -> Arc<Mutex<Option<[u8; 32]>>> {
+        Arc::clone(&self.slots.content_possession_digest)
     }
 
     /// Error that ended the connection before an authoritative Welcome.
@@ -522,12 +536,16 @@ async fn complete_content_admission<T: ClientTransport>(
     )
     .await?;
     match ready {
-        NetOutbound::ContentReady { full_mod_sha256 }
-            if full_mod_sha256 == offer.full_mod_sha256 =>
-        {
+        NetOutbound::ContentReady {
+            full_mod_sha256,
+            possession_proof,
+        } if full_mod_sha256 == offer.full_mod_sha256 => {
             write_frame_within::<T::Timer>(
                 &mut session.send,
-                &NetMsg::ContentReady { full_mod_sha256 },
+                &NetMsg::ContentReady {
+                    full_mod_sha256,
+                    possession_proof,
+                },
                 timings.content_write,
                 "content readiness",
             )
@@ -535,12 +553,16 @@ async fn complete_content_admission<T: ClientTransport>(
             let (session, welcome) = read_welcome::<T>(session).await?;
             Ok(ContentAdmissionCompletion::Join(session, welcome))
         }
-        NetOutbound::ContentPrepared { full_mod_sha256 }
-            if full_mod_sha256 == offer.full_mod_sha256 =>
-        {
+        NetOutbound::ContentPrepared {
+            full_mod_sha256,
+            possession_proof,
+        } if full_mod_sha256 == offer.full_mod_sha256 => {
             write_frame_within::<T::Timer>(
                 &mut session.send,
-                &NetMsg::ContentPrepared { full_mod_sha256 },
+                &NetMsg::ContentPrepared {
+                    full_mod_sha256,
+                    possession_proof,
+                },
                 timings.content_write,
                 "content prepared acknowledgement",
             )
@@ -576,6 +598,7 @@ async fn complete_content_admission<T: ClientTransport>(
 async fn resolve_reconnect_prelude<T: ClientTransport>(
     prelude: HandshakePrelude,
     admitted: Option<&DistributedModOffer>,
+    slots: &ClientSlots,
 ) -> Result<(ClientSession, WelcomeData), MultiplayerError> {
     let offered = match &prelude {
         HandshakePrelude::Welcome { .. } => None,
@@ -585,6 +608,22 @@ async fn resolve_reconnect_prelude<T: ClientTransport>(
     match prelude {
         HandshakePrelude::Welcome { session, welcome } => Ok((session, welcome)),
         HandshakePrelude::Content { mut session, offer } => {
+            // The host's fresh nonce must be answered from the digest the
+            // admission workflow published for the already-mounted package.
+            // Without it there is no honest proof to send; fail the attempt
+            // (the reconnect loop retries) rather than inventing one.
+            let possession_digest = *slot(&slots.content_possession_digest);
+            let Some(possession_digest) = possession_digest else {
+                return Err(MultiplayerError::ContentMismatch(
+                    "reconnect cannot answer the host content possession nonce: \
+                     no validated content digest was published for this session"
+                        .into(),
+                ));
+            };
+            let possession_proof = robin_engine::multiplayer::content_possession_proof_for_digest(
+                &possession_digest,
+                &offer.possession_nonce,
+            );
             write_frame_within::<T::Timer>(
                 &mut session.send,
                 &NetMsg::ContentRequest(robin_engine::multiplayer::ContentRequest {
@@ -599,6 +638,7 @@ async fn resolve_reconnect_prelude<T: ClientTransport>(
                 &mut session.send,
                 &NetMsg::ContentReady {
                     full_mod_sha256: offer.full_mod_sha256,
+                    possession_proof,
                 },
                 T::TIMINGS.content_write,
                 "reconnect content readiness",
@@ -617,11 +657,12 @@ async fn resolve_reconnect_prelude<T: ClientTransport>(
 async fn attempt_reconnect<T: ClientTransport>(
     transport: &T,
     admitted: Option<&DistributedModOffer>,
+    slots: &ClientSlots,
     deadline: Duration,
 ) -> Option<Result<(ClientSession, WelcomeData), MultiplayerError>> {
     let work = async {
         let prelude = handshake(transport).await?;
-        resolve_reconnect_prelude::<T>(prelude, admitted).await
+        resolve_reconnect_prelude::<T>(prelude, admitted, slots).await
     };
     let attempt = async {
         with_timeout::<T::Timer, _>(deadline, work)
@@ -858,7 +899,7 @@ pub(super) async fn run_client_io<T: ClientTransport>(
                 }
             };
             let Some(attempt) =
-                attempt_reconnect(transport, admitted_offer.as_ref(), deadline).await
+                attempt_reconnect(transport, admitted_offer.as_ref(), slots, deadline).await
             else {
                 return;
             };
@@ -1266,6 +1307,7 @@ pub(super) mod tests {
                         source_url: "https://example.invalid".into(),
                         license: "CC0-1.0".into(),
                         host_endpoint_id: "endpoint-key".into(),
+                        possession_nonce: [7; 16],
                     },
                 },
             )

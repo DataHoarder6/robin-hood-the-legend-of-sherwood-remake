@@ -55,6 +55,20 @@ const REVIEWED_AMBIENT_RNG_USES: &[(&str, usize)] = &[
         "crates/robin_rs/src/native_game_identity.rs|rand::random",
         1,
     ),
+    (
+        // Per-offer content-possession nonce: unpredictable ambient bytes so
+        // a captured proof cannot replay against the next offer; transport
+        // admission only, never simulation input.
+        "crates/robin_rs/src/multiplayer/native/server.rs|rand::random",
+        1,
+    ),
+    (
+        // Story-regression fault model (test-only module): seeded rolls pick
+        // injected faults, never authoritative simulation state. Drive-by:
+        // this entry was already missing at the integration base.
+        "crates/robin_rs/src/game_session/multiplayer/story_regression.rs|fastrand::Rng::with_seed",
+        3,
+    ),
 ];
 
 fn is_test_only(attrs: &[syn::Attribute]) -> bool {

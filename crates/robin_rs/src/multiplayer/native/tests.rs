@@ -24,6 +24,7 @@ fn admission_phase_caps_fit_max_valid_offer_and_chunk() {
         source_url: text.clone(),
         license: text.clone(),
         host_endpoint_id: host_id,
+        possession_nonce: [6; 16],
     };
     offer.validate().unwrap();
     let offer_bytes = super::encode_msg(&super::NetMsg::ContentOffer { offer });

@@ -123,11 +123,13 @@ pub(super) async fn establish(
                     return Err(error);
                 }
                 if let Some(offer) = offered_content {
+                    let possession_digest_slot = handle.content_possession_digest_slot();
                     let admitted = crate::distributed_mod_admission::admit_trusted_distributed_mod(
                         host.application_context(),
                         &channels,
                         &offer,
                         crate::distributed_mod_admission::DistributedModAdmissionPurpose::JoinSession,
+                        &possession_digest_slot,
                     )
                     .await
                     .map_err(|detail| SessionSetupFailure::Local {

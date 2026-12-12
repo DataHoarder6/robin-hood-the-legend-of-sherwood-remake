@@ -2174,6 +2174,7 @@ async fn prepare_direct_browser_launch(
     let welcomed_mission = handle
         .session_metadata()
         .map(|metadata| metadata.mission_id);
+    let possession_digest_slot = handle.content_possession_digest_slot();
     channels.attach_runtime(handle);
     channels.defer_events(probe_events);
 
@@ -2207,6 +2208,7 @@ async fn prepare_direct_browser_launch(
                 &channels,
                 &offer,
                 crate::distributed_mod_admission::DistributedModAdmissionPurpose::PrepareOnly,
+                &possession_digest_slot,
             )
             .await?;
             let encoded = admitted.cache_lease.encoded_arc();
@@ -2359,6 +2361,7 @@ async fn preflight_host_content(
             &[("actual", &actual), ("advertised", &advertised)],
         ));
     }
+    let possession_digest_slot = handle.content_possession_digest_slot();
     channels.attach_runtime(handle);
     let (key, metadata) = crate::distributed_mod::offer_trust_identity(&offer)?;
     let outcome = crate::ingame_menu::spellforge_content::show_spellforge_consent(
@@ -2384,6 +2387,7 @@ async fn preflight_host_content(
         &channels,
         &offer,
         crate::distributed_mod_admission::DistributedModAdmissionPurpose::PrepareOnly,
+        &possession_digest_slot,
     )
     .await?;
     let encoded = admitted.cache_lease.encoded_arc();
@@ -3544,6 +3548,7 @@ mod tests {
             source_url: "https://example.invalid/mod".into(),
             license: "CC0-1.0".into(),
             host_endpoint_id: "host-key".into(),
+            possession_nonce: [5; 16],
         }
     }
 

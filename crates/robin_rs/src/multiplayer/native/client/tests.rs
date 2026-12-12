@@ -193,6 +193,7 @@ fn offer() -> robin_engine::multiplayer::DistributedModOffer {
         source_url: "https://example.invalid".into(),
         license: "CC0-1.0".into(),
         host_endpoint_id: "endpoint-key".into(),
+        possession_nonce: [7; 16],
     }
 }
 
@@ -270,6 +271,7 @@ fn native_gameplay_rejects_host_only_and_late_content_outbound() {
     assert!(
         client_gameplay_wire_msg(NetOutbound::ContentReady {
             full_mod_sha256: [1; 32],
+            possession_proof: [0; 32],
         })
         .unwrap_err()
         .to_string()
