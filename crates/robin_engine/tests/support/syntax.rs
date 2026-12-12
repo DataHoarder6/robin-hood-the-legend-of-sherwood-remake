@@ -31,6 +31,40 @@ pub fn parse(file: &SourceFile) -> Rc<syn::File> {
     })
 }
 
+/// Files from `files` whose raw text contains at least one of `needles`.
+///
+/// A token absent from a file's source cannot appear in its syntax tree
+/// (`syn` does not macro-expand), so callers that only react to those
+/// tokens may skip parsing the rest with identical results. This only
+/// narrows the parse; every candidate file is still parsed in full.
+pub fn candidates<'a>(files: &'a [SourceFile], needles: &[&str]) -> Vec<&'a SourceFile> {
+    files
+        .iter()
+        .filter(|file| needles.iter().any(|needle| file.text.contains(needle)))
+        .collect()
+}
+
+/// Parse every candidate in parallel and run `visit` on each tree there.
+///
+/// `syn` trees cannot cross threads, so each file is parsed and visited on
+/// the worker that owns it; results return as owned values. Rayon's indexed
+/// parallel iterator collects in input order, so merging per-file results
+/// reproduces the sequential walk exactly.
+pub fn visit_parallel<T: Send>(
+    files: &[&SourceFile],
+    visit: impl Fn(&SourceFile, &syn::File) -> T + Sync,
+) -> Vec<T> {
+    use rayon::prelude::*;
+    files
+        .par_iter()
+        .map(|file| {
+            let syntax = syn::parse_file(&file.text)
+                .unwrap_or_else(|error| panic!("failed to parse {}: {error}", file.path.display()));
+            visit(file, &syntax)
+        })
+        .collect::<Vec<T>>()
+}
+
 /// The parsed syntax tree of the single Rust file at `path`.
 pub fn parse_path(path: &Path) -> Rc<syn::File> {
     let files = rust_sources(path);

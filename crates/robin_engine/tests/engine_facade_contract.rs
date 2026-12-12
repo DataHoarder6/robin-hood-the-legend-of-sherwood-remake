@@ -19,14 +19,111 @@ mod syntax;
 #[test]
 fn architecture_contracts_share_one_parsed_source_inventory() {
     achievement_tracking_collections_are_owned_by_the_aggregate();
-    engine_has_one_private_inner_owner_and_no_ownership_escape();
-    engine_public_mutation_surface_is_an_exact_capability_allowlist();
     parity_reconstruction_opener_requires_explicit_tooling_feature();
-    engine_inner_is_a_borrow_only_projection();
-    legacy_hourglass_adapters_are_test_only_and_use_explicit_input();
-    host_crate_targets_use_engine_facade_instead_of_engine_inner();
     presentation_view_cannot_project_general_engine_authority();
     production_entity_publication_has_no_fixture_behavior();
+    host_crate_targets_use_engine_facade_instead_of_engine_inner();
+
+    // One parse of every engine file that mentions `Engine` at all serves
+    // the remaining five contracts: each visitor only fires on impl blocks
+    // or signatures carrying those tokens, so files the candidate filter
+    // drops cannot change any result below.
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let inventory = support::rust_sources(&manifest.join("src"));
+    let scanned = syntax::candidates(&inventory, &["Engine"]);
+    let walk = engine_walk(&scanned);
+    engine_has_one_private_inner_owner_and_no_ownership_escape(&walk);
+    engine_public_mutation_surface_is_an_exact_capability_allowlist(&walk);
+    engine_inner_is_a_borrow_only_projection(&walk);
+    legacy_hourglass_adapters_are_test_only_and_use_explicit_input(&walk);
+}
+
+struct EngineWalk {
+    trait_offenders: Vec<String>,
+    api_exposures: Vec<String>,
+    mutable_engine_methods: Vec<String>,
+    mutable_inner_methods: Vec<String>,
+    borrow_offenders: Vec<String>,
+    adapters: Vec<String>,
+    adapter_offenders: Vec<String>,
+}
+
+fn engine_walk(scanned: &[&support::SourceFile]) -> EngineWalk {
+    const FORBIDDEN_TRAITS: &[&str] = &["DerefMut", "AsMut", "BorrowMut", "IndexMut"];
+    syntax::visit_parallel(scanned, |file, syntax| {
+        let mut trait_offenders = Vec::new();
+        let mut api_exposures = Vec::new();
+        EngineImplVisitor {
+            path: &file.path,
+            forbidden_traits: FORBIDDEN_TRAITS,
+            trait_offenders: &mut trait_offenders,
+            api_exposures: &mut api_exposures,
+        }
+        .visit_file(syntax);
+
+        let mut mutable_engine_methods = Vec::new();
+        let mut mutable_inner_methods = Vec::new();
+        PublicMutableMethodVisitor {
+            path: &file.path,
+            mutable_engine_methods: &mut mutable_engine_methods,
+            mutable_inner_methods: &mut mutable_inner_methods,
+        }
+        .visit_file(syntax);
+
+        let mut borrow_offenders = Vec::new();
+        EngineInnerOwnershipVisitor {
+            path: &file.path,
+            offenders: &mut borrow_offenders,
+        }
+        .visit_file(syntax);
+        PublicEngineInnerCapabilityVisitor {
+            path: &file.path,
+            offenders: &mut borrow_offenders,
+        }
+        .visit_file(syntax);
+
+        let mut adapters = Vec::new();
+        let mut adapter_offenders = Vec::new();
+        HourglassAdapterVisitor {
+            path: &file.path,
+            adapters: &mut adapters,
+            offenders: &mut adapter_offenders,
+        }
+        .visit_file(syntax);
+
+        EngineWalk {
+            trait_offenders,
+            api_exposures,
+            mutable_engine_methods,
+            mutable_inner_methods,
+            borrow_offenders,
+            adapters,
+            adapter_offenders,
+        }
+    })
+    .into_iter()
+    .fold(
+        EngineWalk {
+            trait_offenders: Vec::new(),
+            api_exposures: Vec::new(),
+            mutable_engine_methods: Vec::new(),
+            mutable_inner_methods: Vec::new(),
+            borrow_offenders: Vec::new(),
+            adapters: Vec::new(),
+            adapter_offenders: Vec::new(),
+        },
+        |mut all, part| {
+            all.trait_offenders.extend(part.trait_offenders);
+            all.api_exposures.extend(part.api_exposures);
+            all.mutable_engine_methods
+                .extend(part.mutable_engine_methods);
+            all.mutable_inner_methods.extend(part.mutable_inner_methods);
+            all.borrow_offenders.extend(part.borrow_offenders);
+            all.adapters.extend(part.adapters);
+            all.adapter_offenders.extend(part.adapter_offenders);
+            all
+        },
+    )
 }
 
 fn production_entity_publication_has_no_fixture_behavior() {
@@ -77,11 +174,20 @@ fn production_entity_publication_has_no_fixture_behavior() {
             NoFixtureBehavior.visit_impl_item_fn(method);
         }
     }
-    let mut guard = PublicationGuard { methods: 0 };
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for file in support::rust_sources(&manifest.join("src/engine")).iter() {
-        guard.visit_file(&syntax::parse(file));
-    }
+    let inventory = support::rust_sources(&manifest.join("src/engine"));
+    let scanned = syntax::candidates(
+        &inventory,
+        &["add_entity", "add_entity_with_reserved_creation_order"],
+    );
+    let guard = syntax::visit_parallel(&scanned, |_file, syntax| {
+        let mut guard = PublicationGuard { methods: 0 };
+        guard.visit_file(syntax);
+        guard.methods
+    })
+    .into_iter()
+    .sum::<usize>();
+    let guard = PublicationGuard { methods: guard };
     assert_eq!(
         guard.methods, 2,
         "both production publication entry points must remain guarded"
@@ -123,7 +229,7 @@ fn path_ends_with(ty: &Type, expected: &str) -> bool {
     )
 }
 
-fn engine_has_one_private_inner_owner_and_no_ownership_escape() {
+fn engine_has_one_private_inner_owner_and_no_ownership_escape(walk: &EngineWalk) {
     let syntax = parse_rust("src/engine/rollback_safe.rs");
     let engine = syntax
         .items
@@ -155,20 +261,8 @@ fn engine_has_one_private_inner_owner_and_no_ownership_escape() {
         "Engine must have exactly one private field that owns EngineInner"
     );
 
-    let forbidden_mutable_projection_traits = ["DerefMut", "AsMut", "BorrowMut", "IndexMut"];
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut offenders = Vec::new();
-    let mut api_exposures = Vec::new();
-    for file in support::rust_sources(&manifest.join("src")).iter() {
-        let syntax = syntax::parse(file);
-        let mut visitor = EngineImplVisitor {
-            path: &file.path,
-            forbidden_traits: &forbidden_mutable_projection_traits,
-            trait_offenders: &mut offenders,
-            api_exposures: &mut api_exposures,
-        };
-        visitor.visit_file(&syntax);
-    }
+    let offenders = &walk.trait_offenders;
+    let api_exposures = &walk.api_exposures;
     assert!(
         offenders.is_empty(),
         "Engine must not implement traits that project mutable access to EngineInner: {offenders:?}"
@@ -180,19 +274,9 @@ fn engine_has_one_private_inner_owner_and_no_ownership_escape() {
     );
 }
 
-fn engine_public_mutation_surface_is_an_exact_capability_allowlist() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut mutable_engine_methods = Vec::new();
-    let mut mutable_inner_methods = Vec::new();
-    for file in support::rust_sources(&manifest.join("src")).iter() {
-        let syntax = syntax::parse(file);
-        let mut visitor = PublicMutableMethodVisitor {
-            path: &file.path,
-            mutable_engine_methods: &mut mutable_engine_methods,
-            mutable_inner_methods: &mut mutable_inner_methods,
-        };
-        visitor.visit_file(&syntax);
-    }
+fn engine_public_mutation_surface_is_an_exact_capability_allowlist(walk: &EngineWalk) {
+    let mut mutable_engine_methods = walk.mutable_engine_methods.clone();
+    let mut mutable_inner_methods = walk.mutable_inner_methods.clone();
     mutable_engine_methods.sort();
     mutable_inner_methods.sort();
 
@@ -273,23 +357,8 @@ fn parity_reconstruction_opener_requires_explicit_tooling_feature() {
     );
 }
 
-fn engine_inner_is_a_borrow_only_projection() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut offenders = Vec::new();
-    for file in support::rust_sources(&manifest.join("src")).iter() {
-        let syntax = syntax::parse(file);
-        let mut visitor = EngineInnerOwnershipVisitor {
-            path: &file.path,
-            offenders: &mut offenders,
-        };
-        visitor.visit_file(&syntax);
-        let mut capability_visitor = PublicEngineInnerCapabilityVisitor {
-            path: &file.path,
-            offenders: &mut offenders,
-        };
-        capability_visitor.visit_file(&syntax);
-    }
-
+fn engine_inner_is_a_borrow_only_projection(walk: &EngineWalk) {
+    let offenders = &walk.borrow_offenders;
     assert!(
         offenders.is_empty(),
         "EngineInner exposes forbidden owned-value or serialization capabilities: {offenders:?}"
@@ -611,19 +680,9 @@ fn engine_inner_guards_detect_mutation_and_ownership_escapes() {
     );
 }
 
-fn legacy_hourglass_adapters_are_test_only_and_use_explicit_input() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut adapters = Vec::new();
-    let mut offenders = Vec::new();
-    for file in support::rust_sources(&manifest.join("src")).iter() {
-        let syntax = syntax::parse(file);
-        let mut visitor = HourglassAdapterVisitor {
-            path: &file.path,
-            adapters: &mut adapters,
-            offenders: &mut offenders,
-        };
-        visitor.visit_file(&syntax);
-    }
+fn legacy_hourglass_adapters_are_test_only_and_use_explicit_input(walk: &EngineWalk) {
+    let mut adapters = walk.adapters.clone();
+    let offenders = &walk.adapter_offenders;
     adapters.sort();
 
     assert_eq!(
@@ -1014,19 +1073,28 @@ fn host_crate_targets_use_engine_facade_instead_of_engine_inner() {
         "found no host-crate Rust targets"
     );
 
-    let mut offenders = Vec::new();
-    for file in trees.iter().flat_map(|files| files.iter()) {
-        let path = &file.path;
-        let syntax = syntax::parse(file);
-        if source_has_forbidden_engine_inner_use(&syntax) {
-            offenders.push(
-                path.strip_prefix(manifest.join("../.."))
-                    .unwrap_or(path)
+    let all: Vec<_> = trees.iter().flat_map(|files| files.iter()).collect();
+    let scanned: Vec<_> = all
+        .iter()
+        .filter(|file| file.text.contains("EngineInner"))
+        .collect();
+    let refs: Vec<&support::SourceFile> = scanned.iter().map(|f| **f).collect();
+    let offenders: Vec<_> = syntax::visit_parallel(&refs, |file, syntax| {
+        if source_has_forbidden_engine_inner_use(syntax) {
+            Some(
+                file.path
+                    .strip_prefix(manifest.join("../.."))
+                    .unwrap_or(&file.path)
                     .display()
                     .to_string(),
-            );
+            )
+        } else {
+            None
         }
-    }
+    })
+    .into_iter()
+    .flatten()
+    .collect();
 
     assert!(
         offenders.is_empty(),
