@@ -379,6 +379,7 @@ mod tests {
                 frame_cursor: server_cursor,
                 initial_snapshot: server_snapshot,
                 initial_snapshot_signal: Default::default(),
+                assets_digest: Default::default(),
                 session_seats: Default::default(),
             },
             Some(hosted),

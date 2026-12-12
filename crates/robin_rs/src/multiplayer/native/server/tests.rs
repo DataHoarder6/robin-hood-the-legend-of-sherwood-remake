@@ -2512,6 +2512,7 @@ fn admission_test_server(
             frame_cursor: Arc::new(AtomicU32::new(0)),
             initial_snapshot: Arc::new(StdMutex::new(None)),
             initial_snapshot_signal: Default::default(),
+            assets_digest: Default::default(),
             session_seats: Default::default(),
         },
         Some(admission_test_hosted_content()),

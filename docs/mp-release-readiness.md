@@ -721,3 +721,40 @@ build/release/CI audit; tick hotspot code audit.
   Residual (dispatched): mid-block service errors inside legacy
   `show_dialogue`/`show_popup_scroll` loops queue the fatal but those
   loops never pump the mission drain — can still spin on poll==None.
+- **Mid-block modal residual fixed** (`d5cf884ea`→`71965a1a1`; verified
+  modal 70 + queued_fatal 3 + dialogue 14 + popup 7): new
+  `ModalNet::has_queued_fatal` peek (no existing peek existed); dialogue
+  outer loop checks after each dismissal poll, tail loop extracted to
+  `await_dialogue_dismissal` checking after each poll, popup `run_modal`
+  checks via `queued_fatal_exit` before each tick. All exit promptly into
+  the mission drain; SP inert (no transport → never fatal). Residuals:
+  gate PUBLISH errors still retry in-block by design; transport-thread
+  fatals land on the incoming mpsc (unpeekable) — only deduped modal
+  fatals exit blocks.
+- **Version window closed: NET 79 + REPLAY 83** (coordinator bump commit
+  `6bb701bd4` after integrating det_math `b1de25440`, assets-wire
+  `dd72506e0`, possession `a4a2f9af4`→`871f4eb21`, admission caps
+  `fc130b834`→`0b69bc2a7`, dense-measure `dcf5cace4`→`db29f7128`;
+  coordinator-verified multiplayer **288 passed**):
+  NET 79 = assets digest on InitialSnapshot + possession proof fields
+  (ContentOffer nonce, ContentReady/Prepared proof). REPLAY 83 = det_math
+  transcendentals. Ranked mirrors alias run_types constants (single
+  source); runtime-contract regenerated canonically (79/83, ticket 4
+  unchanged, datadir 24 unchanged); MULTIPLAYER.md freeze prose corrected
+  (66→83). Admission caps: semaphore permits max(expected+2,4) acquired
+  pre-Hello, one in-flight per endpoint, decision timeout 30min→120s
+  (consent dialog can legitimately idle >30s; transfer budget stays
+  30min), wasm client decision timeout mirrored to 120s by coordinator.
+  Possession: two-level domain-separated SHA256 (digest over full
+  canonical package — prefix-only proof at offset 0 would be trivially
+  forgeable — then proof over digest+nonce; reconnect O(1) from stored
+  digest); nonce per offer, zero-nonce offers rejected handshake-side.
+  Dense measurement (release, contended laptop): live pipeline
+  clone+tick+hash p50 ≈2.21ms worst mission (H07), retained encoded
+  proxy 18.9MiB worst (50×~397KB), compressed would be −80% bytes at
+  2.9–5.8× capture CPU, clone is 61–76% of tick — sparse+replay widening
+  ranked first IF optimizing (needs correction-frequency data). No
+  production change from measurement. Tier-1 soak found one real bug,
+  pinned ignored: `ReconnectRequired` reason races conn.close
+  (diagnostic loss only; recovery unaffected) — fix is drain-before-close
+  follow-up.

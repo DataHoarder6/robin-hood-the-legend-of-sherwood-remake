@@ -41,7 +41,9 @@ const HANDSHAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 /// attempt — is what decides that the host is gone.
 const RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const CONTENT_DECISION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+// Mirrors the native server's admission decision budget (native.rs
+// CONTENT_DECISION_TIMEOUT): the server cuts an idle decision at 120 s.
+const CONTENT_DECISION_TIMEOUT: Duration = Duration::from_secs(120);
 const CONTENT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const CONTENT_READINESS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
