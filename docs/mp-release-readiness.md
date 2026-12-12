@@ -767,3 +767,15 @@ build/release/CI audit; tick hotspot code audit.
   (buffered-notify only proves buffering, hence stronger than a literal
   commit-drain copy). Seat release order unchanged; never-closing peers
   released at deadline (new unit test); recovery semantics untouched.
+- **Spellforge residuals integrated** (`1d3f24c24`→`ed8c06025`;
+  coordinator-verified script_types 23, spellforge 31+2+1+1, rs spellforge
+  32 green): `tape.failure` bytes now counted in the 32MiB combined
+  snapshot budget incl. the no-package branch, and `fail()` caps records
+  at source (message ≤64KiB, traceback ≤20000 frames = VM MAXCALLS,
+  strings ≤4KiB, total ≤1MiB — honest records are 1-frame/empty vectors
+  rendered into the message, far below caps). Runtime attach is now
+  staged: construct → adopt against trial clone → install only on success
+  (guest entry() still runs at stage time, documented); CampaignExit
+  asymmetry fixed by the same restructure (valid packages no longer
+  rejected for a locally-missing runtime). ABI digest moved again by
+  design (`540d1989…`→`11760fb5…`, pin updated with comment).
