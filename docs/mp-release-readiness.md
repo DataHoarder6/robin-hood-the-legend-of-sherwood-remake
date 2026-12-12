@@ -758,3 +758,12 @@ build/release/CI audit; tick hotspot code audit.
   pinned ignored: `ReconnectRequired` reason races conn.close
   (diagnostic loss only; recovery unaffected) — fix is drain-before-close
   follow-up.
+- **ReconnectRequired close-race fixed** (`e59963222`→`490612f1f`;
+  coordinator-verified soak 12 incl. un-ignored repro ×3, multiplayer 290):
+  writer tracks terminal-frame (Commit/ReconnectRequired) completion;
+  after the peer loop ends, server finishes the stream and awaits the
+  peer's own close bounded by the 2s commit-drain budget before
+  `conn.close` — peer-close is the only delivery proof iroh offers
+  (buffered-notify only proves buffering, hence stronger than a literal
+  commit-drain copy). Seat release order unchanged; never-closing peers
+  released at deadline (new unit test); recovery semantics untouched.
