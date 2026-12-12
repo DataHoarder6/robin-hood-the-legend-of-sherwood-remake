@@ -274,16 +274,31 @@ export async function verifyBrowserJoinTicket(
 /**
  * Capture a public invitation from the URL fragment and remove it before any
  * artifact or content request. Fragment data is never sent in HTTP requests;
- * replaceState also removes it from the current history entry.
+ * replaceState also removes it from the current history entry. Scrubbing
+ * always happens before malformed-fragment validation throws, so a bad
+ * ticket never stays in the address bar. A stray `connect` query parameter
+ * is likewise stripped (never accepted: the query reading path was removed
+ * because query strings reach the origin on navigation and persist in
+ * history/logs, so the fragment is the only invitation channel) without
+ * disturbing other parameters.
  */
 export function captureAndScrubBrowserJoinCode(locationUrl: URL): string | undefined {
-  if (locationUrl.hash.length === 0) return undefined;
   const fragment = locationUrl.hash.slice(1);
-  if (!fragment.startsWith("join=")) return undefined;
+  const isJoinFragment = fragment.startsWith("join=");
+  const hasConnectParam = locationUrl.searchParams.has("connect");
+  if (!isJoinFragment && !hasConnectParam) return undefined;
+  let search = locationUrl.search;
+  if (hasConnectParam) {
+    const params = new URLSearchParams(search);
+    params.delete("connect");
+    const rest = params.toString();
+    search = rest.length === 0 ? "" : `?${rest}`;
+  }
+  const scrubbed = `${locationUrl.pathname}${search}${isJoinFragment ? "" : locationUrl.hash}`;
+  history.replaceState(history.state, "", scrubbed);
+  if (!isJoinFragment) return undefined;
   const code = fragment.slice("join=".length);
   if (code.length === 0 || code.includes("&")) fail("join fragment is malformed");
-  const scrubbed = `${locationUrl.pathname}${locationUrl.search}`;
-  history.replaceState(history.state, "", scrubbed);
   return code;
 }
 

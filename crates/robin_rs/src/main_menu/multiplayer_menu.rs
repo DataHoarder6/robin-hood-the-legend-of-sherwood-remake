@@ -385,15 +385,16 @@ impl MultiplayerMenuState {
                     (None, err)
                 }
             };
-        let mut games = initial_direct_invite
+        // The only direct invite the menu ever lists is the ticket the stable
+        // shell captured from the `#join=` fragment, scrubbed it from the URL,
+        // and handed over as `initial_direct_invite`. A `?connect=` query
+        // ticket is deliberately not read here: query strings are sent to the
+        // origin on navigation and persist in history/logs, so that path was
+        // removed (the fragment is the only invitation channel).
+        let games = initial_direct_invite
             .and_then(signed_direct_listing)
             .into_iter()
             .collect::<Vec<_>>();
-        if let Some(listing) = direct_browser_listing()
-            && games.iter().all(|existing| existing.id != listing.id)
-        {
-            games.push(listing);
-        }
         let status = initial_direct_error.unwrap_or_else(|| matchmaking_label.clone());
         let mode = MenuMode::Games;
         let selected: usize = 0;
@@ -2010,15 +2011,6 @@ async fn prepare_joined_launch(
     })
 }
 
-#[cfg(target_arch = "wasm32")]
-fn direct_browser_listing() -> Option<GameListing> {
-    let params = web_sys::window()
-        .and_then(|window| window.location().search().ok())
-        .and_then(|search| web_sys::UrlSearchParams::new_with_str(&search).ok())?;
-    let address = params.get("connect")?;
-    signed_direct_listing(&address)
-}
-
 fn signed_direct_listing(address: &str) -> Option<GameListing> {
     let address = address.trim();
     if address.is_empty() {
@@ -2105,11 +2097,6 @@ fn invite_code_tail(code: &str) -> String {
         tail.insert(0, '…');
     }
     tail
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn direct_browser_listing() -> Option<GameListing> {
-    None
 }
 
 /// Resolve a stable-shell `#join=<signed-ticket>` invite through the
@@ -3688,6 +3675,20 @@ mod tests {
         assert_eq!(listing.host, key.public().to_string());
         assert_eq!(listing.max_players, 2);
         assert_eq!(listing.state, "direct_invite");
+    }
+
+    #[test]
+    fn connect_query_form_is_not_a_direct_listing() {
+        // The `?connect=` query reading path was removed: a ticket wrapped in
+        // query form must not become a listing. (The wasm-only
+        // `location.search` reader that used to unwrap it is deleted; this
+        // native test locks the pure boundary it fed — `signed_direct_listing`
+        // accepts only the bare shell-handed code.)
+        let code = issued_invite_code(2_000_000_000, Some(4));
+        assert!(signed_direct_listing(&code).is_some());
+        assert!(signed_direct_listing(&format!("?connect={code}")).is_none());
+        assert!(signed_direct_listing(&format!("connect={code}")).is_none());
+        assert!(signed_direct_listing(&format!("https://game.example/?connect={code}")).is_none());
     }
 
     fn issued_invite_code(issued_at_epoch_s: u64, mission_profile_id: Option<u32>) -> String {

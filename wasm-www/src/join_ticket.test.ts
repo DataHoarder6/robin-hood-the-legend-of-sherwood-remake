@@ -137,7 +137,7 @@ test("enforces exact unused expiry and bounded clock skew", async () => {
   );
 });
 
-test("scrubs invitation fragment without changing query parameters", () => {
+function recordHistoryCalls(): string[] {
   const calls: string[] = [];
   Object.defineProperty(globalThis, "history", {
     configurable: true,
@@ -148,9 +148,55 @@ test("scrubs invitation fragment without changing query parameters", () => {
       },
     },
   });
+  return calls;
+}
+
+test("scrubs invitation fragment without changing query parameters", () => {
+  const calls = recordHistoryCalls();
   const code = captureAndScrubBrowserJoinCode(
     new URL("https://game.example/play?binaries-base=local#join=rhmp3-public.ticket"),
   );
   assert.equal(code, "rhmp3-public.ticket");
   assert.deepEqual(calls, ["/play?binaries-base=local"]);
+});
+
+test("scrubs a malformed join fragment before validation throws", () => {
+  for (const malformed of [
+    "https://game.example/play?binaries-base=local#join=",
+    "https://game.example/play?binaries-base=local#join=rhmp3-a&extra=1",
+  ]) {
+    const calls = recordHistoryCalls();
+    assert.throws(
+      () => captureAndScrubBrowserJoinCode(new URL(malformed)),
+      /join fragment is malformed/,
+    );
+    assert.deepEqual(calls, ["/play?binaries-base=local"]);
+  }
+});
+
+test("scrubs a connect query parameter without accepting it", () => {
+  const calls = recordHistoryCalls();
+  const code = captureAndScrubBrowserJoinCode(
+    new URL("https://game.example/play?connect=rhmp3-secret&binaries-base=local"),
+  );
+  assert.equal(code, undefined);
+  assert.deepEqual(calls, ["/play?binaries-base=local"]);
+});
+
+test("scrubs connect query parameter alongside a join fragment", () => {
+  const calls = recordHistoryCalls();
+  const code = captureAndScrubBrowserJoinCode(
+    new URL("https://game.example/play?connect=rhmp3-secret#join=rhmp3-public.ticket"),
+  );
+  assert.equal(code, "rhmp3-public.ticket");
+  assert.deepEqual(calls, ["/play"]);
+});
+
+test("leaves a ticket-free URL untouched", () => {
+  const calls = recordHistoryCalls();
+  const code = captureAndScrubBrowserJoinCode(
+    new URL("https://game.example/play?binaries-base=local"),
+  );
+  assert.equal(code, undefined);
+  assert.deepEqual(calls, []);
 });
