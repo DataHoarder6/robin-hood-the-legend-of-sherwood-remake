@@ -9,6 +9,7 @@ use crate::cursor::CursorRenderer;
 use crate::game::Game;
 use crate::host::Host;
 use crate::host::HostSignal;
+use crate::host::HostTransport;
 use crate::ingame_menu::modal_net::ModalDismissalGate;
 use crate::ingame_menu::widget_bridge::default_modal_cursor;
 use crate::ingame_menu::widget_bridge::{ModalScreenIo, ScreenAudio};
@@ -147,6 +148,51 @@ fn discard_aborted_batch<T>(
                     ),
                 );
             }
+        }
+    }
+}
+
+/// Admission outcome for a legacy blocking `show_*` adapter. The batch
+/// driver presents inline in `ModalBatch::tick_one`; these adapters run
+/// before entering their blocking loop, so a presentation failure must be
+/// resolved here — never by entering the loop with an unbindable surface,
+/// whose dismissal polling could then wait forever for a decision that
+/// will never be retained.
+enum LegacyModalAdmission<'a> {
+    /// No multiplayer transport: show the surface unbound, as before.
+    SinglePlayer,
+    /// The session admitted the occurrence and the surface is bound to it.
+    Admitted(ModalNet<'a>),
+    /// Presentation failed. The failure is already queued as a deduped
+    /// `NetEvent::Fatal` for the mission drain (the transport-Fatal path)
+    /// and the occurrence retired through the session layer; the caller
+    /// completes the item locally (`Completed`) instead of blocking.
+    Failed,
+}
+
+/// Present one legacy-adapter occurrence, mirroring the batch driver's
+/// presentation-failure handling in `ModalBatch::tick_one`: log + enqueue
+/// the deduped fatal via `enqueue_modal_fatal`, retire the occurrence,
+/// and report [`LegacyModalAdmission::Failed`] so the blocking `show_*`
+/// adapters return/complete through the fatal path instead of panicking
+/// or looping forever.
+fn present_legacy_modal<'a>(
+    transport: &'a HostTransport,
+    kind: &engine_player_command::ModalKind,
+) -> LegacyModalAdmission<'a> {
+    let Some(net) = transport.net() else {
+        return LegacyModalAdmission::SinglePlayer;
+    };
+    let is_host = transport.local_seat() == engine_player_command::PlayerId::HOST;
+    match net.present_modal(kind, is_host) {
+        Ok(_) => LegacyModalAdmission::Admitted(ModalNet::new(net, kind.clone(), is_host)),
+        Err(error) => {
+            crate::ingame_menu::modal_net::enqueue_modal_fatal(
+                net,
+                format!("modal presentation failed for {kind:?}: {error}"),
+            );
+            crate::ingame_menu::modal_net::retire_unrenderable_modal(net, kind, is_host);
+            LegacyModalAdmission::Failed
         }
     }
 }
@@ -936,35 +982,44 @@ pub(super) async fn drain_pending_dialogues(
                 }
                 prepared.push((kind, sentences));
             }
-            let entries: Vec<ingame_menu::BatchDialogue<'_>> = prepared
-                .iter()
-                .map(|(kind, sentences)| {
-                    let replay_result = pop_matching_dismissal(replay_modal_dismissals, kind);
-                    let modal_net = host.transport.net().map(|net| {
-                        net.present_modal(
-                            kind,
-                            host.transport.local_seat() == engine_player_command::PlayerId::HOST,
-                        )
-                        .expect("session modal admission");
-                        ModalNet::new(
-                            net,
-                            kind.clone(),
-                            host.transport.local_seat() == engine_player_command::PlayerId::HOST,
-                        )
-                    });
-                    ingame_menu::BatchDialogue {
-                        sentences: sentences.as_slice(),
-                        replay_result,
-                        modal_net,
+            // A presentation failure queues the deduped fatal and retires
+            // the occurrence inside `present_legacy_modal`; that dialogue
+            // gets no blocking entry and completes locally below, so the
+            // adapter cannot panic or wedge in `show_dialogue`'s loop.
+            let mut entries: Vec<ingame_menu::BatchDialogue<'_>> =
+                Vec::with_capacity(prepared.len());
+            let mut shown = Vec::with_capacity(prepared.len());
+            for (kind, sentences) in &prepared {
+                let replay_result = pop_matching_dismissal(replay_modal_dismissals, kind);
+                let modal_net = match present_legacy_modal(&host.transport, kind) {
+                    LegacyModalAdmission::Failed => {
+                        shown.push(false);
+                        continue;
                     }
-                })
-                .collect();
+                    LegacyModalAdmission::SinglePlayer => None,
+                    LegacyModalAdmission::Admitted(modal_net) => Some(modal_net),
+                };
+                shown.push(true);
+                entries.push(ingame_menu::BatchDialogue {
+                    sentences: sentences.as_slice(),
+                    replay_result,
+                    modal_net,
+                });
+            }
 
             let results =
                 ingame_menu::show_dialogue_batch(ctx, &mut host.audio.sound, &entries).await;
             drop(entries);
 
-            for ((kind, _), result) in prepared.into_iter().zip(results) {
+            let mut results = results.into_iter();
+            for (shown, (kind, _)) in shown.into_iter().zip(prepared) {
+                let result = if shown {
+                    results
+                        .next()
+                        .unwrap_or(engine_player_command::DialogResult::Completed)
+                } else {
+                    engine_player_command::DialogResult::Completed
+                };
                 ctx.modal_dismissals
                     .push(engine_player_command::PlayerCommand::ModalDismiss { kind, result });
             }
@@ -1512,18 +1567,14 @@ pub(super) async fn drain_pending_popup_scroll(
                 .expect("checked above")
                 .picture_from(ctx.renderer, text_res, picture_id);
             let replay_result = pop_matching_dismissal(replay_modal_dismissals, &kind);
-            let modal_net = host.transport.net().map(|net| {
-                net.present_modal(
-                    &kind,
-                    host.transport.local_seat() == engine_player_command::PlayerId::HOST,
-                )
-                .expect("session modal admission");
-                ModalNet::new(
-                    net,
-                    kind.clone(),
-                    host.transport.local_seat() == engine_player_command::PlayerId::HOST,
-                )
-            });
+            // On presentation failure the fatal is queued and the occurrence
+            // retired by the helper; complete locally instead of entering
+            // the blocking popup loop with an unbindable surface.
+            let (modal_net, admission_failed) = match present_legacy_modal(&host.transport, &kind) {
+                LegacyModalAdmission::Failed => (None, true),
+                LegacyModalAdmission::SinglePlayer => (None, false),
+                LegacyModalAdmission::Admitted(modal_net) => (Some(modal_net), false),
+            };
             let item = PopupScrollItem {
                 kind: kind.clone(),
                 title: None,
@@ -1535,8 +1586,11 @@ pub(super) async fn drain_pending_popup_scroll(
                 narration_path: None,
                 replay_result,
             };
-            let result =
-                ingame_menu::show_popup_scroll(ctx, &mut host.audio.sound, modal_net, item).await;
+            let result = if admission_failed {
+                engine_player_command::DialogResult::Completed
+            } else {
+                ingame_menu::show_popup_scroll(ctx, &mut host.audio.sound, modal_net, item).await
+            };
             ctx.modal_dismissals
                 .push(engine_player_command::PlayerCommand::ModalDismiss { kind, result });
         }
@@ -1576,18 +1630,14 @@ pub(super) async fn drain_pending_sherwood_stat(
             );
             let kind = engine_player_command::ModalKind::SherwoodReport;
             let replay_result = pop_matching_dismissal(replay_modal_dismissals, &kind);
-            let modal_net = host.transport.net().map(|net| {
-                net.present_modal(
-                    &kind,
-                    host.transport.local_seat() == engine_player_command::PlayerId::HOST,
-                )
-                .expect("session modal admission");
-                ModalNet::new(
-                    net,
-                    kind.clone(),
-                    host.transport.local_seat() == engine_player_command::PlayerId::HOST,
-                )
-            });
+            // On presentation failure the fatal is queued and the occurrence
+            // retired by the helper; complete locally instead of entering
+            // the blocking popup loop with an unbindable surface.
+            let (modal_net, admission_failed) = match present_legacy_modal(&host.transport, &kind) {
+                LegacyModalAdmission::Failed => (None, true),
+                LegacyModalAdmission::SinglePlayer => (None, false),
+                LegacyModalAdmission::Admitted(modal_net) => (Some(modal_net), false),
+            };
             // The Sherwood report uses the "Debrief" font and is
             // left-aligned (not the popup-scroll default).
             let item = PopupScrollItem {
@@ -1601,8 +1651,11 @@ pub(super) async fn drain_pending_sherwood_stat(
                 narration_path: None,
                 replay_result,
             };
-            let result =
-                ingame_menu::show_popup_scroll(ctx, &mut host.audio.sound, modal_net, item).await;
+            let result = if admission_failed {
+                engine_player_command::DialogResult::Completed
+            } else {
+                ingame_menu::show_popup_scroll(ctx, &mut host.audio.sound, modal_net, item).await
+            };
             ctx.modal_dismissals
                 .push(engine_player_command::PlayerCommand::ModalDismiss { kind, result });
         } else {
@@ -2142,6 +2195,94 @@ mod tests {
             );
             batch.lifecycle.finish(&item.kind, DialogResult::Completed);
         }
+    }
+
+    /// Legacy blocking adapters (`drain_pending_dialogues`,
+    /// `drain_pending_popup_scroll`, `drain_pending_sherwood_stat`) share
+    /// `present_legacy_modal`; there is no harness for those drains (they
+    /// need a window/host-effects script), so the service-error injection
+    /// is tested at the helper level, mirroring
+    /// `modal_net::tests::modal_service_error_does_not_panic_and_queues_fatal_for_the_mission_drain`.
+    /// No session identity installed: `present_modal` fails, and the
+    /// failure must queue the deduped transport-Fatal and report `Failed`
+    /// (callers complete locally) instead of panicking.
+    #[test]
+    fn legacy_present_failure_queues_fatal_and_retires_without_panicking() {
+        use crate::host::{Host, HostTransport};
+        use crate::multiplayer::NetChannels;
+        use robin_engine::multiplayer::NetEvent;
+        use robin_engine::player_command::PlayerId;
+
+        let (net, _incoming, _outgoing, _cursor, _snapshot) = NetChannels::new();
+        let mut host = Host::scratch(640.0, 480.0);
+        host.transport = HostTransport::test_session(net, PlayerId(1));
+        let kind = ModalKind::Dialog { dialog_id: 3 };
+        assert!(matches!(
+            super::present_legacy_modal(&host.transport, &kind),
+            super::LegacyModalAdmission::Failed
+        ));
+        // A repeat presentation failure is deduped to the same fatal.
+        assert!(matches!(
+            super::present_legacy_modal(&host.transport, &kind),
+            super::LegacyModalAdmission::Failed
+        ));
+        let net = host.transport.net().unwrap();
+        match net.try_recv_event() {
+            Ok(NetEvent::Fatal(fatal)) => assert!(
+                fatal.to_string().contains("modal presentation failed"),
+                "unexpected fatal: {fatal}"
+            ),
+            other => panic!("expected queued fatal, got {other:?}"),
+        }
+        assert!(
+            net.try_recv_event().is_err(),
+            "duplicate presentation failure must not queue a second fatal"
+        );
+    }
+
+    /// The non-failure shapes of the legacy admission helper: an admitted
+    /// occurrence binds without queueing a fatal, and no transport at all
+    /// stays single-player (the blocking adapters show unbound, as before).
+    #[test]
+    fn legacy_present_admitted_binds_and_no_net_is_single_player() {
+        use crate::host::{Host, HostTransport};
+        use crate::multiplayer::NetChannels;
+        use robin_engine::player_command::PlayerId;
+
+        let single_player = Host::scratch(640.0, 480.0);
+        assert!(matches!(
+            super::present_legacy_modal(
+                &single_player.transport,
+                &ModalKind::Dialog { dialog_id: 3 }
+            ),
+            super::LegacyModalAdmission::SinglePlayer
+        ));
+
+        let (net, _incoming, _outgoing, _cursor, _snapshot) = NetChannels::new();
+        net.install_session_id(robin_engine::multiplayer::MultiplayerSessionId([9; 32]))
+            .unwrap();
+        let kind = ModalKind::Dialog { dialog_id: 3 };
+        net.modal_effect_admission()
+            .admit(std::slice::from_ref(&kind))
+            .unwrap();
+        let mut host = Host::scratch(640.0, 480.0);
+        host.transport = HostTransport::test_session(net, PlayerId(1));
+        let admitted = super::present_legacy_modal(&host.transport, &kind);
+        let super::LegacyModalAdmission::Admitted(modal_net) = admitted else {
+            panic!("admitted occurrence must bind");
+        };
+        assert_eq!(
+            modal_net.instance(),
+            host.transport
+                .net()
+                .unwrap()
+                .current_modal_instance(&kind)
+                .unwrap()
+        );
+        assert!(
+            host.transport.net().unwrap().try_recv_event().is_err(),
+            "admission success queues no fatal"
+        );
     }
 
     /// Resources vanishing mid-batch: the driver auto-completes the current
