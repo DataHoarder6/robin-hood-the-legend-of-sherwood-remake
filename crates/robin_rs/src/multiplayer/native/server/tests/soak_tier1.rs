@@ -206,6 +206,7 @@ fn event_key(event: &NetEvent) -> String {
         NetEvent::InitialSnapshot {
             frame,
             engine_bytes,
+            assets_digest: _,
         } => {
             format!("InitialSnapshot|{frame}|{}", engine_bytes.len())
         }
@@ -674,6 +675,9 @@ impl Tier1Session {
                 outgoing_rx: transport_out_rx,
                 frame_cursor: Arc::clone(&frame_cursor),
                 initial_snapshot: Arc::clone(&snapshot_slot),
+                // Raw-transport peers don't run the mission-session gate;
+                // seal a placeholder digest so the A2 opening check passes.
+                assets_digest: Arc::new(StdMutex::new(Some([0; 32]))),
                 initial_snapshot_signal: Default::default(),
                 session_seats: Default::default(),
             },
@@ -725,7 +729,7 @@ impl Tier1Session {
             log.iter().any(|event| {
                 matches!(
                     event,
-                    NetEvent::InitialSnapshot { frame, engine_bytes }
+                    NetEvent::InitialSnapshot { frame, engine_bytes, assets_digest: _ }
                         if *frame == snapshot_frame && *engine_bytes == snapshot_bytes
                 )
             })
@@ -1009,6 +1013,7 @@ fn soak_tier1_fault_config_and_lane_rules_are_deterministic() {
         lane_of_event(&NetEvent::InitialSnapshot {
             frame: 1,
             engine_bytes: vec![1],
+            assets_digest: [0; 32],
         }),
         Tier1Lane::Control
     );
@@ -1066,6 +1071,7 @@ fn soak_tier1_control_lane_fifo_clamp_never_reorders_or_drops() {
             let snapshot = NetEvent::InitialSnapshot {
                 frame: i,
                 engine_bytes: vec![i as u8],
+                assets_digest: [0; 32],
             };
             let begin = NetEvent::BeginSim {
                 frame: i,
@@ -1861,6 +1867,7 @@ fn soak_tier1_host_relaunch_same_key_reclaims_seat() {
                     outgoing_rx: transport_out_rx,
                     frame_cursor: Arc::clone(&frame_cursor),
                     initial_snapshot: Arc::clone(&snapshot_slot),
+                    assets_digest: Arc::new(StdMutex::new(Some([0; 32]))),
                     initial_snapshot_signal: Default::default(),
                     session_seats: Default::default(),
                 },
