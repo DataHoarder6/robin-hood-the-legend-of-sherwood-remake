@@ -20,16 +20,11 @@ use crate::profiles::Action;
 use serde::{Deserialize, Serialize};
 
 /// Sim-tracked state owned by one player seat.
-#[derive(
-    Clone,
-    Debug,
-    Default,
-    Serialize,
-    Deserialize,
-    robin_state_hash_derive::StateHash,
-    bitcode::Encode,
-    bitcode::Decode,
-)]
+///
+/// The derived `StateHash` walk is replaced by a manual impl below solely
+/// to canonicalize `nickname` (see that impl); field order here remains the
+/// hash order.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, bitcode::Encode, bitcode::Decode)]
 pub struct SeatState {
     #[serde(default)]
     pub assigned_character: Option<EntityId>,
@@ -49,6 +44,20 @@ pub struct SeatState {
     /// Player nickname for the portrait "controlled by" overlay.
     /// Empty for the implicit host seat in single-player.  Recorded
     /// in replays so a bug-report replay reproduces the labels.
+    ///
+    /// Presentation only (docs/MULTIPLAYER.md: nicknames supply the
+    /// display/overlay label, not reconnect authority), so it must not
+    /// participate in the deterministic state hash at its actual value:
+    /// seat 0 is bootstrapped with the recording process's local
+    /// `--mp-nickname` before the recorder exists and that label is
+    /// stored nowhere in a replay, while playback (and the ranked
+    /// verifier's canonical startup) reconstructs seat 0 with an empty
+    /// nickname. Hashing the actual label made every such host recording
+    /// fail frame-0 playback verification. The manual `StateHash` impl
+    /// below therefore hashes the canonical empty label in this field's
+    /// position, which keeps hashes of empty-nickname states bit-identical
+    /// to the previous encoding. The value itself still round-trips
+    /// through snapshots, saves and `ConnectSeat` commands for display.
     pub nickname: String,
     /// PCs this seat currently has selected. Multiple seats may select
     /// the same PC simultaneously (drop-in/drop-out + co-op control).
@@ -89,6 +98,29 @@ pub struct SeatState {
     /// player keeps their own alt-lock state — flipping it on one
     /// machine doesn't toggle on the other.
     pub is_lock_alt: bool,
+}
+
+/// Manual `StateHash`: identical field order and encoding to the former
+/// derive, except `nickname` always hashes as the canonical empty label
+/// (see the field documentation). An actually-empty nickname therefore
+/// hashes bit-identically to before, so existing single-player replay
+/// hash chains are unchanged; a non-empty bootstrap label no longer
+/// makes the recorded frame-0 hash unreconstructible on playback.
+impl robin_util::state_hash::StateHash for SeatState {
+    fn state_hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.assigned_character.state_hash(state);
+        self.connected.state_hash(state);
+        "".state_hash(state);
+        self.selection.state_hash(state);
+        self.selected_action.state_hash(state);
+        self.planned_action.state_hash(state);
+        self.planned_shield_target.state_hash(state);
+        self.action_before_control.state_hash(state);
+        self.quick_select_groups.state_hash(state);
+        self.locker_active.state_hash(state);
+        self.follow_element.state_hash(state);
+        self.is_lock_alt.state_hash(state);
+    }
 }
 
 impl SeatState {

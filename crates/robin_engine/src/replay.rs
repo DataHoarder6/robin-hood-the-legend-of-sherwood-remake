@@ -1274,6 +1274,65 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// Regression (Tier-2 live MP soak): a multiplayer host bootstraps seat 0
+    /// with its process-local `--mp-nickname` before recording starts, so the
+    /// frame-0 save-marker/recorder hash carries that presentation label.
+    /// Playback reconstructs seat 0 with an empty nickname (the canonical
+    /// startup the ranked verifier also uses), and the nickname is stored
+    /// nowhere in the replay header or frame-0 input, so every host recording
+    /// made with a non-empty nickname failed playback verification at frame 0.
+    /// Nicknames are presentation-only (docs/MULTIPLAYER.md), so the
+    /// deterministic hash must canonicalize them to the empty label while
+    /// still distinguishing real seat state.
+    #[test]
+    fn recorded_frame_zero_hash_matches_playback_despite_bootstrap_nickname() {
+        let mut recorded = crate::engine::EngineInner::new();
+        recorded.players.seats[0].nickname = "host".to_owned();
+        let playback = crate::engine::EngineInner::new();
+        assert_eq!(playback.players.seats[0].nickname, "");
+
+        // Production recording path: the recorder stores the live engine's
+        // frame-0 hash exactly as `recorder_hash` / save-boundary persistence
+        // sample it for the bootstrap marker and frame record.
+        let recorded_hash = state_hash(&recorded);
+        let path = unique_replay_path("bootstrap_nickname_frame_zero");
+        let campaign = crate::campaign::Campaign::default();
+        let mut recorder = ReplayRecorder::new(
+            &path,
+            "bootstrap_nickname".into(),
+            test_mission_assets("bootstrap_nickname"),
+            42,
+            crate::engine::SimConfig::default(),
+            &campaign,
+        )
+        .unwrap();
+        assert!(recorder.write_frame(
+            0,
+            0,
+            1,
+            SimulationFrameInput::default(),
+            Vec::new(),
+            Some(recorded_hash),
+        ));
+        drop(recorder);
+
+        let data = ReplayData::from_file(&path).expect("load current replay schema");
+        let _ = std::fs::remove_file(path);
+        // Playback at frame 0 must verify against the reconstructed engine,
+        // whose seat-0 nickname is the canonical empty label.
+        assert_eq!(data.hash_for_frame(0), Some(state_hash(&playback)));
+
+        // Strictness is preserved for real seat state: a connected seat and
+        // a selection still hash differently from the pristine seat.
+        let mut diverged = playback.clone();
+        diverged.players.seats[0].connected = true;
+        assert_ne!(state_hash(&playback), state_hash(&diverged));
+        let mut selected = playback;
+        selected.players.seats[0].selection =
+            vec![crate::element::EntityId::Pc(crate::entity_id::PcId(198))];
+        assert_ne!(state_hash(&recorded), state_hash(&selected));
+    }
+
     #[test]
     fn every_obsolete_rust_jsonl_schema_is_rejected() {
         for version in 10..REPLAY_SCHEMA_VERSION {
