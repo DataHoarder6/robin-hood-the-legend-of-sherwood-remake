@@ -484,6 +484,27 @@ snapshot reconnect, advisory drop/dup) and drives 8 seeds of real loopback
 gameplay, asserting identical stamped broadcast streams at every peer. It
 runs under the same `soak` filter above with no processes or game data.
 
+The Tier-2 counterpart is `scripts/validation/multiplayer_live.py`: real
+production processes (host + clients on ports 7780..7780+N−1, isolated
+per-peer dirs) with `--players 2..5` (default 2 preserves the original
+two-process diagnostic), round-robin `/command` driving from every seat,
+a SIGSTOP freeze probe per process in rotation, and a `--soak-seconds`
+all-seats driving phase. Build the binary in a separate step first
+(`cargo build -p robin_app --bin robin --release --features release`),
+then run headless under a loopback-only namespace, e.g.
+`unshare --user --map-root-user --net python3 scripts/validation/multiplayer_live.py
+--binary target/release/robin --data <demo-datadir> --evidence <dir> --headless
+--players 5 --soak-seconds 300 --restart-process --snapshot <rev>`.
+The same-process synchronized-step reconnect asserts seat preservation;
+for >2 players `--restart-process` instead relaunches a client under a
+fresh identity (new transport owner), asserting host survival, a classified
+clean relaunch outcome, and survivor hash reconciliation — not seat
+preservation. The host replay (`host.rhrec.jsonl` in the evidence dir)
+is checked in a separate step with
+`robin --headless --no-sound --replay <host.rhrec.jsonl>` (a verifying
+recording reaches EOF with `headless replay finished` and no
+`Replay desync`).
+
 ### Legacy Linux save fixtures
 
 The five Linux i386 v48 save-parser cases are ignored in the ordinary engine
