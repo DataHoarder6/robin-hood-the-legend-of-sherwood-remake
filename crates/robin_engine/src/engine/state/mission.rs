@@ -152,8 +152,13 @@ impl MissionDomain {
         // Applying it here — on the replicated won path every seat runs —
         // keeps a mission won without reaching its rescue script (the
         // harness's instant win, a scripted win) from stranding a later
-        // mission that requires the rescued character (H39 mission 27
-        // requires profile 6). The console WIN cheat already applied
+        // mission that requires the rescued character (H39 mission 27,
+        // obligatory H09 "Free Robin", requires profile 6 Lady
+        // Marianne, recruited only by winning S05). The prerequisite
+        // chain (H09 <- Emb09 <- S05) means she is always obtainable
+        // before H09 is offered; a walk that surfaces her requirement
+        // without her in the gang has taken a win path that skipped
+        // the rescue. The console WIN cheat already applied
         // this table; the normal win path is where it belongs. It draws
         // no RNG, and a VIP already in the gang is skipped, so replays
         // and re-applications stay deterministic.

@@ -5504,16 +5504,45 @@ mod tests {
 
     #[test]
     fn winning_a_rescue_mission_recruits_its_named_characters() {
-        // H39 mission 27 requires character profile 6 (Little John):
-        // the only path to him is the S03 win-rescue. A mission won
-        // without reaching its rescue script must still recruit, or the
-        // campaign strands at the first mission that requires him.
-        let mut profiles = profile_manager_with_robin_party();
-        // Petit Jean (index 2, Little John) as in the authored cast.
+        // Shipped profile.cpf character order (indices 0..=9):
+        // 0 RobinHood "Robin des bois", 1 RobinTown "Robin des bois",
+        // 2 LittleJohn "Petit Jean", 3 Friar Tuck "Frere Tuck",
+        // 4 Stuteley "Stutely", 5 WillScarlet "Will Ecarlate",
+        // 6 LadyMarian "Lady Marianne", 7/8/9 peasants "Paysan A/B/C".
+        // H39 mission 27 (slot 27, obligatory H09_Not_VL "Free Robin")
+        // requires profile 6. Its only recruitment path is the S05 win
+        // ("Save Marian") rescue table; the prerequisite chain
+        // (H09 requires Emb09 done; Emb09 requires S05 done) guarantees
+        // S05 is won before H09 is accessible. A mission won without
+        // reaching its rescue script must still recruit, or the campaign
+        // strands at the first mission that requires her. This cast is
+        // the shipped order verbatim so the index assertions name the
+        // same slots the game publishes.
+        let cast = [
+            ("Robin des bois", true),
+            ("Robin des bois", true),
+            ("Petit Jean", true),
+            ("Frere Tuck", true),
+            ("Stutely", true),
+            ("Will Ecarlate", true),
+            ("Lady Marianne", true),
+            ("Paysan A", false),
+            ("Paysan B", false),
+            ("Paysan C", false),
+        ];
+        let mut profiles = ProfileManager::new();
+        for (idx, (name, vip)) in cast.iter().enumerate() {
+            profiles.characters.push(crate::profiles::CharacterProfile {
+                index: idx as u32,
+                profile_name: (*name).to_string(),
+                vip: *vip,
+                ..Default::default()
+            });
+        }
         profiles.missions.push(crate::profiles::MissionProfile {
-            id: 0x5303,
-            mission_name: "S03".into(),
-            mission_filename: "S03_FoB_MP".into(),
+            id: 0x5305,
+            mission_name: "Save Marian".into(),
+            mission_filename: "S05_Yrk_EC".into(),
             mission_type: MissionType::Historical,
             ..Default::default()
         });
@@ -5525,22 +5554,22 @@ mod tests {
         });
         campaign.current_mission_idx = Some(mission_index);
         assert!(
-            !campaign.is_in_gang(CharacterProfileIdx(2)),
-            "Little John starts outside the gang"
+            !campaign.is_in_gang(CharacterProfileIdx(6)),
+            "Lady Marianne starts outside the gang"
         );
 
         let added = campaign.rescue_pcs_for_current_mission_win(
             &profiles,
             crate::player_profile::DifficultyLevel::Medium,
         );
-        assert_eq!(added, 1, "S03 win rescues Petit Jean exactly once");
+        assert_eq!(added, 1, "S05 win rescues Lady Marianne exactly once");
         assert!(
-            campaign.is_in_gang(CharacterProfileIdx(2)),
-            "Little John is in the gang after the S03 win"
+            campaign.is_in_gang(CharacterProfileIdx(6)),
+            "Lady Marianne is in the gang after the S05 win"
         );
 
         // Re-applying the won path (rollback replay applies the same
-        // command twice) must not duplicate him or panic.
+        // command twice) must not duplicate her or panic.
         let added_again = campaign.rescue_pcs_for_current_mission_win(
             &profiles,
             crate::player_profile::DifficultyLevel::Medium,
@@ -5550,7 +5579,7 @@ mod tests {
             .gang_indices
             .iter()
             .filter(|&&char_idx| {
-                campaign.characters[char_idx].character_profile_idx == Some(CharacterProfileIdx(2))
+                campaign.characters[char_idx].character_profile_idx == Some(CharacterProfileIdx(6))
             })
             .count();
         assert_eq!(
