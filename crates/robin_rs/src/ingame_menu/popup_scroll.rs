@@ -153,11 +153,19 @@ pub(crate) async fn show_popup_scroll(
     };
     let mut state = PopupScrollModalState::new(io, item);
     widget_bridge::run_modal(io, |io| {
-        let audio = ScreenAudio {
+        let mut audio = ScreenAudio {
             sound: Some(&mut *sound),
             backend: audio_backend.as_mut().map(|b| b as &mut dyn AudioBackend),
             sample_loader: Some(*sample_loader),
         };
+        // This blocking loop never returns to the frame loop that
+        // drains the deferred queue, so a fatal queued by a modal
+        // service error during the block must exit it here (one
+        // `sleep_ui_frame` after the tick that queued it) instead of
+        // spinning on `tick == None` forever.
+        if let Some(result) = state.queued_fatal_exit(&mut audio, modal_net.as_ref()) {
+            return Some(result);
+        }
         state.tick(io, audio, modal_net.as_ref())
     })
     .await
@@ -361,6 +369,26 @@ impl PopupScrollModalState {
         None
     }
 
+    /// Exit shape for a fatal queued mid-block: if `modal_net` carries a
+    /// fatal already queued for the mission drain, halt narration and
+    /// complete locally (the popup's only outcome, mirroring the
+    /// presentation-failure completion in the legacy adapters) so the
+    /// blocking `run_modal` loop returns and the drain can surface the
+    /// fatal. Without a transport there is never a queued fatal, so the
+    /// single-player path is unchanged.
+    fn queued_fatal_exit(
+        &mut self,
+        audio: &mut ScreenAudio<'_>,
+        modal_net: Option<&super::ModalNet<'_>>,
+    ) -> Option<DialogResult> {
+        let net = modal_net?;
+        if !net.has_queued_fatal() {
+            return None;
+        }
+        self.stop_narration(audio);
+        Some(self.finish(DialogResult::Completed))
+    }
+
     /// Halt the narration clip when the popup closes.
     fn stop_narration(&mut self, audio: &mut ScreenAudio<'_>) {
         if let (Some(sound), Some(backend)) =
@@ -495,5 +523,130 @@ impl PopupScrollModalState {
         }
 
         screen.finish(io, &self.input_state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // There is no window harness for `show_popup_scroll` (it needs a
+    // `GameWindow`/`Renderer`/menu resources), so this test constructs
+    // the state directly — as the dialogue replay fixture does — and
+    // drives the `run_modal` closure's net-facing steps in order: the
+    // queued-fatal check, then `tick`'s dismissal poll. Injection
+    // follows the `modal_net` tests (two conflicting authoritative
+    // decisions fail the modal service and queue the deduped fatal),
+    // and the loop is bounded so a missing fatal check fails instead
+    // of hanging.
+
+    fn popup_state_fixture() -> PopupScrollModalState {
+        PopupScrollModalState {
+            title: None,
+            picture: None,
+            body_font_name: None,
+            align: TextAlign::Justified,
+            universal_frame: 0,
+            colorize: false,
+            transform: MenuTransform::centered(1024, 768),
+            virt_x: 0,
+            virt_y: 0,
+            frame: FrameWnd::default(),
+            input_state: ModalInputState::new(),
+            tooltip: TooltipState::new(),
+            picture_widget: None,
+            body_y: 0,
+            body_h: 0,
+            pic_w: 0,
+            pic_h: 0,
+            drop_cap_w: 0,
+            drop_cap_h: 0,
+            page_body: "body".to_owned(),
+            text_remaining: String::new(),
+            noise_tracker: widget_bridge::NoisyTracker::new(),
+            dismissal: super::super::modal_net::ModalDismissalGate::default(),
+            waiting_message: None,
+            narration_path: None,
+            narration: crate::sound::NarrationLane::default(),
+        }
+    }
+
+    fn no_audio() -> ScreenAudio<'static> {
+        ScreenAudio {
+            sound: None,
+            backend: None,
+            sample_loader: None,
+        }
+    }
+
+    #[test]
+    fn popup_queued_fatal_exits_block_mid_block() {
+        use robin_engine::multiplayer::{NetChannels, NetEvent};
+        use robin_engine::player_command::ModalKind;
+
+        let (net, incoming, _outgoing, _cursor, _snapshot) = NetChannels::new();
+        net.install_session_id(robin_engine::multiplayer::MultiplayerSessionId([4; 32]))
+            .unwrap();
+        let kind = ModalKind::PopupText { text_id: 7 };
+        if net.open_modal_instance(&kind).is_err() {
+            net.modal_effect_admission()
+                .admit(std::slice::from_ref(&kind))
+                .unwrap();
+        }
+        net.present_modal(&kind, false).unwrap();
+        let modal = super::super::ModalNet::new(&net, kind.clone(), false);
+
+        let mut state = popup_state_fixture();
+        // Inert with no transport (single-player) and before any fatal
+        // is queued.
+        assert_eq!(
+            state.queued_fatal_exit(&mut no_audio(), None),
+            None,
+            "single-player has no queued fatal to exit on"
+        );
+        assert_eq!(
+            state.queued_fatal_exit(&mut no_audio(), Some(&modal)),
+            None,
+            "no fatal queued before the service error"
+        );
+
+        for result in [DialogResult::Completed, DialogResult::Aborted] {
+            incoming
+                .send(NetEvent::ModalDecision(
+                    robin_engine::multiplayer::ModalDecision {
+                        instance: modal.instance(),
+                        kind: kind.clone(),
+                        result,
+                        decision_frame: 0,
+                    },
+                ))
+                .unwrap();
+        }
+
+        // `run_modal` iterations: queued-fatal check (the closure in
+        // `show_popup_scroll`), then `tick`'s dismissal poll. The
+        // first poll runs the service, fails on the conflicting
+        // decisions and queues the fatal; the check must exit the
+        // block on the next iteration.
+        let mut exited = None;
+        for _ in 0..8 {
+            if let Some(result) = state.queued_fatal_exit(&mut no_audio(), Some(&modal)) {
+                exited = Some(result);
+                break;
+            }
+            let _ = state.dismissal.poll(Some(&modal));
+        }
+        assert_eq!(
+            exited,
+            Some(DialogResult::Completed),
+            "popup block must exit promptly on a queued fatal"
+        );
+        match net.try_recv_event() {
+            Ok(NetEvent::Fatal(fatal)) => assert!(
+                fatal.to_string().contains("modal session control failed"),
+                "unexpected fatal: {fatal}"
+            ),
+            other => panic!("expected queued fatal for the drain, got {other:?}"),
+        }
     }
 }

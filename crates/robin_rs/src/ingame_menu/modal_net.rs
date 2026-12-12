@@ -363,6 +363,24 @@ impl<'a> ModalNet<'a> {
         result
     }
 
+    /// Whether a fatal session error is already queued for the mission
+    /// drain. This peeks at the same deferred queue
+    /// [`enqueue_modal_fatal`] pushes to (and the drain reads first via
+    /// `try_recv_event`) without consuming anything: legacy blocking
+    /// modal loops, which never return to the frame loop that drains,
+    /// poll this each iteration so a mid-block service error exits the
+    /// block and lets that drain surface the fatal. A poisoned queue
+    /// panics here exactly as in `defer_events`/`try_recv_event` rather
+    /// than being mistaken for "no fatal".
+    pub(crate) fn has_queued_fatal(&self) -> bool {
+        self.net
+            .deferred_events
+            .lock()
+            .expect("multiplayer deferred event queue poisoned")
+            .iter()
+            .any(|event| matches!(event, engine_multiplayer::NetEvent::Fatal(_)))
+    }
+
     /// One session event for this modal occurrence: every modal hook names the
     /// instance it acted on, so a reader never has to infer which page a line
     /// belongs to. The seat stays blank: this adapter binds a surface, not a

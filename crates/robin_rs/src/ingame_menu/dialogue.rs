@@ -324,11 +324,24 @@ pub async fn show_dialogue(
     let mut input_state = ModalInputState::for_screen(io.window, io.renderer);
 
     let mut remote_result = None;
+    // A modal service error mid-block queues a deduped `NetEvent::Fatal`
+    // for the mission drain (see `modal_net::enqueue_modal_fatal`), but
+    // this blocking loop never returns to the frame loop that drains, so
+    // polling dismissal alone would spin here forever. Exit the block
+    // instead and let the drain surface the fatal; the tail dismissal
+    // gate below is skipped for the same reason.
+    let mut session_fatal = false;
     'outer: loop {
         if let Some(net) = modal_net.as_ref()
             && let Some(result) = net.poll_remote_dismissal()
         {
             remote_result = Some(result);
+            break 'outer;
+        }
+        if let Some(net) = modal_net.as_ref()
+            && net.has_queued_fatal()
+        {
+            session_fatal = true;
             break 'outer;
         }
         if aborted {
@@ -451,23 +464,41 @@ pub async fn show_dialogue(
     } else {
         DialogResult::Completed
     };
-    if remote_result.is_none()
+    if !session_fatal
+        && remote_result.is_none()
         && let Some(net) = modal_net.as_mut()
     {
         let mut dismissal = super::modal_net::ModalDismissalGate::default();
         if let Some(confirmed) = dismissal.request(result, Some(net)) {
             result = confirmed;
         } else {
-            loop {
-                if let Some(decision) = dismissal.poll(Some(net)) {
-                    result = decision;
-                    break;
-                }
-                crate::window::sleep_ms(10).await;
-            }
+            result = await_dialogue_dismissal(&mut dismissal, net, result).await;
         }
     }
     result
+}
+
+/// Poll the dismissal gate until the authority decides or a fatal session
+/// error is queued for the mission drain. The legacy tail loop used to
+/// poll dismissal alone, so a service error that queued a fatal (see
+/// `modal_net::enqueue_modal_fatal`) wedged it forever: this loop never
+/// returns to the frame loop that drains. Checking the queued fatal each
+/// iteration exits promptly with the retained local outcome, leaving the
+/// fatal in the deferred queue for the drain to surface.
+async fn await_dialogue_dismissal(
+    dismissal: &mut super::modal_net::ModalDismissalGate,
+    net: &super::ModalNet<'_>,
+    result: DialogResult,
+) -> DialogResult {
+    loop {
+        if let Some(decision) = dismissal.poll(Some(net)) {
+            return decision;
+        }
+        if net.has_queued_fatal() {
+            return result;
+        }
+        crate::window::sleep_ms(10).await;
+    }
 }
 
 /// One-frame dialogue modal state.
@@ -1399,5 +1430,135 @@ mod tests {
         assert_eq!(f.previous, 200);
         assert_eq!(f.current, 300);
         assert_eq!(f.fade_percent(), 0);
+    }
+
+    // ── Queued fatal mid-block (legacy blocking loops) ─────────────
+    //
+    // There is no window harness for `show_dialogue` (it needs a
+    // `GameWindow`/`Renderer`/menu resources), so these tests drive the
+    // loops' net-facing steps directly: the outer loop's
+    // poll-then-fatal-check at its top, and the extracted tail loop
+    // `await_dialogue_dismissal` verbatim. Injection follows the
+    // `modal_net` tests — two conflicting authoritative decisions make
+    // the modal service fail and queue the deduped fatal — and every
+    // loop here is bounded, so a missing fatal check fails the
+    // assertion instead of hanging.
+
+    fn bind_client_dialogue<'a>(
+        net: &'a robin_engine::multiplayer::NetChannels,
+        kind: &robin_engine::player_command::ModalKind,
+    ) -> super::super::ModalNet<'a> {
+        if net.open_modal_instance(kind).is_err() {
+            net.modal_effect_admission()
+                .admit(std::slice::from_ref(kind))
+                .unwrap();
+        }
+        net.present_modal(kind, false).unwrap();
+        super::super::ModalNet::new(net, kind.clone(), false)
+    }
+
+    fn inject_conflicting_decisions(
+        incoming: &std::sync::mpsc::Sender<robin_engine::multiplayer::NetEvent>,
+        modal: &super::super::ModalNet<'_>,
+        kind: &robin_engine::player_command::ModalKind,
+    ) {
+        for result in [DialogResult::Completed, DialogResult::Aborted] {
+            incoming
+                .send(robin_engine::multiplayer::NetEvent::ModalDecision(
+                    robin_engine::multiplayer::ModalDecision {
+                        instance: modal.instance(),
+                        kind: kind.clone(),
+                        result,
+                        decision_frame: 0,
+                    },
+                ))
+                .unwrap();
+        }
+    }
+
+    fn assert_queued_fatal_reaches_drain(net: &robin_engine::multiplayer::NetChannels) {
+        use robin_engine::multiplayer::NetEvent;
+        match net.try_recv_event() {
+            Ok(NetEvent::Fatal(fatal)) => assert!(
+                fatal.to_string().contains("modal session control failed"),
+                "unexpected fatal: {fatal}"
+            ),
+            other => panic!("expected queued fatal for the drain, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dialogue_outer_poll_exits_on_queued_fatal_mid_block() {
+        use robin_engine::multiplayer::NetChannels;
+        use robin_engine::player_command::ModalKind;
+
+        let (net, incoming, _outgoing, _cursor, _snapshot) = NetChannels::new();
+        net.install_session_id(robin_engine::multiplayer::MultiplayerSessionId([4; 32]))
+            .unwrap();
+        let kind = ModalKind::Dialog { dialog_id: 3 };
+        let modal = bind_client_dialogue(&net, &kind);
+        assert!(
+            !modal.has_queued_fatal(),
+            "no fatal is queued before the service error"
+        );
+        inject_conflicting_decisions(&incoming, &modal, &kind);
+
+        // The top of `show_dialogue`'s `'outer` loop: remote-dismissal
+        // poll, then the queued-fatal check. The first poll runs the
+        // service, which fails on the conflicting decisions and queues
+        // the fatal; the check must exit the block on that same pass.
+        let mut exited_on_fatal = false;
+        for _ in 0..8 {
+            if modal.poll_remote_dismissal().is_some() {
+                break;
+            }
+            if modal.has_queued_fatal() {
+                exited_on_fatal = true;
+                break;
+            }
+        }
+        assert!(
+            exited_on_fatal,
+            "dialogue outer loop must exit on a queued fatal within bounded iterations"
+        );
+        assert_queued_fatal_reaches_drain(&net);
+    }
+
+    #[test]
+    fn dialogue_tail_poll_exits_on_queued_fatal_mid_block() {
+        use robin_engine::multiplayer::NetChannels;
+        use robin_engine::player_command::ModalKind;
+
+        let (net, incoming, _outgoing, _cursor, _snapshot) = NetChannels::new();
+        net.install_session_id(robin_engine::multiplayer::MultiplayerSessionId([4; 32]))
+            .unwrap();
+        let kind = ModalKind::Dialog { dialog_id: 3 };
+        let modal = bind_client_dialogue(&net, &kind);
+        let mut gate = super::super::modal_net::ModalDismissalGate::default();
+        // Client outcome retained, awaiting the host decision — the
+        // state the tail loop polls in.
+        assert_eq!(
+            gate.request(DialogResult::Completed, Some(&modal)),
+            None,
+            "client proposal awaits authority"
+        );
+        inject_conflicting_decisions(&incoming, &modal, &kind);
+
+        let started = std::time::Instant::now();
+        let result = pollster::block_on(super::await_dialogue_dismissal(
+            &mut gate,
+            &modal,
+            DialogResult::Completed,
+        ));
+        assert_eq!(
+            result,
+            DialogResult::Completed,
+            "tail loop returns the retained local outcome on a queued fatal"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "tail loop must exit promptly on a queued fatal"
+        );
+        assert_queued_fatal_reaches_drain(&net);
     }
 }
