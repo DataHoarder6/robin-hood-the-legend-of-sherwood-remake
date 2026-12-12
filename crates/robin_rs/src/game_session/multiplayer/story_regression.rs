@@ -741,6 +741,7 @@ impl Link {
                 NetOutbound::InitialSnapshot {
                     frame,
                     engine_bytes,
+                    assets_digest,
                 } => {
                     self.schedule(
                         true,
@@ -748,6 +749,7 @@ impl Link {
                         NetEvent::InitialSnapshot {
                             frame,
                             engine_bytes,
+                            assets_digest,
                         },
                     );
                 }
@@ -2012,6 +2014,7 @@ fn soak_pair() -> (
         .send(NetEvent::InitialSnapshot {
             frame: SOAK_START_FRAME,
             engine_bytes: host.manager.engine.encode_native_snapshot(),
+            assets_digest: client.assets.assets_digest(None),
         })
         .unwrap();
     for _ in 0..20 {
@@ -2183,6 +2186,7 @@ fn soak_reconnect(
         .send(NetEvent::InitialSnapshot {
             frame,
             engine_bytes: host.manager.engine.encode_native_snapshot(),
+            assets_digest: client.assets.assets_digest(None),
         })
         .unwrap();
     let _ = client.drain_soak().expect("snapshot adoption must succeed");

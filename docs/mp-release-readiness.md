@@ -691,3 +691,19 @@ build/release/CI audit; tick hotspot code audit.
   source all targets). NO version constants touched by design: NET 79 +
   REPLAY 83 bump lands at integration with A2 in ONE commit; integration
   branch intentionally not pushed between B2 and that bump.
+- **A2 assets-wire integrated locally, push held with B2**
+  (`bad0db627`→`dd72506e0` + coordinator soak-harness fix;
+  coordinator-verified multiplayer 270 + soak 4 green):
+  `assets_digest` rides `InitialSnapshot` (NetMsg/NetOutbound/NetEvent —
+  the exact wire audit for the bump), sealed once at bootstrap
+  (`MissionBootstrap::into_runtime`, sole production constructor; flow
+  post-init seal is cached no-op), slot sibling on NetChannels, server
+  opening stamps it (refuses opening if snapshot present but unsealed),
+  client gate in `on_initial_snapshot` BEFORE frame-0 skip and mid-mission
+  adopt, local digest parameterized by the decoded snapshot's tape package
+  SHA. Mismatch → `AssetsDigestMismatch` fatal with short-hex player text
+  (no reconnect loop). AssetsReject wire path deliberately skipped
+  (refusal tears down transport; seat releases via existing plumbing).
+  CampaignExit carries no digest by design (next mission re-gates).
+  Coordinator fix: Tier-0 soak harness patterns/initializers now forward
+  and supply the digest (synthetic peers digest their local assets).
