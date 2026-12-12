@@ -107,6 +107,10 @@ if grep -q 'ROBIN_E2E_ONLY_CASE' "$script"; then
     verdict=${FAKE_CASE_VERDICT:-observed}
     printf '{"suite":"multiplayer-e2e","verdict":"%s","verdicts":{"%s":"%s"},"selected":["%s"]}\n' \
         "$verdict" "$row" "$verdict" "$row" >"$ev/summary.json"
+    if [[ -n ${FAKE_CASE_FAIL:-} ]]; then
+        printf 'fixture case suite failure\n' >&2
+        exit 1
+    fi
     exit 0
 fi
 if grep -q -- '--record' "$script"; then
@@ -234,6 +238,7 @@ RC
 cat >"$repo/scripts/release-gate.sh" <<'GATE'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GATE_CALLS"
+printf 'EVIDENCE=%s\n' "${ROBIN_E2E_EVIDENCE:-}" >>"$GATE_CALLS"
 [[ -n ${FAKE_GATE_FAIL:-} ]] && exit 1
 cat >"$FAKE_SUMMARY_FILE" <<'JSON'
 {"suite":"multiplayer-e2e","layer":"process","verdict":"observed",
@@ -300,7 +305,7 @@ expect_contains() {
 fixture() {
     : >"$SSH_CALLS"; : >"$GH_CALLS"; : >"$RC_CALLS"; : >"$PARITY_CALLS"
     : >"$GATE_CALLS"; : >"$NOTES_CALLS"
-    unset FAKE_BUILD_FAIL FAKE_GATE_FAIL FAKE_PARITY_FAIL FAKE_WIN_SHA FAKE_CORPUS_VERSION FAKE_CASE_VERDICT
+    unset FAKE_BUILD_FAIL FAKE_GATE_FAIL FAKE_PARITY_FAIL FAKE_WIN_SHA FAKE_CORPUS_VERSION FAKE_CASE_VERDICT FAKE_CASE_FAIL ROBIN_E2E_EVIDENCE
     printf '12345\n' >"$GH_RUN_SEQ_FILE"
     rm -rf -- "$repo"
     cp -a -- "$work/template" "$repo"
@@ -505,6 +510,94 @@ unset FAKE_CASE_VERDICT
 expect_status 1 'a non-observed case verdict is refused'
 expect_contains 'the case verdict is printed' 'VERDICT hang'
 expect_contains 'the case and verdict are named' 'case=H01'
+
+# 9. LT4: the case evidence path must be expanded against the build host's
+#    $HOME, never left as a quoted "~/..." the remote runner resolves
+#    CWD-relative inside the synced e2e checkout (where a concurrent
+#    `--sync e2e` rsync --delete destroyed the live case dir, twice).
+fixture 80
+run_evidence --case H23 "$head" 0.5.0
+expect_status 0 'lt4: case lane succeeds with default evidence'
+if grep -qE "ROBIN_E2E_EVIDENCE=\"~/|ROBIN_E2E_EVIDENCE="~/ "$SSH_CALLS"; then
+    fail 'lt4: case evidence left as an unexpanded ~/ relative path'
+else
+    pass 'lt4: case evidence is not a bare ~/ path'
+fi
+if grep -qF "ROBIN_E2E_EVIDENCE=\"$HOME/e2e-gate/case-H23-$candidate_short\"" "$SSH_CALLS"; then
+    pass 'lt4: case evidence expands against the build host home'
+else
+    fail "lt4: case evidence not expanded to host home: $(grep ROBIN_E2E_EVIDENCE "$SSH_CALLS" | head -1)"
+fi
+case_summary_path=$(printf '%s\n' "$output" | sed -n 's/^ROBIN_RELEASE_SUMMARY=//p' | head -1)
+if [ -n "$case_summary_path" ] && [ -f "$case_summary_path" ] && jq -e '.verdicts.H23 == "observed"' "$case_summary_path" >/dev/null 2>&1; then
+    pass 'lt4: case summary is copied to the caller host and survives exit'
+else
+    fail "lt4: case summary custody lost (path: ${case_summary_path:-missing})"
+fi
+
+# 10. LT4: evidence under a synced copy root is refused outright — no
+#     expansion makes it safe there.
+fixture 80
+ROBIN_E2E_EVIDENCE='~/build/robin/e2e/case-H23' run_evidence --case H23 "$head" 0.5.0
+expect_status 1 'lt4: evidence inside the sync root is refused'
+expect_contains 'lt4: the sync-root refusal is named' 'evidence-inside-sync-root'
+
+# 11. LT4: a failed case still fetches its summary to the caller host, so a
+#     pruned remote dir cannot take the only copy with it.
+fixture 80
+export FAKE_CASE_FAIL=1
+run_evidence --case H23 "$head" 0.5.0
+unset FAKE_CASE_FAIL
+expect_status 1 'lt4: a failed case is refused'
+expect_contains 'lt4: the case refusal is named' 'case-refused:H23'
+failed_summary=$XDG_STATE_HOME/robin-release-evidence/run-$candidate_short/summary.json
+if [ -f "$failed_summary" ] && jq -e '.verdicts.H23 == "observed"' "$failed_summary" >/dev/null 2>&1; then
+    pass 'lt4: failed case summary survives on the caller host'
+else
+    fail 'lt4: failed case summary was not fetched before refusal'
+fi
+
+# 12. LT4: the full run hands release-gate the expanded absolute evidence
+#     path, not a quoted ~/ the gate would resolve inside its checkout.
+fixture 78
+run_evidence "$head" 0.5.0
+expect_status 0 'lt4: full run succeeds'
+if grep -qF "EVIDENCE=$HOME/e2e-gate/release-$candidate_short" "$GATE_CALLS"; then
+    pass 'lt4: full-run evidence expands against the build host home'
+else
+    fail "lt4: full-run evidence not expanded: $(grep '^EVIDENCE=' "$GATE_CALLS")"
+fi
+
+# 13. LT4: stale keep-worktree registrations from a killed run (plain junk
+#     dirs, the shape a restart mid-cleanup leaves behind) must not kill the
+#     next run: registration clears them and proceeds.
+fixture 80
+mkdir -p "$repo/.worktrees/gate-shared" "$repo/.worktrees/e2e"
+printf 'stale\n' >"$repo/.worktrees/gate-shared/junk.txt"
+printf 'stale\n' >"$repo/.worktrees/e2e/junk.txt"
+run_evidence --case H23 "$head" 0.5.0
+expect_status 0 'lt4: stale keep-worktree dirs do not block the run'
+if [ ! -e "$repo/.worktrees/gate-shared" ] && [ ! -e "$repo/.worktrees/e2e" ]; then
+    pass 'lt4: keep worktrees are cleaned up at exit'
+else
+    fail 'lt4: keep worktrees left behind after exit'
+fi
+
+# 14. LT4: a keep worktree still registered (previous run died before its
+#     EXIT trap) is reused and removed by this run's trap, not re-added over.
+fixture 80
+git worktree add --detach --quiet "$repo/.worktrees/e2e" "$head"
+if git worktree list --porcelain | grep -qF "worktree $repo/.worktrees/e2e"; then
+    run_evidence --case H23 "$head" 0.5.0
+    expect_status 0 'lt4: registered stale keep-worktree is reused, run proceeds'
+    if [ ! -e "$repo/.worktrees/e2e" ]; then
+        pass 'lt4: reused keep worktree removed at exit'
+    else
+        fail 'lt4: reused keep worktree left behind after exit'
+    fi
+else
+    fail 'lt4: fixture could not pre-register the e2e keep worktree'
+fi
 
 printf '\n%s checks passed, %s failed\n' "$pass_count" "$failures"
 (( failures == 0 ))

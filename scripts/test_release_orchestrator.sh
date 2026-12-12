@@ -97,5 +97,32 @@ grep -q 'release-orchestrator.sh' "$source_root/scripts/autonomy-driver.sh" \
     && pass 'driver-calls-orchestrator-before-RELEASED' \
     || bad 'driver-calls-orchestrator-before-RELEASED'
 
+# LT4: the default poll budget must cover real packaging time (measured
+# 17-34 min in the v0.9.0 attempts), not the old 6 polls x 5s = 30s window
+# that guaranteed a false native-assets-missing on a healthy release.
+# ROBIN_RELEASE_POLL keeps its semantics: retries after the first check.
+exec 4>&1
+poll_default=$(sed -n 's/^polls=${ROBIN_RELEASE_POLL:-\([0-9]*\)}.*/\1/p' "$orchestrator")
+poll_secs_default=$(sed -n 's/^poll_secs=${ROBIN_RELEASE_POLL_SECS:-\([0-9]*\)}.*/\1/p' "$orchestrator")
+if [ -n "$poll_default" ] && [ -n "$poll_secs_default" ] \
+    && (( poll_default * poll_secs_default >= 2700 )); then
+    pass "default-poll-budget-covers-packaging (${poll_default} x ${poll_secs_default}s)"
+else
+    bad "default poll budget too small: polls=${poll_default:-none} secs=${poll_secs_default:-none}"
+fi
+
+# A small ROBIN_RELEASE_POLL (the test seam) still bounds the wait, and each
+# wait prints how many attempts remain so a long wait is visible.
+reset
+out=$(RELEASE_JSON='{"tag_name":"v0.6.0","assets":[]}' ROBIN_RELEASE_POLL=2 ROBIN_RELEASE_POLL_SECS=0 \
+    bash "$orchestrator" "$TAG" 2>&1) || true
+curl_calls=$(grep -c '^curl ' "$CALL_LOG" || true)
+if [ "$curl_calls" -eq 3 ] && printf '%s' "$out" | grep -q 'attempt' && [ ! -f "$ROBIN_RELEASE_STATE" ]; then
+    pass 'small-poll-override-bounds-waits-and-prints-attempts'
+else
+    bad "small poll override misbehaved: curls=$curl_calls out=$out"
+fi
+exec 4>&-
+
 [[ "$fail" -eq 0 ]] || exit 1
 printf 'release-orchestrator: OK\n'
