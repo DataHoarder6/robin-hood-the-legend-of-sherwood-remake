@@ -165,6 +165,7 @@ fi
 # built. remote-check pushes this checkout to the build host, and that push would
 # enter the pre-push hook again; the copy is a build cache, not an integration.
 printf 'push-gate: %s\n' "${suites[*]}" >&2
+gate_started=$(date +%s%N)
 # Gate copies are keyed by the tree being proved, so two pushes of one tree
 # share a build instead of paying for it twice.
 export ROBIN_GATE_TREE=$(git rev-parse "${head}^{tree}")
@@ -175,3 +176,5 @@ SKIP_PUSH_GATE=1 bash scripts/remote-check.sh --suites "${suites[@]}" || {
     printf 'push-gate: fix it, or push with SKIP_PUSH_GATE=1 and say why.\n' >&2
     exit 1
 }
+gate_total_s=$(( ($(date +%s%N) - gate_started) / 1000000000 ))
+printf 'push-gate: total %ss (suites: %s)\n' "$gate_total_s" "${suites[*]}" >&2

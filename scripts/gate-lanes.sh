@@ -37,6 +37,8 @@ logs=$(mktemp -d "${TMPDIR:-/tmp}/robin-lanes.XXXXXX")
 trap 'rm -rf -- "$logs"' EXIT
 started=()
 pids=()
+gate_started=$(date +%s%N)
+lane_started=()
 for lane in "${lanes[@]}"; do
     suites=${lane_suites[$lane]:-}
     [ -n "$suites" ] || continue
@@ -54,6 +56,7 @@ for lane in "${lanes[@]}"; do
     priority=10
     [ "$lane" = test ] && priority=0
     # shellcheck disable=SC2086 # suites are validated names, one word each
+    lane_started+=("$(date +%s%N)")
     (cd "$dir" && nice -n "$priority" bash scripts/run-suites.sh $suites) >"$logs/$lane.log" 2>&1 &
     started+=("$lane")
     pids+=("$!")
@@ -69,9 +72,12 @@ for index in "${!started[@]}"; do
         result=FAILED
         failed+=("$lane")
     fi
-    printf '=== lane %s %s\n' "$lane" "$result"
+    elapsed_s=$(( ($(date +%s%N) - lane_started[index]) / 1000000000 ))
+    printf '=== lane %s %s in %ss\n' "$lane" "$result" "$elapsed_s"
     cat -- "$logs/$lane.log"
 done
+gate_total_s=$(( ($(date +%s%N) - gate_started) / 1000000000 ))
+printf 'gate-lanes: total %ss\n' "$gate_total_s" >&2
 if (( ${#failed[@]} > 0 )); then
     printf 'gate-lanes: failed lanes: %s\n' "${failed[*]}" >&2
     exit 1

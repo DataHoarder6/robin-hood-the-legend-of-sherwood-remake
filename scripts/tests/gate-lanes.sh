@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Fixture tests for scripts/gate-lanes.sh: a synthetic gate copy with a stub
 # run-suites.sh. No cargo, no build host. Proves suites are grouped by lane,
-# lanes run concurrently in worktrees at the gated commit, and a failed lane
-# fails the gate.
+# lanes run concurrently in worktrees at the gated commit, a failed lane
+# fails the gate, and every lane result and the gate total carry elapsed
+# seconds (report-only timing, plan 2026-11-27 step 6).
 set -euo pipefail
 source_root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/robin-gate-lanes.XXXXXX")
@@ -35,6 +36,15 @@ fail() { printf 'FAIL %s\n' "$1"; failures=$((failures + 1)); }
 status=0
 output=$(cd "$copy" && bash scripts/gate-lanes.sh format lint test wasm-changed docs 2>&1) || status=$?
 [ "$status" -eq 0 ] && pass 'three concurrent lanes pass' || fail "exit $status: $output"
+# Report-only timing (plan step 6): every lane result carries its elapsed
+# seconds and the gate prints one total. Shape only; the value is wall time.
+timing_ok=1
+for lane in main test wasm; do
+    [[ $output =~ ===\ lane\ $lane\ passed\ in\ [0-9]+s ]] || timing_ok=0
+done
+[[ $output =~ gate-lanes:\ total\ [0-9]+s ]] || timing_ok=0
+[ "$timing_ok" -eq 1 ] && pass 'each lane result and the gate total carry elapsed seconds' ||
+    fail "timing lines: $output"
 sorted=$(sort "$LANES_LOG")
 expected=$(printf '%s\n' "gate-shared $commit format lint docs" "gate-shared-test $commit test" \
     "gate-shared-wasm $commit wasm-changed" | sort)
@@ -49,6 +59,11 @@ status=0
 output=$(cd "$copy" && FAIL_TEST=1 bash scripts/gate-lanes.sh test lint 2>&1) || status=$?
 [ "$status" -eq 1 ] && [[ $output == *'failed lanes: test'* ]] && pass 'a failed lane fails the gate and is named' ||
     fail "exit $status: $output"
+# Timing is report-only: the lines print on the failure path too, and the
+# exit status above is what makes the gate fail, never the timing.
+[[ $output =~ ===\ lane\ test\ FAILED\ in\ [0-9]+s ]] &&
+    [[ $output =~ gate-lanes:\ total\ [0-9]+s ]] &&
+    pass 'timing lines print on a failed gate' || fail "failure timing lines: $output"
 grep -q "gate-shared-test $commit test" "$LANES_LOG" && pass 'an existing lane worktree moves to the new commit' ||
     fail "test lane commit: $(cat "$LANES_LOG")"
 
