@@ -61,7 +61,10 @@
 //! RNG outcomes, so new seeds need no expectation tuning.
 
 use super::super::super::server_protocol::bounded_input_target_frame;
-use super::super::{connect_client_with_key, start_server_inner, start_server_with_key};
+use super::super::{
+    await_peer_close_before_close, connect_client_with_key, start_server_inner,
+    start_server_with_key,
+};
 use crate::multiplayer::{
     ClientHandle, MultiplayerCampaignSession, ServerChannels, ServerConfig, ServerHandle,
 };
@@ -1758,9 +1761,7 @@ fn soak_tier1_late_input_beyond_horizon_reconnects_from_snapshot() {
         assert!(disconnected < reconnected && reconnected < snapshot && snapshot < begin);
         // The seat is the same authenticated seat, reclaimed — never a
         // silent continuation on the stale prediction future. The issued
-        // reason *text* is deliberately not asserted here: on the real
-        // wire it is currently lost (see the ignored repro below), while
-        // the recovery this test covers completes either way.
+        // reason *text* is asserted by the reason-delivery test below.
     }
     assert_no_fatal(&session.peers[0].log, seed, "host");
     assert_no_fatal(&session.peers[1].log, seed, "client");
@@ -1788,21 +1789,18 @@ fn soak_tier1_late_input_beyond_horizon_reconnects_from_snapshot() {
     session.shutdown();
 }
 
-/// Minimal repro (observed deterministically, twice, at seed 4242):
-/// `drop_peer_for_snapshot` queues `ReconnectRequired { reason }` intending
-/// the peer to learn *why* it must reconnect, but the server then closes
-/// the connection as soon as the writer queue drains
-/// (`handle_incoming_peer`: `conn.close(CLOSE_GRACEFUL, "session over")`
-/// immediately after `drive_server_peer_io` returns). On the real wire the
-/// close wins the race: the client session ends with a generic
+/// Reason delivery (seed 4242): `drop_peer_for_snapshot` queues
+/// `ReconnectRequired { reason }` intending the peer to learn *why* it must
+/// reconnect. Writing the frame only buffers it in the server's QUIC stack,
+/// so closing the connection as soon as the writer queue drains loses the
+/// race on the real wire: the client session ended with a generic
 /// "read frame header: connection lost" drop note instead of the issued
-/// rollback-horizon reason. Recovery is unaffected — the close itself
-/// drives the same snapshot rejoin the green test above asserts — so this
-/// pins only the lost diagnostic/terminal frame, not a desync. A fix
-/// belongs to production drain-before-close handling (compare the commit
-/// frame drain), which is out of scope for this test-only task.
+/// rollback-horizon reason (repro observed deterministically before the
+/// drain-before-close fix in `handle_incoming_peer`). Recovery was always
+/// unaffected — the close itself drives the same snapshot rejoin the green
+/// test above asserts — so this pins the diagnostic/terminal frame, not a
+/// desync.
 #[test]
-#[ignore = "tier1 repro seed 4242: ReconnectRequired reason lost before conn.close; client sees generic connection-lost note, snapshot recovery still completes"]
 fn soak_tier1_repro_reconnect_required_reason_lost_before_close() {
     let (mut session, client_marker, reason) = run_tier1_late_input_scenario();
     let notes: Vec<String> = session.peers[1]
@@ -1820,6 +1818,36 @@ fn soak_tier1_repro_reconnect_required_reason_lost_before_close() {
         reason_delivered,
         "expected the issued reconnect reason {reason:?} in client notes, got {notes:?}"
     );
+}
+
+/// The drain boundary behind the repro above, pinned without a wire peer:
+/// a peer that closes promptly releases the wait immediately, and a peer
+/// that never closes (never consumed the terminal frame) is released by
+/// the deadline so `handle_incoming_peer` still closes it — the same
+/// semantics as `commit_drain_deadline_releases_a_peer_that_never_writes`.
+#[tokio::test]
+async fn soak_tier1_terminal_frame_drain_deadline_releases_a_peer_that_never_closes() {
+    let released = tokio::time::timeout(
+        Duration::from_secs(1),
+        await_peer_close_before_close(std::future::pending(), Duration::from_millis(10)),
+    )
+    .await
+    .expect("bounded drain released at its deadline, not indefinitely");
+    assert!(
+        !released,
+        "a peer that never closes reports the deadline path"
+    );
+
+    let released = tokio::time::timeout(
+        Duration::from_secs(1),
+        await_peer_close_before_close(
+            std::future::ready(iroh::endpoint::ConnectionError::LocallyClosed),
+            Duration::from_secs(30),
+        ),
+    )
+    .await
+    .expect("a peer close releases the drain immediately");
+    assert!(released, "a peer close reports the drained path");
 }
 
 // ─── Host shutdown + relaunch with the same key ───────────────────
