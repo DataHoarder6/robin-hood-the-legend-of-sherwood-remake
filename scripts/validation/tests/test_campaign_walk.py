@@ -2579,8 +2579,10 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         # collection was skipped and no press reached the rail while
         # `/host-debug` kept publishing the frozen mask. The driver
         # must close the overlay the player's way (Escape → Quit with
-        # the commit standing) and re-press boundedly; a press that
-        # opens the dialog is never repeated.
+        # the commit standing; the overlay can open in walkable-hall
+        # mode, where the first Escape only leaves the hall, so two
+        # are sent) and re-press boundedly; a press that opens the
+        # dialog is never repeated.
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
         host = types.SimpleNamespace(seat=0, name="host", display=":99")
         run.events = types.SimpleNamespace(event=mock.Mock())
@@ -2616,7 +2618,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                                   keys.append(name)):
             run.start_mission_from_hq(host, 36)
         self.assertEqual(clicks, [(999, 125), (999, 125)])
-        self.assertEqual(keys, ["Escape", "Return"])
+        self.assertEqual(keys, ["Escape", "Escape", "Return"])
         names = [call.args[0] for call in run.events.event.call_args_list]
         self.assertIn("hq_start_mission_reclicked", names)
         self.assertIn("hq_campaign_map_escape", names)

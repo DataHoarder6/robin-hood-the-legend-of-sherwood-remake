@@ -3244,11 +3244,17 @@ class ScenarioRun:
                     # commit bypassed the map UI, so nothing closed it.
                     # Close it the player's way: Escape finishes the
                     # overlay with Quit, which returns to Sherwood with
-                    # the commit standing. Bounded by the same deadline;
-                    # without an enabled surface it never fires.
+                    # the commit standing. The overlay may open in
+                    # walkable-hall mode, where the first Escape only
+                    # leaves the hall (consumed, overlay stays up) and
+                    # the second finishes it — send two, one per shape;
+                    # once the overlay is closed the presses are inert
+                    # in Sherwood. Bounded by the same deadline; without
+                    # an enabled surface this never fires.
                     self.events.event("hq_start_mission_reclicked", peer=host.name,
                                       mission_idx=index, attempt=clicks,
                                       surface=surface)
+                    input_worker.client_key(host.display, "Escape", self.run)
                     input_worker.client_key(host.display, "Escape", self.run)
                     self.events.event("hq_campaign_map_escape", peer=host.name,
                                       mission_idx=index, attempt=clicks)
