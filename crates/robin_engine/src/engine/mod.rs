@@ -2800,6 +2800,89 @@ mod campaign_lifecycle_tests {
     }
 
     #[test]
+    fn winning_a_rescue_mission_on_the_won_path_recruits_its_named_character() {
+        // Shipped profile.cpf character order (indices 0..=9):
+        // 0 RobinHood "Robin des bois", 1 RobinTown "Robin des bois",
+        // 2 LittleJohn "Petit Jean", 3 Friar Tuck "Frere Tuck",
+        // 4 Stuteley "Stutely", 5 WillScarlet "Will Ecarlate",
+        // 6 LadyMarian "Lady Marianne", 7/8/9 peasants "Paysan A/B/C".
+        // H39 mission 27 (obligatory H09 "Free Robin") requires profile
+        // 6; its only recruitment path is the S05 win-rescue table.
+        // Drive the replicated quit path (`apply_quit_mission_updates`,
+        // LevelSucceeded), the entry every seat runs — not the rescue
+        // helper directly: a helper-only test passed even when the won
+        // path never called it (the H39 strand), and a domain-only test
+        // passed because peasant recruitment drew the same seat.
+        let sim_context = crate::sim_rng::test_context();
+        let sim = &sim_context;
+        let cast = [
+            ("Robin des bois", true),
+            ("Robin des bois", true),
+            ("Petit Jean", true),
+            ("Frere Tuck", true),
+            ("Stutely", true),
+            ("Will Ecarlate", true),
+            ("Lady Marianne", true),
+            ("Paysan A", false),
+            ("Paysan B", false),
+            ("Paysan C", false),
+        ];
+        let mut profiles = ProfileManager::default();
+        for (idx, (name, vip)) in cast.iter().enumerate() {
+            profiles.characters.push(crate::profiles::CharacterProfile {
+                index: idx as u32,
+                profile_name: (*name).to_string(),
+                vip: *vip,
+                ..Default::default()
+            });
+        }
+        profiles.missions.push(MissionProfile {
+            mission_filename: "S05_Yrk_EC".into(),
+            mission_type: MissionType::Historical,
+            min_new_team_members: 0,
+            max_new_team_members: 0,
+            ..MissionProfile::default()
+        });
+        let mut mission = Mission::new();
+        mission.profile_idx = Some(0);
+        let mut campaign = marked_campaign();
+        campaign.missions.push(mission);
+        campaign.current_mission_idx = Some(0);
+        assert!(
+            !campaign.is_in_gang(crate::profiles::CharacterProfileIdx(6)),
+            "Lady Marianne starts outside the gang"
+        );
+        let assets = LevelAssets {
+            profile_manager: Arc::new(profiles),
+            ..LevelAssets::default()
+        };
+        let mut engine = EngineInner::new_with_campaign(campaign);
+
+        engine.apply_quit_mission_updates(
+            TickCtx::new(sim, &assets),
+            GameCode::LevelSucceeded,
+            DifficultyLevel::Medium,
+            None,
+            Some(1),
+        );
+
+        let campaign = engine.campaign();
+        assert!(
+            campaign.is_in_gang(crate::profiles::CharacterProfileIdx(6)),
+            "the won path recruits Lady Marianne (profile 6) from S05"
+        );
+        let gang_count = campaign
+            .gang_indices
+            .iter()
+            .filter(|&&char_idx| {
+                campaign.characters[char_idx].character_profile_idx
+                    == Some(crate::profiles::CharacterProfileIdx(6))
+            })
+            .count();
+        assert_eq!(gang_count, 1, "exactly one Lady Marianne in the gang");
+    }
+
+    #[test]
     fn only_successful_quit_freezes_achievement_results() {
         let sim = crate::sim_rng::test_context();
         let (campaign, assets) = active_historical_mission();
