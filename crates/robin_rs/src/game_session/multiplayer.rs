@@ -1813,11 +1813,37 @@ pub(super) fn drain_mission_network(
         && let Some((clock_frame, ms_until_next_frame)) = drain.latest_host_clock_sample
     {
         let local_frame = timeline.frame_number();
-        timeline.multiplayer_mut().accept_host_frame_schedule(
+        let outcome = timeline.multiplayer_mut().accept_host_frame_schedule(
             clock_frame,
             ms_until_next_frame,
             local_frame,
         );
+        if outcome.requests_snapshot_resync()
+            && !host.transport.reconnecting()
+            && timeline.multiplayer().admission() == super::runtime::MultiplayerAdmission::Running
+        {
+            // The host has stayed beyond this peer's prediction window for
+            // consecutive samples: every sample is dropped at the timing
+            // choke point and this peer sits at `prediction_limit_reached`
+            // forever (a free-running headless host gets there at once and
+            // never comes back into the window). Drop the prediction future
+            // and re-anchor from the host's authoritative snapshot through
+            // the same reconnect path a desync or a below-horizon late input
+            // uses. The guards above make this exactly-once per recovery:
+            // the reconnect immediately leaves `Running` and latches
+            // `reconnecting()`, and adoption clears the timing latch. If
+            // the host is still racing afterwards, the next window of
+            // repeated rejections re-anchors again — progress by snapshot
+            // jumps instead of a permanent freeze.
+            reconnect_desynced_client(
+                host,
+                timeline,
+                format!(
+                    "host clock frame {clock_frame} stayed beyond the prediction window \
+                     at local frame {local_frame}; requesting authoritative snapshot resync"
+                ),
+            )?;
+        }
     }
 
     // A prepared transition belongs to one transport generation and one payload
@@ -3039,6 +3065,204 @@ mod tests {
             MultiplayerAdmission::Running
         );
         assert_eq!(timeline.frame_number(), 50);
+    }
+
+    /// The headless-host deadlock at the mission drain: a running peer
+    /// pinned at its prediction limit whose host clock samples all land
+    /// beyond the future window must request the snapshot resync exactly
+    /// once (not per rejected sample), stay suspended while reconnecting,
+    /// and resume from the adopted host snapshot. Isolated far-future
+    /// samples before the streak completes request nothing.
+    #[test]
+    fn repeated_far_future_host_clock_requests_snapshot_resync_once_and_recovers() {
+        use crate::game_session::replay_init::ReplayAndRollback;
+        use crate::game_session::runtime::{
+            FrameContract, MultiplayerAdmission, TimelineFrame, TimelineRuntime,
+        };
+        use robin_engine::multiplayer::StateHashReport;
+
+        let (mut host, mut manager, mut assets, incoming, outgoing) = network_drain_fixture();
+        let mut timeline = TimelineRuntime::new(
+            ReplayAndRollback {
+                recording_control: std::sync::Arc::new(
+                    crate::replay_service::ReplayService::default(),
+                )
+                .recording(),
+                recorder: None,
+                player: None,
+                rollback_checker: None,
+                rewind_buffer: RewindBuffer::new(),
+                start_paused: false,
+            },
+            FrameContract::Graphical,
+            true,
+            false,
+        );
+        let race_ahead = |incoming: &std::sync::mpsc::Sender<NetEvent>, clock_frame: u32| {
+            incoming
+                .send(NetEvent::PeerStateHash(StateHashReport {
+                    frame: clock_frame,
+                    hash: None,
+                    clock_frame: Some(clock_frame),
+                    ms_until_next_frame: Some(0),
+                }))
+                .unwrap();
+        };
+
+        incoming
+            .send(NetEvent::InitialSnapshot {
+                frame: 10,
+                engine_bytes: manager.engine.encode_native_snapshot(),
+                assets_digest: assets.assets_digest(None),
+            })
+            .unwrap();
+        incoming
+            .send(NetEvent::BeginSim {
+                frame: 10,
+                start_epoch_ms: 0,
+            })
+            .unwrap();
+        super::drain_mission_network(
+            &mut timeline,
+            &mut host,
+            &mut manager,
+            &mut assets,
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            timeline.multiplayer().admission(),
+            MultiplayerAdmission::Running
+        );
+        // Discard the adoption's ReadyToSim; assertions below own the channel.
+        while outgoing.try_recv().is_ok() {}
+
+        // The peer is at the prediction limit of its start schedule
+        // (frame 10 + one publication interval). A host racing ahead puts
+        // every sample beyond the window; the first two request nothing…
+        timeline.adopt_frame(TimelineFrame::from_wire(35));
+        for clock_frame in [100, 125] {
+            race_ahead(&incoming, clock_frame);
+            let drain = super::drain_mission_network(
+                &mut timeline,
+                &mut host,
+                &mut manager,
+                &mut assets,
+                false,
+                0,
+            )
+            .unwrap();
+            assert!(drain.pause_simulation, "the frozen peer must not simulate");
+            assert!(
+                outgoing.try_recv().is_err(),
+                "isolated far-future samples must not request a resync"
+            );
+            assert_eq!(
+                timeline.multiplayer().admission(),
+                MultiplayerAdmission::Running
+            );
+        }
+
+        // …and the third consecutive rejection requests the snapshot
+        // reconnect through the existing desync recovery path.
+        race_ahead(&incoming, 150);
+        let drain = super::drain_mission_network(
+            &mut timeline,
+            &mut host,
+            &mut manager,
+            &mut assets,
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(drain.pause_simulation);
+        assert!(matches!(
+            outgoing
+                .try_recv()
+                .expect("resync request after repeated rejections"),
+            NetOutbound::ReconnectForSnapshot {
+                player_id: PlayerId(1),
+                ..
+            }
+        ));
+        assert!(host.transport.reconnecting());
+        assert_eq!(
+            timeline.multiplayer().admission(),
+            MultiplayerAdmission::PeerWaitingForSnapshot
+        );
+
+        // While the reconnect is in flight, further racing samples request
+        // nothing more: no resync spam loop.
+        for clock_frame in [175, 200, 225] {
+            race_ahead(&incoming, clock_frame);
+            super::drain_mission_network(
+                &mut timeline,
+                &mut host,
+                &mut manager,
+                &mut assets,
+                false,
+                0,
+            )
+            .unwrap();
+            assert!(
+                outgoing.try_recv().is_err(),
+                "a reconnect already in flight must not be re-requested"
+            );
+            assert!(host.transport.reconnecting());
+        }
+
+        // The host answers with a snapshot at its current frame; adoption
+        // plus its BeginSim releases the peer exactly there.
+        incoming.send(NetEvent::Disconnected).unwrap();
+        incoming
+            .send(NetEvent::InitialSnapshot {
+                frame: 200,
+                engine_bytes: manager.engine.encode_native_snapshot(),
+                assets_digest: assets.assets_digest(None),
+            })
+            .unwrap();
+        incoming
+            .send(NetEvent::BeginSim {
+                frame: 200,
+                start_epoch_ms: 0,
+            })
+            .unwrap();
+        let drain = super::drain_mission_network(
+            &mut timeline,
+            &mut host,
+            &mut manager,
+            &mut assets,
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(!drain.pause_simulation, "adoption must release the peer");
+        assert!(!host.transport.reconnecting());
+        assert_eq!(timeline.frame_number(), 200);
+        assert_eq!(
+            timeline.multiplayer().admission(),
+            MultiplayerAdmission::Running
+        );
+        while outgoing.try_recv().is_ok() {}
+
+        // Back in window at the adopted frame, an honest host sample is
+        // accepted and requests nothing further.
+        race_ahead(&incoming, 200);
+        super::drain_mission_network(
+            &mut timeline,
+            &mut host,
+            &mut manager,
+            &mut assets,
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(
+            outgoing.try_recv().is_err(),
+            "an in-window sample after adoption must not resync"
+        );
+        assert_eq!(timeline.multiplayer().timing().schedule_frame(), Some(200));
     }
 
     /// A retransmitted `Prepare` on a live connection carries the exact id
