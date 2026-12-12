@@ -141,6 +141,31 @@ summary_preserved=0
 parity_log=${TMPDIR:-/tmp}/robin-release-parity-$short.log
 gate_log=${TMPDIR:-/tmp}/robin-release-gate-$short.log
 
+# Resolve a build-host evidence path to an absolute one and refuse any path
+# inside a synced copy root (remote-check copies under ~/build/robin/<copy>
+# and ~/build/robin-gate/). A quoted "~/..." never expands for the remote
+# runner, which resolved it CWD-relative inside the e2e checkout — and a
+# concurrent `--sync e2e` rsync --delete then destroyed the live case dir
+# (H39 twice, 2026-12-12). Expanded against $HOST_HOME, which the caller
+# fetches from the build host before any evidence use.
+expand_evidence() { # PATH -> absolute path, or die evidence-inside-sync-root
+    local path=$1
+    case $path in
+        '~/'*) path=$HOME_BASIS/${path#\~/} ;;
+        /*) ;;
+        *) die "evidence-bad-path:$path" ;;
+    esac
+    case $path in
+        *[!A-Za-z0-9._/~+-]*) die "evidence-bad-path:$path" ;;
+    esac
+    case $path in
+        "$HOME_BASIS"/build/robin/* | "$HOME_BASIS"/build/robin-gate/* | \
+        ~/build/robin/* | ~/build/robin-gate/*)
+            die "evidence-inside-sync-root:$path" ;;
+    esac
+    printf '%s\n' "$path"
+}
+
 # The hourly prune keeps only build copies whose name matches a live local
 # worktree. Without one, it deletes this script's private copy mid-compile
 # (observed 2026-11-24: "No such file or directory" while building robin_rs).
@@ -188,6 +213,7 @@ remote_dir=$(sync_copy)
 # as real paths on the build host.
 host_home=$(ssh "$host" 'printf "%s" "$HOME"') || die 'host-home-failed'
 [ -n "$host_home" ] || die 'host-home-empty'
+HOME_BASIS=$host_home
 remote_abs=${remote_dir/#\~/$host_home}
 data_abs=${data_dir/#\~/$host_home}
 binary=$remote_abs/target/release/robin
@@ -226,8 +252,7 @@ fi
 if [ -n "$case_id" ]; then
     case_short=${candidate:0:12}
     case_evidence=${ROBIN_E2E_EVIDENCE:-"~/e2e-gate/case-$case_id-$case_short"}
-    case $case_evidence in '~/'* | /*) ;; *) die "evidence-bad-path:$case_evidence" ;; esac
-    case $case_evidence in *[!A-Za-z0-9._/~+-]*) die "evidence-bad-path:$case_evidence" ;; esac
+    case_evidence=$(expand_evidence "$case_evidence")
     case_checkout=${ROBIN_RELEASE_CHECKOUT_DIR:-"~/build/robin/e2e"}
     case $case_checkout in '~/'* | /*) ;; *) die "checkout-bad-path:$case_checkout" ;; esac
     case $case_checkout in *[!A-Za-z0-9._/~+-]*) die "checkout-bad-path:$case_checkout" ;; esac
@@ -235,6 +260,7 @@ if [ -n "$case_id" ]; then
         die 'e2e-checkout-sync-failed'
     fi
     case_log=${TMPDIR:-/tmp}/robin-release-case-$short.log
+    mkdir -p -- "$summary_dir" || die 'summary-dir-create-failed'
     if ! ssh "$host" bash -s >"$case_log" 2>&1 <<EOF
 set -euo pipefail
 case_checkout_dir=${case_checkout/#\~/\$HOME/}
@@ -253,10 +279,15 @@ EOF
     then
         cat -- "$case_log" >&2
         rm -f -- "$case_log"
+        # Fetch whatever summary the failed run left before refusing: the
+        # remote dir may be pruned by a concurrent sync, and this copy on
+        # the caller host is then the only evidence that survives.
+        if ssh "$host" "cat -- $case_evidence/summary.json" >"$summary_file" 2>/dev/null; then
+            summary_preserved=1
+        fi
         die "case-refused:$case_id"
     fi
     rm -f -- "$case_log"
-    mkdir -p -- "$summary_dir" || die 'summary-dir-create-failed'
     ssh "$host" "cat -- $case_evidence/summary.json" >"$summary_file" ||
         die 'summary-fetch-failed'
     case_verdict=$(jq -r --arg case_id "$case_id" '.verdicts[$case_id] // "missing"' "$summary_file" 2>/dev/null) ||
@@ -280,8 +311,7 @@ fi
 # ---- 5. Release gate, summary fetch, generated note and its commit.
 gate_short=${gate_candidate:0:12}
 evidence=${ROBIN_E2E_EVIDENCE:-"~/e2e-gate/release-$gate_short"}
-case $evidence in '~/'* | /*) ;; *) die "evidence-bad-path:$evidence" ;; esac
-case $evidence in *[!A-Za-z0-9._/~+-]*) die "evidence-bad-path:$evidence" ;; esac
+evidence=$(expand_evidence "$evidence")
 # release-gate.sh runs the e2e suite in ~/build/robin/e2e on the build host.
 # Provision that checkout from this exact candidate before invoking it; the
 # gate itself only verifies the binary's sha, it does not create the tree.
