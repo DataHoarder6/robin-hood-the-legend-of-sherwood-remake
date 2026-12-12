@@ -118,6 +118,10 @@
               # Without it the process-layer suites exit 3 on a missing
               # prerequisite instead of skipping.
               pkgs.python3Packages.python-xlib
+              # The `services` suite's verifier sandbox tests shell out to
+              # bwrap (>= 0.11.1 per docs/TESTING.md); without it they fail
+              # with NotFound instead of exercising the sandbox.
+              pkgs.bubblewrap
               pkgs.xvfb
               pkgs.ffmpeg
               # The wasm gate builds the published wasm-release artifact with

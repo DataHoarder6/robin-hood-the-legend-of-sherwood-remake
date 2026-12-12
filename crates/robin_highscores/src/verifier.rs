@@ -575,11 +575,23 @@ mod tests {
         VerificationRejectionV1, VerificationStatusV2,
     };
 
+    fn find_program(name: &str, fallback: &str) -> PathBuf {
+        // NixOS has no /usr/bin/bwrap|prlimit|true; resolve via PATH first
+        // (devshells/CI images both put the tools on PATH), else fallback.
+        std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| PathBuf::from(fallback))
+    }
+
     fn config() -> VerifierLauncherConfig {
         VerifierLauncherConfig {
-            bwrap_program: "/usr/bin/bwrap".into(),
-            prlimit_program: "/usr/bin/prlimit".into(),
-            verifier_program: "/usr/bin/true".into(),
+            bwrap_program: find_program("bwrap", "/usr/bin/bwrap"),
+            prlimit_program: find_program("prlimit", "/usr/bin/prlimit"),
+            verifier_program: find_program("true", "/usr/bin/true"),
             wall_timeout_seconds: 5,
             cpu_limit_seconds: 5,
             address_space_limit_bytes: 256 * 1024 * 1024,
@@ -691,6 +703,16 @@ mod tests {
 
     #[test]
     fn actual_bwrap_mounts_inputs_read_only_result_writable_and_clears_environment() {
+        // The probe hand-mounts /usr and symlinks /lib64 -> usr/lib64, which
+        // needs the FHS dynamic loader inside the sandbox. Hosts without
+        // that layout (e.g. NixOS, where the loader lives in /nix/store)
+        // cannot run it; CI (Ubuntu) still exercises it fully.
+        if !std::path::Path::new("/usr/lib64/ld-linux-x86-64.so.2").exists() {
+            eprintln!(
+                "skipping bwrap sandbox probe: /usr/lib64/ld-linux-x86-64.so.2 unavailable on this host"
+            );
+            return;
+        }
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let paths = paths(root);
@@ -741,7 +763,7 @@ mod tests {
             .into_iter()
             .map(OsString::from),
         );
-        let status = std::process::Command::new("/usr/bin/bwrap")
+        let status = std::process::Command::new(find_program("bwrap", "/usr/bin/bwrap"))
             .args(arguments)
             .env_clear()
             .env("ROBIN_SENTINEL", "must-not-cross")
@@ -769,7 +791,7 @@ mod tests {
     #[test]
     fn wall_timeout_kills_and_reaps_the_fresh_process_group() {
         use std::os::unix::process::CommandExt as _;
-        let mut command = std::process::Command::new("/usr/bin/sleep");
+        let mut command = std::process::Command::new(find_program("sleep", "/usr/bin/sleep"));
         command
             .arg("60")
             .env_clear()
@@ -796,7 +818,7 @@ mod tests {
         // `/usr/bin/false` cannot run inside the empty sandbox root, so bwrap
         // exits non-zero: exactly the infrastructure-failure path.
         let mut launcher = config();
-        launcher.verifier_program = "/usr/bin/false".into();
+        launcher.verifier_program = find_program("false", "/usr/bin/false");
         let replay = tokio::fs::File::open(&replay_path).await.unwrap();
         let error = launcher.run(b"{}", replay, 6, &content).await.unwrap_err();
         assert!(matches!(error, ProcessError::Exit(_)), "{error}");

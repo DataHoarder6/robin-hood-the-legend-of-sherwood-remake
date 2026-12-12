@@ -69,6 +69,12 @@ const REVIEWED_AMBIENT_RNG_USES: &[(&str, usize)] = &[
         "crates/robin_rs/src/game_session/multiplayer/story_regression.rs|fastrand::Rng::with_seed",
         3,
     ),
+    (
+        // Tier-1 soak fault model (test-only module): seeded rolls pick
+        // injected transport faults, never authoritative simulation state.
+        "crates/robin_rs/src/multiplayer/native/server/tests/soak_tier1.rs|fastrand::Rng::with_seed",
+        3,
+    ),
 ];
 
 fn is_test_only(attrs: &[syn::Attribute]) -> bool {

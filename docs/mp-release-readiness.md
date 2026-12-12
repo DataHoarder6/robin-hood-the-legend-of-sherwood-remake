@@ -779,3 +779,20 @@ build/release/CI audit; tick hotspot code audit.
   asymmetry fixed by the same restructure (valid packages no longer
   rejected for a locally-missing runtime). ABI digest moved again by
   design (`540d1989…`→`11760fb5…`, pin updated with comment).
+- **Quality-matrix baseline + coordinator fixes**: matrix worker ran the
+  runnable suites at `c265699a3`: format/core/assets/protocols/parity/
+  client (2768 nextest)/tools/wasm-dev/tooling PASS; engine FAIL (rng
+  inventory drift: Tier-1 soak's seeded RNG unregistered) and services
+  FAIL (bwrap missing on this host) — both fixed by coordinator:
+  inventory entry added (test-only seeded fault RNG, counts asserted),
+  `pkgs.bubblewrap` added to the repo devShell (flake.nix), verifier
+  tests resolve bwrap/prlimit/true/sleep/false via PATH instead of
+  hardcoded /usr/bin (NixOS has no FHS paths; CI Ubuntu unaffected), and
+  the hand-rolled sandbox probe gates on /usr/lib64/ld-linux presence
+  (skips with reason on NixOS, still exercised on Ubuntu CI). Unused
+  `current_epoch_ms` import in game_session/mod.rs removed (would have
+  failed the un-run lint gate). Coordinator-verified: rng_inventory ok,
+  services suite fully green. Still BLOCKED/unrun at baseline: lint,
+  client-release, wasm-release, multiplayer-e2e, fixtures-*, gpu*,
+  browser-audio, editor-browser, native-lifecycle, parity-cross
+  (disk stopped at 11G free mid-run; matrix worker target alone was 46G).
