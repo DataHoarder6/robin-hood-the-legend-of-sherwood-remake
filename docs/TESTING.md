@@ -34,9 +34,10 @@ first 25 frames as warmup (frames 25..2500 are timed, 2475 frames per mission):
 ROBINHOOD_DATA_DIR=/absolute/path/to/full-game CARGO_BUILD_JOBS=6 RUST_MIN_STACK=33554432 cargo test -p robin_rs --release --lib game_session::multiplayer::story_regression::stock_five_player_navigation_tick_cost -- --ignored --exact --nocapture --test-threads=1
 ```
 
-It times only `advance_frame_without_hash` (the engine tick, including command
-admission and the animated `GroupMove` pathfinding those orders trigger);
-state hash, clone, encode and presentation are excluded from the measurement.
+It times `advance_frame_without_hash` (the engine tick, including command
+admission and the animated `GroupMove` pathfinding those orders trigger)
+separately from the dense-checkpoint clone, state hash and encode timed
+around it; presentation is excluded from the measurement.
 There is no per-frame logging inside the timed loop. For each mission it
 prints one machine-readable line `ROBIN_TICK_BENCH_JSON:{...}` with `mission`,
 `players: 5`, `frames_timed`, `warmup_excluded: 25`, nearest-rank
@@ -48,6 +49,33 @@ scheduling delays. Record both distributions and the execution conditions
 (profile, host, data dir) when comparing runs; `--release` is the gate
 profile, `--profile parity` gives the same workload for logic validation
 during iteration.
+
+The same run also measures the dense multiplayer checkpoint pipeline around
+that tick, per mission: the pre-tick `SimSnapshot::new` full-`Engine` clone
+(mirroring `RewindBuffer::begin_frame`), the post-tick `state_hash`, and
+`encode_native_snapshot` of the just-cloned checkpoint, each with wall-clock
+and advancing-thread CPU nearest-rank p50/p95/p99/max. It retains a live
+50-checkpoint window (`RECENT_TIMELINE_HISTORY_FRAMES`) exactly as the dense
+tier does, and reports the encoded length (mean/p50/max) per checkpoint with
+the retained estimate defined as 50 × the mean encoded length — an encoded
+size proxy, not a live-heap measurement (no deep-size utility exists in the
+tree; the recorded `shallow_snapshot_bytes` is inline headers only). Every
+100th frame also times a `CompressedEngineSnapshot::capture` (bitcode + zstd,
+the sparse-tier path) and reports its stored bytes and the corresponding
+50 × mean retained estimate. Encode and compressed capture are
+measurement-only here: production does not encode per frame (only on
+snapshot adoption / sparse capture), so their costs are what those paths
+would pay, not part of the live per-frame total. The tick is timed with the
+hash-free advance variant inside this pipeline, so its distribution now
+includes cache/allocator effects of the surrounding clone/hash/encode; the
+simulated trajectory is unchanged because clone, hash and encode are
+read-only on the engine. The JSON also records entity-table growth
+(occupied count, and max occupied index + 1 as a lower bound on the
+append-only slot count, which the read-only `Engine` facade does not expose
+exactly) and Linux `VmRSS` before the loop, after it with the window
+retained, and after dropping the window. Record wall and CPU distributions
+together with machine load for the run: wall times absorb descheduling
+under a shared host, CPU times do not.
 
 For revision comparisons, set `ROBIN_BENCH_INSTALL_ROOT` to a controlled install
 directory containing `assets/core-datadir` and an empty `mods` directory. Set
