@@ -3232,13 +3232,32 @@ class ScenarioRun:
                 if (isinstance(surface, dict)
                         and surface.get("start_mission_enabled")
                         and time.monotonic() < click_deadline):
+                    # The surface has reported the gate open across whole
+                    # proof windows of presses, yet no confirmation ever
+                    # owns input. That frozen-enabled shape is the
+                    # campaign-map overlay still owning the frame: the
+                    # conversion confirmation reopens the map
+                    # (`campaign_map_active`), input collection is then
+                    # skipped (`mission_ui_owns_input`), and no press
+                    # reaches the rail — while `/host-debug` keeps
+                    # publishing the last mask. The driver's direct
+                    # commit bypassed the map UI, so nothing closed it.
+                    # Close it the player's way: Escape finishes the
+                    # overlay with Quit, which returns to Sherwood with
+                    # the commit standing. Bounded by the same deadline;
+                    # without an enabled surface it never fires.
                     self.events.event("hq_start_mission_reclicked", peer=host.name,
                                       mission_idx=index, attempt=clicks,
                                       surface=surface)
+                    input_worker.client_key(host.display, "Escape", self.run)
+                    self.events.event("hq_campaign_map_escape", peer=host.name,
+                                      mission_idx=index, attempt=clicks)
+                    time.sleep(0.5)
                     continue
                 raise ScenarioDeadline(
                     f"{host.name}: the StartMission click opened no Yes/No "
-                    f"confirmation after {clicks} press(es)")
+                    f"confirmation after {clicks} press(es); last surface "
+                    f"{surface!r}")
             break
         input_worker.client_key(host.display, "Return", self.run)
         self.events.event("hq_start_mission_confirmed", peer=host.name)
