@@ -175,13 +175,35 @@ expand_evidence() { # PATH -> absolute path, or die evidence-inside-sync-root
 # unowned, and the prune deleted it between its sync and the first rows
 # (2026-12-11: 21 rows failed on the missing checkout).
 keep_worktrees=()
+# Registration is idempotent across restarts: a previous run killed before
+# its EXIT trap leaves either a registered worktree or a plain stale dir at
+# the path, and the old `[ ! -d "$keep_path/.git" ]` guard (a worktree's .git
+# is a file, not a dir) let `git worktree add` refuse the stale path, dying
+# in seconds with keep-worktree-failed before any game process started.
+# Consult the worktree list: registered at the candidate -> reuse; anything
+# else at the path -> remove it and re-add.
+keep_worktree_state() { # PATH CANDIDATE -> match|other|nohead|absent
+    git -C "$repository" worktree list --porcelain | awk -v path="$1" -v cand="$2" '
+        $0 == "worktree " path { found = 1; next }
+        found && /^HEAD / { print ($2 == cand) ? "match" : "other"; found = 0; next }
+        found && /^$/ { print "nohead"; found = 0 }
+        END { if (found) print "nohead" }'
+}
 for keep_name in "${prune_keep_names[@]}"; do
     keep_path=$repository/.worktrees/$keep_name
-    if [ ! -d "$keep_path/.git" ]; then
-        git -C "$repository" worktree add --detach --quiet "$keep_path" "$candidate" ||
-            die 'keep-worktree-failed'
+    keep_state=$(keep_worktree_state "$keep_path" "$candidate") ||
+        die 'keep-worktree-list-failed'
+    if [ "$keep_state" = match ]; then
         keep_worktrees+=("$keep_path")
+        continue
     fi
+    if [ -e "$keep_path" ] || [ -n "$keep_state" ]; then
+        git -C "$repository" worktree remove --force "$keep_path" >/dev/null 2>&1 || true
+        rm -rf -- "$keep_path" || die "keep-worktree-failed:$keep_name"
+    fi
+    git -C "$repository" worktree add --detach --quiet "$keep_path" "$candidate" ||
+        die 'keep-worktree-failed'
+    keep_worktrees+=("$keep_path")
 done
 cleanup() {
     # The logs are scratch on every path. The summary is scratch only until
