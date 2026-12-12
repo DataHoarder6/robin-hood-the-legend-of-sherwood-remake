@@ -30,6 +30,10 @@ fn dispatch_test_context() -> (super::ServerContext, Receiver<NetEvent>) {
     let context = super::ServerContext {
         host_left: super::AtomicBool::new(false),
         connections: super::Mutex::new(std::collections::HashMap::new()),
+        admission_semaphore: Arc::new(tokio::sync::Semaphore::new(
+            super::super::admission_permits_for(2),
+        )),
+        admissions_in_flight: Arc::new(super::Mutex::new(HashSet::new())),
         commit_drain: super::Mutex::new(None),
         _campaign_lease: campaign.reserve_server().unwrap(),
         campaign: Arc::clone(campaign.state()),
@@ -2430,4 +2434,511 @@ fn retired_generation_refuses_stale_admission() {
     let error = super::prepare_peer_session(&context, PeerOwner::Native([3; 32]), "stale", false)
         .expect_err("a retired generation admits no new seats");
     assert!(error.to_string().contains("shutting down"));
+}
+
+// ─── Admission caps (pre-seat connection/admission bounds) ─────────
+
+/// Hosted-content fixture mirroring `host_content_preflight_*` in
+/// `multiplayer.rs`: a stalled joiner sits in content admission, before any
+/// seat exists, which is exactly the state an admission cap must bound.
+fn admission_test_hosted_content() -> super::super::HostedModContent {
+    use std::io::{Cursor, Write};
+
+    let mut rhm = Vec::new();
+    rhm.extend_from_slice(b"DUTY");
+    rhm.extend_from_slice(&0u32.to_le_bytes());
+    rhm.extend_from_slice(&2u32.to_le_bytes());
+    rhm.extend_from_slice(b"FOOT");
+    rhm.extend_from_slice(&0u32.to_le_bytes());
+    rhm.extend_from_slice(&4u32.to_le_bytes());
+    rhm.extend_from_slice(&0u32.to_le_bytes());
+    rhm.extend_from_slice(&5u32.to_le_bytes());
+    rhm.extend_from_slice(&7u16.to_le_bytes());
+    rhm.extend_from_slice(b"TestMap");
+    rhm.extend_from_slice(&0u32.to_le_bytes());
+
+    let cursor = Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(cursor);
+    zip.start_file(
+        "Data/Levels/TestMission.rhm",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(&rhm).unwrap();
+    zip.start_file(
+        "Data/Levels/TestMap.rhp",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(b"map-art-audio-text-fixture").unwrap();
+    let mission_archive = zip.finish().unwrap().into_inner();
+    let package = crate::distributed_mod::DistributedModPackage::build(
+        "test-mod".into(),
+        "Test Mod".into(),
+        "Test Author".into(),
+        "1".into(),
+        "https://example.invalid/test".into(),
+        "CC0-1.0".into(),
+        "TestMission".into(),
+        "Data/Levels/TestMission.rhm".into(),
+        "TestMap".into(),
+        false,
+        mission_archive,
+        None,
+    )
+    .expect("build test full mod");
+    let encoded = package.package.encode().expect("encode test full mod");
+    super::super::HostedModContent::from_encoded(encoded).expect("hosted content")
+}
+
+fn admission_test_server(
+    server_in_tx: std::sync::mpsc::Sender<NetEvent>,
+    server_out_rx: Receiver<NetOutbound>,
+) -> super::ServerHandle {
+    start_server_with_key(
+        iroh::SecretKey::generate(),
+        ServerConfig {
+            host_nickname: "host".into(),
+            mission_id: "TestMission".into(),
+            mission_seed: 42,
+            sim_config: robin_engine::engine::SimConfig::default(),
+            speech_timing_locale: None,
+            expected_players: 2,
+            browser_join_enabled: false,
+        },
+        ServerChannels {
+            incoming_tx: server_in_tx,
+            outgoing_rx: server_out_rx,
+            frame_cursor: Arc::new(AtomicU32::new(0)),
+            initial_snapshot: Arc::new(StdMutex::new(None)),
+            initial_snapshot_signal: Default::default(),
+            session_seats: Default::default(),
+        },
+        Some(admission_test_hosted_content()),
+    )
+    .expect("start admission-cap test host")
+}
+
+/// Dial the host from a raw endpoint, open the game stream and send `Hello`.
+/// Returns the live connection halves; the caller decides whether to stall
+/// (never send a content decision) or proceed.
+async fn raw_hello(
+    endpoint: &iroh::Endpoint,
+    addr: &iroh::EndpointAddr,
+    nickname: &str,
+) -> (
+    iroh::endpoint::Connection,
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+) {
+    let conn = tokio::time::timeout(
+        Duration::from_secs(10),
+        endpoint.connect(addr.clone(), crate::multiplayer::identity::GAME_ALPN),
+    )
+    .await
+    .expect("raw connect bounded")
+    .expect("raw connect");
+    let (mut send, recv) = tokio::time::timeout(Duration::from_secs(10), conn.open_bi())
+        .await
+        .expect("open_bi bounded")
+        .expect("open_bi");
+    crate::multiplayer::framing::write_frame(
+        &mut send,
+        &NetMsg::Hello {
+            protocol_version: robin_engine::multiplayer::NET_PROTOCOL_VERSION,
+            nickname: nickname.to_owned(),
+            browser_auth: None,
+        },
+    )
+    .await
+    .expect("write Hello");
+    (conn, send, recv)
+}
+
+async fn read_first_frame(
+    recv: &mut iroh::endpoint::RecvStream,
+    budget: Duration,
+) -> Result<Option<NetMsg>, String> {
+    match tokio::time::timeout(
+        budget,
+        crate::multiplayer::framing::read_frame(
+            recv,
+            crate::multiplayer::InboundFramePolicy::ServerToClient,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(frame)) => Ok(frame),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("timed out waiting for a frame".into()),
+    }
+}
+
+/// `expected_players = 2` caps concurrent pre-seat admissions at 4
+/// (expected seats plus the preflight allowance, minimum 4). Four raw
+/// joiners send `Hello`, receive the content offer and stall before any
+/// content decision; a fifth must be refused promptly instead of joining
+/// the stall, and once a staller disconnects a new joiner is admitted
+/// again — with no seat consumed by any of it.
+#[tokio::test]
+async fn admission_cap_rejects_excess_pre_seat_hellos() {
+    let (server_in_tx, server_in_rx) = channel();
+    let (_server_out_tx, server_out_rx) = channel();
+    let mut server = admission_test_server(server_in_tx, server_out_rx);
+    let addr = crate::multiplayer::identity::parse_connect_addr(&server.connect_string())
+        .expect("parse host connect string");
+
+    let mut stallers = Vec::new();
+    for index in 0..4 {
+        let endpoint = crate::multiplayer::identity::bind_ephemeral_endpoint()
+            .await
+            .expect("bind staller endpoint");
+        let (conn, send, mut recv) = raw_hello(&endpoint, &addr, &format!("stall{index}")).await;
+        let frame = read_first_frame(&mut recv, Duration::from_secs(10))
+            .await
+            .expect("admitted staller receives a first frame");
+        assert!(
+            matches!(frame, Some(NetMsg::ContentOffer { .. })),
+            "staller {index} is admitted into content admission: {frame:?}"
+        );
+        stallers.push((endpoint, conn, send, recv));
+    }
+
+    // The excess joiner: refused promptly (closed or typed Reject), never
+    // admitted into the decision stall alongside the four holders.
+    let excess_endpoint = crate::multiplayer::identity::bind_ephemeral_endpoint()
+        .await
+        .expect("bind excess endpoint");
+    let excess = tokio::time::timeout(Duration::from_secs(10), async {
+        let conn = match excess_endpoint
+            .connect(addr.clone(), crate::multiplayer::identity::GAME_ALPN)
+            .await
+        {
+            Ok(conn) => conn,
+            Err(_) => return "closed",
+        };
+        let (mut send, mut recv) = match conn.open_bi().await {
+            Ok(pair) => pair,
+            Err(_) => return "closed",
+        };
+        if crate::multiplayer::framing::write_frame(
+            &mut send,
+            &NetMsg::Hello {
+                protocol_version: robin_engine::multiplayer::NET_PROTOCOL_VERSION,
+                nickname: "excess".into(),
+                browser_auth: None,
+            },
+        )
+        .await
+        .is_err()
+        {
+            return "closed";
+        }
+        match read_first_frame(&mut recv, Duration::from_secs(10)).await {
+            Ok(Some(NetMsg::ContentOffer { .. })) => "offer",
+            Ok(Some(NetMsg::Reject { reason })) => {
+                if reason.contains("admission") {
+                    "reject"
+                } else {
+                    "other-reject"
+                }
+            }
+            Ok(Some(other)) => {
+                let _ = other;
+                "other"
+            }
+            Ok(None) | Err(_) => "closed",
+        }
+    })
+    .await
+    .expect("excess admission attempt resolves promptly, not after a decision wait");
+    assert!(
+        excess == "closed" || excess == "reject",
+        "excess pre-seat Hello is rejected promptly, got {excess}"
+    );
+
+    // Freeing one staller (disconnect) releases its admission slot: the
+    // next joiner reaches content admission again.
+    let (freed_endpoint, freed_conn, _freed_send, _freed_recv) = stallers.remove(0);
+    drop(freed_conn);
+    freed_endpoint.close().await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut readmitted = false;
+    while Instant::now() < deadline && !readmitted {
+        let (conn, _send, mut recv) = raw_hello(&excess_endpoint, &addr, "readmitted").await;
+        match read_first_frame(&mut recv, Duration::from_secs(2)).await {
+            Ok(Some(NetMsg::ContentOffer { .. })) => readmitted = true,
+            _ => {
+                drop(conn);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    assert!(
+        readmitted,
+        "a freed admission slot admits the next pre-seat Hello"
+    );
+
+    // No rejected or stalled joiner consumed a seat.
+    let _ = server_in_rx.recv_timeout(Duration::from_millis(200));
+    let mut events = Vec::new();
+    while let Ok(event) = server_in_rx.try_recv() {
+        events.push(event);
+    }
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, NetEvent::AssignedLocalSeat(_))),
+        "stallers and the rejected excess joiner consumed no seat: {events:?}"
+    );
+
+    for (endpoint, conn, _send, _recv) in stallers {
+        drop(conn);
+        endpoint.close().await;
+    }
+    excess_endpoint.close().await;
+    server.shutdown();
+}
+
+/// A second concurrent admission from the same remote endpoint id is
+/// deduped with a typed `Reject` while the first is still pending; after
+/// the first disconnects the same endpoint may admit again.
+#[tokio::test]
+async fn one_inflight_admission_per_endpoint() {
+    let (server_in_tx, _server_in_rx) = channel();
+    let (_server_out_tx, server_out_rx) = channel();
+    let mut server = admission_test_server(server_in_tx, server_out_rx);
+    let addr = crate::multiplayer::identity::parse_connect_addr(&server.connect_string())
+        .expect("parse host connect string");
+    let endpoint = crate::multiplayer::identity::bind_ephemeral_endpoint()
+        .await
+        .expect("bind shared endpoint");
+
+    let (first_conn, _first_send, mut first_recv) = raw_hello(&endpoint, &addr, "first").await;
+    let first = read_first_frame(&mut first_recv, Duration::from_secs(10))
+        .await
+        .expect("first admission receives a first frame");
+    assert!(
+        matches!(first, Some(NetMsg::ContentOffer { .. })),
+        "first admission is admitted: {first:?}"
+    );
+
+    let (_second_conn, _second_send, mut second_recv) = raw_hello(&endpoint, &addr, "second").await;
+    // Deduped promptly: either the typed Reject frame arrives, or the
+    // connection closes under it (the queued Reject can lose the race
+    // against the handler's connection drop, as on the pre-existing
+    // `reject_opening` paths). What must not happen is a second
+    // ContentOffer admitting it into the decision stall, or a timeout.
+    match read_first_frame(&mut second_recv, Duration::from_secs(10)).await {
+        Ok(Some(NetMsg::Reject { reason })) => assert!(
+            reason.contains("another admission"),
+            "typed dedup rejection names the duplicate admission: {reason}"
+        ),
+        Ok(Some(other)) => {
+            panic!("second concurrent admission from the same endpoint is deduped, got {other:?}")
+        }
+        Ok(None) => {}
+        Err(error) => assert!(
+            !error.contains("timed out"),
+            "second admission is refused promptly, not stalled: {error}"
+        ),
+    }
+
+    // The shared endpoint stays bound, so dropping the handle alone does
+    // not close the QUIC connection; close it explicitly to end admission 1.
+    first_conn.close(0u32.into(), b"first admission ended");
+    drop(first_conn);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut readmitted = false;
+    while Instant::now() < deadline && !readmitted {
+        let (conn, _send, mut recv) = raw_hello(&endpoint, &addr, "again").await;
+        match read_first_frame(&mut recv, Duration::from_secs(2)).await {
+            Ok(Some(NetMsg::ContentOffer { .. })) => readmitted = true,
+            _ => {
+                drop(conn);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    assert!(
+        readmitted,
+        "the endpoint may admit again once its first admission ended"
+    );
+
+    endpoint.close().await;
+    server.shutdown();
+}
+
+#[test]
+fn admission_permits_cover_expected_seats_plus_preflight_allowance() {
+    // Floor of 4 for small hosts; expected + 2 above it (covers a preflight
+    // alongside joiners and a retry overlapping its predecessor).
+    assert_eq!(super::super::admission_permits_for(1), 4);
+    assert_eq!(super::super::admission_permits_for(2), 4);
+    assert_eq!(super::super::admission_permits_for(3), 5);
+    assert_eq!(super::super::admission_permits_for(5), 7);
+    assert_eq!(
+        super::super::admission_permits_for(5),
+        5 + 2,
+        "the cap is expected seats plus the small preflight allowance"
+    );
+}
+
+/// Guard semantics behind the wire tests: the semaphore bounds concurrent
+/// slots, one endpoint registers once, and dropping a guard (the path every
+/// reject/timeout/disconnect/panic exit takes) frees both its permit and
+/// its endpoint registration.
+#[test]
+fn admission_guard_bounds_slots_and_releases_on_drop() {
+    let (context, _events) = dispatch_test_context();
+    assert_eq!(context.admission_semaphore.available_permits(), 4);
+
+    let endpoint = PeerOwner::Native([7; 32]);
+    let mut first = super::AdmissionGuard::new(&context).expect("first admission slot");
+    first.register_endpoint(endpoint).unwrap();
+    assert_eq!(context.admission_semaphore.available_permits(), 3);
+
+    let mut duplicate = super::AdmissionGuard::new(&context).expect("second admission slot");
+    let error = duplicate
+        .register_endpoint(endpoint)
+        .expect_err("one in-flight admission per endpoint");
+    assert!(
+        error.to_string().contains("another admission"),
+        "duplicate registration is typed: {error}"
+    );
+    drop(duplicate);
+    assert_eq!(
+        context.admission_semaphore.available_permits(),
+        3,
+        "a failed registration frees its slot on drop, leaking no permit"
+    );
+
+    let mut rest = Vec::new();
+    for byte in [8u8, 9, 10] {
+        let mut guard = super::AdmissionGuard::new(&context).expect("remaining admission slot");
+        guard
+            .register_endpoint(PeerOwner::Native([byte; 32]))
+            .unwrap();
+        rest.push(guard);
+    }
+    assert_eq!(context.admission_semaphore.available_permits(), 0);
+    assert!(
+        super::AdmissionGuard::new(&context).is_none(),
+        "excess admissions are refused, never queued"
+    );
+
+    drop(first);
+    assert_eq!(context.admission_semaphore.available_permits(), 1);
+    let mut recycled = super::AdmissionGuard::new(&context).expect("released slot is reusable");
+    recycled
+        .register_endpoint(endpoint)
+        .expect("the endpoint registration was freed with the dropped guard");
+    drop(recycled);
+    drop(rest);
+    assert_eq!(context.admission_semaphore.available_permits(), 4);
+}
+
+/// A peer that receives the content offer and never decides is cut off by
+/// the (injected, short) decision timeout — the seam follows the existing
+/// small-duration timeout tests rather than sleeping out the real bound.
+/// The admission side runs on its own thread/runtime (the
+/// `client/tests.rs` fake-host pattern): two raw iroh endpoints sharing one
+/// current-thread test runtime starve each other's drivers.
+#[tokio::test]
+async fn decision_timeout_rejects_idle_admission() {
+    let hosted = admission_test_hosted_content();
+    let (addr_tx, addr_rx) = channel::<iroh::EndpointAddr>();
+    let (result_tx, result_rx) = channel::<String>();
+    let host = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("host runtime");
+        runtime.block_on(async move {
+            // The ephemeral binder sets no ALPN; the accepting side must
+            // offer the game ALPN or TLS refuses the client's protocol.
+            let host_endpoint = crate::multiplayer::identity::bind_endpoint(
+                iroh::SecretKey::generate(),
+                crate::multiplayer::identity::GAME_ALPN,
+            )
+            .await
+            .expect("bind host endpoint");
+            let _ = addr_tx.send(host_endpoint.addr());
+            let incoming = host_endpoint.accept().await.expect("incoming connection");
+            let conn = incoming.await.expect("peer handshake");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("peer stream");
+            let result = super::admit_distributed_mod(
+                &mut send,
+                &mut recv,
+                &hosted,
+                host_endpoint.id().to_string(),
+                // Short injected bound (production is 120 s); long enough
+                // for the offer frame to reach the client before it fires.
+                Duration::from_secs(2),
+            )
+            .await;
+            let _ = result_tx.send(match result {
+                Ok(_) => "admitted".into(),
+                Err(error) => error.to_string(),
+            });
+            host_endpoint.close().await;
+        });
+    });
+    let addr = addr_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("host address published");
+
+    let client_endpoint = crate::multiplayer::identity::bind_ephemeral_endpoint()
+        .await
+        .expect("bind client endpoint");
+    let conn = tokio::time::timeout(
+        Duration::from_secs(10),
+        client_endpoint.connect(addr, crate::multiplayer::identity::GAME_ALPN),
+    )
+    .await
+    .expect("connect bounded")
+    .expect("connect");
+    let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.open_bi())
+        .await
+        .expect("open_bi bounded")
+        .expect("open_bi");
+    // Expose the stream to the server's accept_bi now (a bare open_bi sends
+    // nothing on the wire). One stray byte leaves the server's decision
+    // header incomplete, so its read stalls exactly like a client that
+    // never decides; finishing the half would instead end that read at
+    // once with a clean close. The send half stays open and idle.
+    send.write_all(&[0])
+        .await
+        .expect("write stray decision byte");
+    let offer = read_first_frame(&mut recv, Duration::from_secs(10))
+        .await
+        .expect("offer frame arrives");
+    assert!(
+        matches!(offer, Some(NetMsg::ContentOffer { .. })),
+        "the idle peer received the offer it then stalls on: {offer:?}"
+    );
+    // Stall: send no ContentRequest/ContentReject.
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut outcome = None;
+    while Instant::now() < deadline {
+        match result_rx.try_recv() {
+            Ok(result) => {
+                outcome = Some(result);
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+        }
+    }
+    let outcome =
+        outcome.expect("decision wait ends at the injected timeout, not the transfer budget");
+    assert!(
+        outcome.contains("content decision timed out"),
+        "the rejection names the decision phase: {outcome}"
+    );
+    client_endpoint.close().await;
+    let _ = host.join();
 }

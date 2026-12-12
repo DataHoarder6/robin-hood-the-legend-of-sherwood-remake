@@ -136,6 +136,56 @@ pub(super) fn retire_dispatch(
     *dispatch.lock() = None;
 }
 
+/// RAII admission slot for one pre-seat connection. Acquired in the accept
+/// loop before a task is spawned (so pre-`Hello` floods are bounded by the
+/// same semaphore family as admission; every pre-`Hello` phase that follows
+/// is already bounded by `HANDSHAKE_FRAME_TIMEOUT`), held through `Hello`
+/// authentication and content admission, and released either at the seat
+/// claim handoff (success) or when the guard drops on any other exit —
+/// reject, timeout, disconnect, panic or task abort all drop the future
+/// that owns it. `register_endpoint` additionally enforces one in-flight
+/// admission per remote endpoint id.
+pub(super) struct AdmissionGuard {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    in_flight: Arc<Mutex<HashSet<PeerOwner>>>,
+    endpoint: Option<PeerOwner>,
+}
+
+impl AdmissionGuard {
+    pub(super) fn new(context: &ServerContext) -> Option<Self> {
+        Arc::clone(&context.admission_semaphore)
+            .try_acquire_owned()
+            .ok()
+            .map(|permit| Self {
+                permit: Some(permit),
+                in_flight: Arc::clone(&context.admissions_in_flight),
+                endpoint: None,
+            })
+    }
+
+    pub(super) fn register_endpoint(
+        &mut self,
+        endpoint: PeerOwner,
+    ) -> Result<(), MultiplayerError> {
+        if !self.in_flight.lock().insert(endpoint) {
+            return Err(MultiplayerError::Handshake(
+                "another admission from this endpoint is already in progress".into(),
+            ));
+        }
+        self.endpoint = Some(endpoint);
+        Ok(())
+    }
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.endpoint.take() {
+            self.in_flight.lock().remove(&endpoint);
+        }
+        drop(self.permit.take());
+    }
+}
+
 /// Accept loop for the campaign's one endpoint. Each opening is handed to the
 /// mission whose dispatch is currently installed; with no active mission the
 /// connection is dropped rather than admitted into a stale generation.
@@ -148,9 +198,18 @@ async fn run_campaign_accept_loop(
             tracing::warn!("multiplayer: incoming connection with no active mission dispatch");
             continue;
         };
+        // Bound simultaneous pre-seat connection tasks before spawning any:
+        // past the cap the opening is dropped promptly, never queued into a
+        // decision wait.
+        let Some(admission) = AdmissionGuard::new(&context) else {
+            tracing::warn!(
+                "multiplayer: rejecting incoming connection; pre-seat admission capacity reached"
+            );
+            continue;
+        };
         tokio::spawn(async move {
             let cancelled = context.cancellation.load(Ordering::Acquire);
-            if let Err(e) = handle_incoming_peer(Arc::clone(&context), incoming).await
+            if let Err(e) = handle_incoming_peer(Arc::clone(&context), incoming, admission).await
                 && !cancelled
                 && !context.cancellation.load(Ordering::Acquire)
             {
@@ -690,6 +749,13 @@ pub(super) struct ServerContext {
     pub(super) shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub(super) host_left: AtomicBool,
     pub(super) connections: Mutex<std::collections::HashMap<u8, iroh::endpoint::Connection>>,
+    /// Pre-seat admission slots (`admission_permits_for(expected_players)`),
+    /// acquired at accept and released at the seat claim handoff or on any
+    /// drop of the owning task's `AdmissionGuard`.
+    pub(super) admission_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Remote endpoint ids with an admission currently in flight (one per
+    /// endpoint; see `AdmissionGuard::register_endpoint`).
+    pub(super) admissions_in_flight: Arc<Mutex<HashSet<PeerOwner>>>,
     /// Writers detached at commit, held open until every commit frame is
     /// written (or the bounded drain deadline fires) before endpoint close.
     pub(super) commit_drain: Mutex<Option<CommitDrain>>,
@@ -939,6 +1005,10 @@ pub(super) fn start_server_inner(
         invite_required,
         host_left: AtomicBool::new(false),
         connections: Mutex::new(std::collections::HashMap::new()),
+        admission_semaphore: Arc::new(tokio::sync::Semaphore::new(admission_permits_for(
+            expected_players,
+        ))),
+        admissions_in_flight: Arc::new(Mutex::new(HashSet::new())),
         commit_drain: Mutex::new(None),
         relay_url: Mutex::new(
             endpoint_addr
@@ -1264,6 +1334,7 @@ async fn run_barrier_watchdog(context: Arc<ServerContext>) {
 pub(super) async fn handle_incoming_peer(
     context: Arc<ServerContext>,
     incoming: iroh::endpoint::Incoming,
+    mut admission: AdmissionGuard,
 ) -> Result<(), MultiplayerError> {
     let conn = tokio::time::timeout(HANDSHAKE_FRAME_TIMEOUT, incoming)
         .await
@@ -1281,6 +1352,17 @@ pub(super) async fn handle_incoming_peer(
             )
         })?
         .map_err(|e| MultiplayerError::transport("accept peer stream", e))?;
+
+    // One in-flight admission per remote endpoint: a second concurrent
+    // admission from the same endpoint is refused here, before it can spend
+    // a second slot on the content-decision wait.
+    if let Err(error) = admission.register_endpoint(PeerOwner::Native(*remote_id.as_bytes())) {
+        reject_opening(&mut send, &error.to_string()).await;
+        // Finish after the queued Reject so the drop below cannot reset the
+        // stream before the frame reaches the peer.
+        let _ = send.finish();
+        return Err(error);
+    }
 
     // Receive Hello.  Reject anything else.
     let (nickname, browser_auth) = match read_frame_bounded_with_timeout(
@@ -1331,6 +1413,7 @@ pub(super) async fn handle_incoming_peer(
             &mut recv,
             content,
             context.host_endpoint_id.to_string(),
+            CONTENT_DECISION_TIMEOUT,
         )
         .await?;
         if !joining {
@@ -1347,6 +1430,11 @@ pub(super) async fn handle_incoming_peer(
                 return Err(error);
             }
         };
+    // The seat is claimed: the admission slot hands off to the seat limits
+    // and is released here on the success path. Every other exit from this
+    // function drops the guard instead (reject, decision timeout,
+    // disconnect, panic or task abort).
+    drop(admission);
     let session_generation = seat_claim.generation;
     let assigned_seat = PlayerId(seat_claim.seat);
     context
@@ -1701,6 +1789,7 @@ pub(super) async fn admit_distributed_mod(
     recv: &mut RecvStream,
     content: &HostedModContent,
     host_endpoint_id: String,
+    decision_timeout: Duration,
 ) -> Result<bool, MultiplayerError> {
     let mut offer = content.offer(host_endpoint_id)?;
     // Single-use per offer: this nonce lives only for this admission call;
@@ -1718,7 +1807,7 @@ pub(super) async fn admit_distributed_mod(
     let resume_offset = match read_frame_bounded_with_timeout(
         recv,
         InboundFramePolicy::ClientToServer,
-        CONTENT_DECISION_TIMEOUT,
+        decision_timeout,
         "content decision",
     )
     .await?
@@ -1769,7 +1858,7 @@ pub(super) async fn admit_distributed_mod(
         ));
     }
     let mut offset = resume_offset as usize;
-    let transfer_deadline = tokio::time::Instant::now() + CONTENT_DECISION_TIMEOUT;
+    let transfer_deadline = tokio::time::Instant::now() + CONTENT_TRANSFER_TIMEOUT;
     while offset < content.encoded.len() {
         let end = (offset + robin_engine::multiplayer::DISTRIBUTED_MOD_CHUNK_LIMIT)
             .min(content.encoded.len());
@@ -1789,7 +1878,7 @@ pub(super) async fn admit_distributed_mod(
             _ = tokio::time::sleep_until(transfer_deadline) => {
                 return Err(MultiplayerError::DeadlineExceeded {
                     phase: "content transfer".into(),
-                    limit: CONTENT_DECISION_TIMEOUT,
+                    limit: CONTENT_TRANSFER_TIMEOUT,
                 });
             }
         }

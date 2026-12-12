@@ -67,8 +67,37 @@ const TERMINAL_WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 /// tiny frame well within the window; a dead peer is released by the deadline.
 const COMMIT_FRAME_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTENT_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const CONTENT_DECISION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Bound on the wait for a joining peer's content decision (`ContentRequest`
+/// / `ContentReject`) after the host sends its offer. This is the
+/// unauthenticated-to-decision wait a stalled joiner used to hold for the
+/// full 30-minute transfer budget. 120 s (not 30 s) because first-use
+/// admission in the honest menu flow puts an interactive consent dialog
+/// between the offer and the request (`show_spellforge_consent` in
+/// `preflight_host_content`); a player reading that dialog can legitimately
+/// idle past 30 s. Post-preflight session setup and reconnects decide
+/// immediately (no dialog), so they are not the risky path. The admission
+/// semaphore, not this timeout, is the concurrent-load bound; this only
+/// bounds how long one slot can sit idle.
+const CONTENT_DECISION_TIMEOUT: Duration = Duration::from_secs(120);
+/// Overall budget for a transfer a peer has actively committed to by
+/// sending `ContentRequest`. Unchanged from the former decision timeout.
+const CONTENT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CONTENT_READINESS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Extra pre-seat admission slots beyond the expected seat count. The
+/// allowance covers a content preflight (`ContentPrepared`, no seat) running
+/// alongside joining peers and a retry overlapping its timed-out predecessor;
+/// every future seat holder otherwise needs one slot from accept to seat
+/// claim. Expected players is at most `MAX_MULTIPLAYER_PLAYERS` (5), so the
+/// cap stays at most 7.
+const ADMISSION_PREFLIGHT_ALLOWANCE: u32 = 2;
+/// Floor so a 1–2 player host is not strangled by a single stalled retry.
+const ADMISSION_PERMIT_MINIMUM: u32 = 4;
+
+fn admission_permits_for(expected_players: u32) -> usize {
+    expected_players
+        .saturating_add(ADMISSION_PREFLIGHT_ALLOWANCE)
+        .max(ADMISSION_PERMIT_MINIMUM) as usize
+}
 /// QUIC close code used for orderly application shutdown.
 const CLOSE_GRACEFUL: u32 = 0;
 
