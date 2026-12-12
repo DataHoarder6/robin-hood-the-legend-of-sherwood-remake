@@ -796,3 +796,19 @@ build/release/CI audit; tick hotspot code audit.
   client-release, wasm-release, multiplayer-e2e, fixtures-*, gpu*,
   browser-audio, editor-browser, native-lifecycle, parity-cross
   (disk stopped at 11G free mid-run; matrix worker target alone was 46G).
+- **Replay frame-0 nickname hash fix integrated** (`001b8b1ed`→`7327f1fe9`;
+  coordinator-verified engine replay 92 + client replay 146 green):
+  root cause was NOT snapshot timing — host seat 0's process-local nickname
+  (`--mp-nickname host` in Tier-2) was hashed into SeatState but stored
+  nowhere in the replay, so playback with any other nickname could never
+  match frame 0. Fix: manual `StateHash` for SeatState hashes nickname as
+  the empty label (nicknames are documented presentation-only; ranked
+  verifier already connects HOST with empty nickname). Empty-nickname
+  hashes are bit-identical to before (existing corpus/SP chains unaffected);
+  connected/selection divergence still hashes differently. Tier-2 evidence
+  replays recorded with non-empty nicknames remain unplayable cross-process
+  (their hashes embed the nickname) — new recordings always play.
+  Correction to matrix entry above: the `current_epoch_ms` import in
+  game_session/mod.rs is USED by pre_tick test modules via glob imports;
+  coordinator's removal broke tests and was reverted (warning is
+  cfg-dependent upstream behavior, not a migration leftover).
