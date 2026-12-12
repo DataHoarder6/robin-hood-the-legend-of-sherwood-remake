@@ -2651,11 +2651,13 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                         "campaign": {"current_mission": 40,
                                      "next_mission_idx": None}}
             # First press: the pseudo debrief owns the frame. After the
-            # Return dismissal the reopened map owns it; after the
-            # Escape close the dialog opens on the re-press.
+            # Return dismissal the reopened map owns it through one more
+            # proof window; the re-press after the first Escape close
+            # still lands under the reopened map, and only the press
+            # after the second close opens the dialog.
             if not dismissed["debrief"]:
                 blocker = "pseudo_debrief"
-            elif len(clicks) >= 2:
+            elif len(clicks) >= 3:
                 blocker = None
             else:
                 blocker = "campaign_map"
@@ -2663,7 +2665,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                 "start_mission": rect,
                 "start_mission_enabled": True,
                 "input_blocker": blocker,
-                "confirmation": "start_mission" if len(clicks) >= 2 else None}}
+                "confirmation": "start_mission" if len(clicks) >= 3 else None}}
 
         run.answer = mock.Mock(side_effect=answer)
         run.hq_surface = mock.Mock(
