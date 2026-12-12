@@ -812,3 +812,28 @@ build/release/CI audit; tick hotspot code audit.
   game_session/mod.rs is USED by pre_tick test modules via glob imports;
   coordinator's removal broke tests and was reverted (warning is
   cfg-dependent upstream behavior, not a migration leftover).
+- **Headless-window + snapshot-generation fixes integrated**
+  (`41d268bd2`+`5816cb8da`→`2decba891`+`c8b66ecfe`,
+  `e5971f781`→`9251ad6e6`; coordinator-verified timing 21, headless 16,
+  multiplayer 294, engine multiplayer 60, soak 12):
+  Headless deadlock (Tier-2 blocker 1): resync-only was falsified live
+  (134 resyncs/60s, input starved) — shipped both: headless MP HOST now
+  paces at realtime 40ms (single-player/replay headless still free-run;
+  --fast-forward still overrides) + resync latch (3 consecutive far-future
+  rejections → exactly one ReconnectForSnapshot per recovery, single bogus
+  sample pends nothing). Tier-2 headless 2p rerun by worker passes
+  end-to-end in 7.2s with zero rejections.
+  Snapshot identity: root cause was frame-only identity — bootstrap
+  publishes pre-PostInitialize frame-0 bytes, graphical flow's
+  PostInitialize tail re-encoded post-hook state at the same frame 0, and
+  seats ≥2 were served the replacement. Canonical frame-0 is the
+  bootstrap state (host recording hash = seat-1 snapshot; post-hook is a
+  separate replayed paused frame). Fix: mutation generation in
+  InitialSnapshotSignal (same-frame mutations require re-encode;
+  eager set/publish bump generation), flow tail uses
+  `set_initial_snapshot_if_frame_changed`, server wait revalidates against
+  the exact cloned pair. Worker Tier-2 3p rerun proves identical frame-0
+  adoption — BUT exposes the next defect: peer2 never receives
+  `ConnectSeat(seat1)` (broadcast only reached peers connected at
+  generation time; seat-1 connect stamped frame 3 predates peer2's join),
+  desyncing at frame 25 (recovered). Dispatched as mp-connect-replay.
