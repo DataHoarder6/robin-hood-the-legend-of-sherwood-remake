@@ -2596,11 +2596,13 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
                         "multiplayer": {"admission": "running"},
                         "campaign": {"current_mission": 36,
                                      "next_mission_idx": None}}
-            # First press: claimed by the temp gate (confirmation stays
-            # None). Second press: the dialog opens.
+            # First press: the reopened campaign map owns the frame
+            # (input_blocker names it; confirmation stays None). Second
+            # press, after the Escape close: the dialog opens.
             return {"sherwood_hud": {
                 "start_mission": rect,
                 "start_mission_enabled": True,
+                "input_blocker": None if len(clicks) >= 2 else "campaign_map",
                 "confirmation": "start_mission" if len(clicks) >= 2 else None}}
 
         run.answer = mock.Mock(side_effect=answer)

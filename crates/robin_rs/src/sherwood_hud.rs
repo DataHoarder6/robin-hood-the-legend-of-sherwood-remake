@@ -505,6 +505,12 @@ pub struct SherwoodHudDebug {
     /// greyed control.
     pub start_mission_enabled: bool,
     pub confirmation: Option<SherwoodConfirmation>,
+    /// Why HUD input collection is currently suppressed, mirroring the
+    /// frame-input ownership terms exactly: `None` means presses reach
+    /// the rail. A driver that sees the gate enabled but presses
+    /// unanswered reads this instead of guessing (H39: the reopened
+    /// campaign map held the frame while the mask stayed enabled).
+    pub input_blocker: Option<&'static str>,
 }
 
 /// The Sherwood Yes/No confirmation that owns input, named for drivers.

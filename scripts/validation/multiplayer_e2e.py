@@ -3231,26 +3231,26 @@ class ScenarioRun:
                 surface = self.hq_surface(host, "StartMission re-click surface")
                 if (isinstance(surface, dict)
                         and surface.get("start_mission_enabled")
+                        and surface.get("input_blocker") == "campaign_map"
                         and time.monotonic() < click_deadline):
                     # The surface has reported the gate open across whole
                     # proof windows of presses, yet no confirmation ever
-                    # owns input. That frozen-enabled shape is the
-                    # campaign-map overlay still owning the frame: the
-                    # conversion confirmation reopens the map
-                    # (`campaign_map_active`), input collection is then
-                    # skipped (`mission_ui_owns_input`), and no press
-                    # reaches the rail — while `/host-debug` keeps
-                    # publishing the last mask. The driver's direct
-                    # commit bypassed the map UI, so nothing closed it.
-                    # Close it the player's way: Escape finishes the
-                    # overlay with Quit, which returns to Sherwood with
-                    # the commit standing. The overlay may open in
-                    # walkable-hall mode, where the first Escape only
-                    # leaves the hall (consumed, overlay stays up) and
-                    # the second finishes it — send two, one per shape;
-                    # once the overlay is closed the presses are inert
-                    # in Sherwood. Bounded by the same deadline; without
-                    # an enabled surface this never fires.
+                    # owns input, and `/host-debug` now names why: the
+                    # campaign-map overlay still owns the frame (the
+                    # conversion confirmation reopens it, input
+                    # collection is then skipped, and no press reaches
+                    # the rail while the mask stays enabled). The
+                    # driver's direct commit bypassed the map UI, so
+                    # nothing closed it. Close it the player's way:
+                    # Escape finishes the overlay with Quit, which
+                    # returns to Sherwood with the commit standing. The
+                    # overlay may open in walkable-hall mode, where the
+                    # first Escape only leaves the hall (consumed,
+                    # overlay stays up) and the second finishes it —
+                    # send two, one per shape; once closed the presses
+                    # are inert in Sherwood. Any other blocker fails
+                    # fast below naming it, never by guessing presses.
+                    # Bounded by the same deadline.
                     self.events.event("hq_start_mission_reclicked", peer=host.name,
                                       mission_idx=index, attempt=clicks,
                                       surface=surface)

@@ -950,12 +950,33 @@ impl InteractiveFrameSimulation {
         // before the frame borrows the resources it needs.
         let start_mission = crate::sherwood_hud::SherwoodButton::StartMission;
         let offered = frontend.hud.sherwood_rail.present(start_mission);
+        // Mirror `mission_ui_owns_input` (frame_prepare/input.rs) so the
+        // published surface names the blocker instead of leaving a driver
+        // to press into a suppressed frame (H39 mission 36/43/49).
+        let input_blocker = if frontend.ui.terminal_flow_active() {
+            Some("terminal_flow")
+        } else if game.persistent.campaign_map_active {
+            Some("campaign_map")
+        } else if frontend.ui.sherwood_campaign_flow.is_some() {
+            Some("sherwood_flow")
+        } else if frontend.ui.active_ui_task.is_some() {
+            Some("ui_task")
+        } else if frontend
+            .ui
+            .lost_sherwood_gate
+            .blocks_mission(game.is_sherwood, &manager.engine)
+        {
+            Some("lost_sherwood_gate")
+        } else {
+            None
+        };
         let sherwood = Some(crate::sherwood_hud::SherwoodHudDebug {
             layout: frontend.hud.sherwood_layout,
             start_mission_offered: offered,
             start_mission_enabled: offered
                 && frontend.hud.sherwood_enable.is_enabled(start_mission),
             confirmation: frontend.ui.sherwood_confirmation(),
+            input_blocker,
         });
         let tick_exit_code = Self::advance_timeline(
             http,

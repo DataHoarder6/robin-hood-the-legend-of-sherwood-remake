@@ -1148,6 +1148,7 @@ mod dispatch_tests {
                 start_mission_offered: true,
                 start_mission_enabled: true,
                 confirmation: Some(crate::sherwood_hud::SherwoodConfirmation::StartMission),
+                input_blocker: Some("campaign_map"),
             }),
         );
         let published = &debug["sherwood_hud"];
@@ -1158,6 +1159,10 @@ mod dispatch_tests {
         assert_eq!(published["start_mission_offered"], true);
         assert_eq!(published["start_mission_enabled"], true);
         assert_eq!(published["confirmation"], "start_mission");
+        // The blocker that suppresses HUD input collection this frame is
+        // published verbatim, so a driver never presses into a frame the
+        // rail will never see (H39 frozen-enabled shape).
+        assert_eq!(published["input_blocker"], "campaign_map");
 
         // No interactive Sherwood surface: the field is explicitly null, not
         // an invented layout.

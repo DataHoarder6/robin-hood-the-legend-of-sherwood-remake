@@ -476,6 +476,7 @@ pub(crate) fn snapshot_host_debug(
             "start_mission_offered": debug.start_mission_offered,
             "start_mission_enabled": debug.start_mission_enabled,
             "confirmation": debug.confirmation.map(|kind| kind.as_str()),
+            "input_blocker": debug.input_blocker,
             "deployment": sherwood_deployment(engine, assets, local_seat),
         })
     });
