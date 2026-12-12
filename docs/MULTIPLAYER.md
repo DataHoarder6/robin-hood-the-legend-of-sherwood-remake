@@ -414,7 +414,7 @@ cannot select `--record`. Because a browser peer's replay spool is never fed,
 recording`, the empty-spool error) instead of replay bytes. Native peers —
 host and client alike — keep recording: their diagnostic recordings preserve
 snapshot adoption and late-input reconstruction as explicit exact-state
-boundaries. Replay schema 66 distinguishes
+boundaries. Replay schema 83 distinguishes
 these network corrections from saved-game loads, verifies their state hashes,
 and excludes them from ranked submission. Playback adopts the recorded engine
 state without applying saved-game load fixups.

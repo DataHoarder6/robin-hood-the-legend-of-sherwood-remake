@@ -129,7 +129,11 @@ pub const FRAME_TIME_MS: u32 = 40;
 /// Version 82 adds the unhorse command and the two non-lethal simulation
 /// options; earlier recordings are rejected rather than decoded with a
 /// shifted command/simulation layout.
-pub const REPLAY_SCHEMA_VERSION: u32 = 82;
+/// Version 83 switches tick/load transcendentals to the deterministic
+/// pure-Rust `libm` (`robin_util::det_math`); results may differ by
+/// evaluated math from earlier builds, so earlier recordings are rejected
+/// rather than replayed under different arithmetic.
+pub const REPLAY_SCHEMA_VERSION: u32 = 83;
 
 /// Wire-format protocol version shared by the engine and the leaderboard wire
 /// protocol. Bump on any breaking change to `NetMsg` or
@@ -194,7 +198,10 @@ pub const REPLAY_SCHEMA_VERSION: u32 = 82;
 /// host's game identity key; unsigned or wrong-key listings are ignored.
 /// Protocol 78 carries the unhorse command and the non-lethal options in
 /// authoritative snapshots and the deterministic command stream.
-pub const NET_PROTOCOL_VERSION: u32 = 78;
+/// Protocol 79 carries the sealed level-assets digest on `InitialSnapshot`
+/// (admission compares it before adoption) and the distributed-mod content
+/// possession proof (nonce in the offer, proof at Ready/Prepared).
+pub const NET_PROTOCOL_VERSION: u32 = 79;
 
 pub use artifact::ArtifactRefV1;
 pub use canonical::{
