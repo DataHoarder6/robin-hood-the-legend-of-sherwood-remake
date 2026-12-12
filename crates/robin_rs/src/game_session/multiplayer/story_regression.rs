@@ -1816,15 +1816,69 @@ fn stock_five_player_navigation_tick_cost() {
             !assets.navigation.pathfinder_graph.nodes.is_empty(),
             "stock mission must retain its prepared navigation"
         );
+        // Dense-checkpoint measurement (P0-2): besides the engine tick, time
+        // the per-frame multiplayer checkpoint pipeline around it —
+        // `SimSnapshot::new` (full `Engine` clone before the tick, mirroring
+        // `RewindBuffer::begin_frame`'s pending dense capture), the post-tick
+        // `state_hash`, and `encode_native_snapshot` on the just-cloned
+        // checkpoint. Encode is not a per-frame live cost in production (it
+        // runs on snapshot adoption and sparse-tier capture); it is timed
+        // here because its length is the retained-size proxy and its cost is
+        // what a compressed dense tier would pay every frame. All three are
+        // read-only on the engine, so the simulated trajectory (and the tick
+        // timings' workload) is identical to a tick-only run; the tick is
+        // now timed inside this pipeline, so cache/allocator state from the
+        // preceding clone can differ from the old tick-only loop.
         let mut timings = Vec::new();
         let mut cpu_timings = Vec::new();
+        let mut clone_timings = Vec::new();
+        let mut clone_cpu_timings = Vec::new();
+        let mut encode_timings = Vec::new();
+        let mut encode_cpu_timings = Vec::new();
+        let mut hash_timings = Vec::new();
+        let mut hash_cpu_timings = Vec::new();
+        let mut encoded_lens: Vec<usize> = Vec::new();
+        // Sparse-tier proxy, sampled every 100 frames: capture cost and
+        // stored (zstd) bytes if this checkpoint were compressed.
+        let mut compressed_timings = Vec::new();
+        let mut compressed_lens: Vec<usize> = Vec::new();
+        // Live dense window, mirroring `RetentionPolicy::Latest { capacity:
+        // RECENT_TIMELINE_HISTORY_FRAMES }`: push the pre-tick clone, drop
+        // the oldest once past capacity (the drop itself is untimed
+        // bookkeeping between frames).
+        let mut retained: VecDeque<robin_engine::sim_timeline::SimSnapshot> = VecDeque::new();
+        let mut hash_checksum: u64 = 0;
+        // Entity-table growth: exact occupied count, plus a lower bound on
+        // `Entities::len()` (slots are append-only; removal tombstones a
+        // slot in place, so max occupied index + 1 <= len, with equality
+        // only when the last slot is occupied). `Entities::len` itself is
+        // not exposed through the read-only `Engine` facade.
+        let slot_stats = |engine: &Engine| -> (usize, usize) {
+            let occupied = engine.entity_count();
+            let slots_lower_bound = engine
+                .entities_with_ids_iter()
+                .map(|(id, _)| id.index() as usize + 1)
+                .max()
+                .unwrap_or(0);
+            (occupied, slots_lower_bound)
+        };
+        let rss_kb = || -> Option<u64> {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            status.lines().find_map(|line| {
+                let rest = line.strip_prefix("VmRSS:")?;
+                rest.split_whitespace().next()?.parse::<u64>().ok()
+            })
+        };
+        let (occupied_start, slots_lb_start) = slot_stats(&engine);
+        let rss_before_kb = rss_kb();
         for frame in 0..2500 {
             // Animated workload: every 25 frames, each seat orders its own
             // PC to a point offset in x from that PC's current sim position.
             // The sign alternates per 25-frame block, so the destination is a
             // deterministic function of the frame index and sim state.
-            // Positions are gathered before the timed advance call; only the
-            // engine tick itself is measured (no hash/clone/encode/presentation).
+            // Positions are gathered before the timed advance call; the tick,
+            // the dense clone, the post-tick hash and the checkpoint encode
+            // are each timed separately below (presentation stays excluded).
             let player_inputs = if frame % 25 == 0 {
                 let sign = if (frame / 25) % 2 == 0 { 48.0 } else { -48.0 };
                 seat_pcs
@@ -1866,6 +1920,14 @@ fn stock_five_player_navigation_tick_cost() {
                 SimulationFrameInput::from_player_inputs(player_inputs)
             }
             .with_post_initialize(frame == 0);
+            // Dense pre-tick checkpoint, mirroring `RewindBuffer::begin_frame`.
+            let clone_cpu_started = thread_cpu_ms();
+            let clone_started = std::time::Instant::now();
+            let snapshot = robin_engine::sim_timeline::SimSnapshot::new(frame, &engine);
+            let clone_elapsed = clone_started.elapsed().as_secs_f64() * 1000.;
+            let clone_cpu_elapsed = clone_cpu_started
+                .zip(thread_cpu_ms())
+                .map(|(start, end)| end - start);
             let cpu_started = thread_cpu_ms();
             let started = std::time::Instant::now();
             engine
@@ -1875,10 +1937,66 @@ fn stock_five_player_navigation_tick_cost() {
             let cpu_elapsed = cpu_started
                 .zip(thread_cpu_ms())
                 .map(|(start, end)| end - start);
+            // Post-tick state hash (`advance_frame` computes this internally;
+            // the tick above uses the hash-free variant so the two costs stay
+            // separately attributable).
+            let hash_cpu_started = thread_cpu_ms();
+            let hash_started = std::time::Instant::now();
+            let hash = robin_engine::replay::state_hash(&engine);
+            let hash_elapsed = hash_started.elapsed().as_secs_f64() * 1000.;
+            let hash_cpu_elapsed = hash_cpu_started
+                .zip(thread_cpu_ms())
+                .map(|(start, end)| end - start);
+            hash_checksum ^= std::hint::black_box(hash);
+            // Encode the retained pre-tick checkpoint. Its byte length is
+            // the size proxy for one live dense snapshot; the retained
+            // estimate reported below is 50x the mean encoded length.
+            let encode_cpu_started = thread_cpu_ms();
+            let encode_started = std::time::Instant::now();
+            let encoded = snapshot.engine.encode_native_snapshot();
+            let encode_elapsed = encode_started.elapsed().as_secs_f64() * 1000.;
+            let encode_cpu_elapsed = encode_cpu_started
+                .zip(thread_cpu_ms())
+                .map(|(start, end)| end - start);
+            let encoded_len = std::hint::black_box(encoded.len());
+            drop(encoded);
+            // Sparse-tier proxy on sampled frames only.
+            let mut compressed_sample: Option<(f64, usize)> = None;
+            if frame % 100 == 0 {
+                let compressed_started = std::time::Instant::now();
+                let compressed =
+                    robin_engine::engine::CompressedEngineSnapshot::capture(&snapshot.engine)
+                        .unwrap_or_else(|error| {
+                            panic!("{mission_name}: compressed capture failed: {error}")
+                        });
+                let compressed_elapsed = compressed_started.elapsed().as_secs_f64() * 1000.;
+                compressed_sample = Some((compressed_elapsed, compressed.stored_bytes()));
+            }
+            retained.push_back(snapshot);
+            if retained.len() > robin_engine::sim_timeline::RECENT_TIMELINE_HISTORY_FRAMES {
+                retained.pop_front();
+            }
             if frame >= 25 {
                 timings.push(elapsed);
                 if let Some(cpu) = cpu_elapsed {
                     cpu_timings.push(cpu);
+                }
+                clone_timings.push(clone_elapsed);
+                if let Some(cpu) = clone_cpu_elapsed {
+                    clone_cpu_timings.push(cpu);
+                }
+                encode_timings.push(encode_elapsed);
+                if let Some(cpu) = encode_cpu_elapsed {
+                    encode_cpu_timings.push(cpu);
+                }
+                hash_timings.push(hash_elapsed);
+                if let Some(cpu) = hash_cpu_elapsed {
+                    hash_cpu_timings.push(cpu);
+                }
+                encoded_lens.push(encoded_len);
+                if let Some((compressed_elapsed, stored_bytes)) = compressed_sample {
+                    compressed_timings.push(compressed_elapsed);
+                    compressed_lens.push(stored_bytes);
                 }
             }
         }
@@ -1903,6 +2021,63 @@ fn stock_five_player_navigation_tick_cost() {
         let cpu_p99_ms = percentile(&cpu_timings, 99.0);
         let cpu_p99_9_ms = percentile(&cpu_timings, 99.9);
         let cpu_max_ms = cpu_timings.last().copied();
+        // Dense-pipeline percentiles (wall clock, same nearest-rank rule).
+        fn sorted_stats(sorted: &[f64]) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+            (
+                percentile(sorted, 50.0),
+                percentile(sorted, 95.0),
+                percentile(sorted, 99.0),
+                sorted.last().copied(),
+            )
+        }
+        clone_timings.sort_by(f64::total_cmp);
+        encode_timings.sort_by(f64::total_cmp);
+        hash_timings.sort_by(f64::total_cmp);
+        compressed_timings.sort_by(f64::total_cmp);
+        let (clone_p50_ms, clone_p95_ms, clone_p99_ms, clone_max_ms) = sorted_stats(&clone_timings);
+        let (encode_p50_ms, encode_p95_ms, encode_p99_ms, encode_max_ms) =
+            sorted_stats(&encode_timings);
+        let (hash_p50_ms, hash_p95_ms, hash_p99_ms, hash_max_ms) = sorted_stats(&hash_timings);
+        let (compressed_p50_ms, compressed_p95_ms, compressed_p99_ms, compressed_max_ms) =
+            sorted_stats(&compressed_timings);
+        clone_cpu_timings.sort_by(f64::total_cmp);
+        encode_cpu_timings.sort_by(f64::total_cmp);
+        hash_cpu_timings.sort_by(f64::total_cmp);
+        let (clone_cpu_p50_ms, clone_cpu_p95_ms, clone_cpu_p99_ms, clone_cpu_max_ms) =
+            sorted_stats(&clone_cpu_timings);
+        let (encode_cpu_p50_ms, encode_cpu_p95_ms, encode_cpu_p99_ms, encode_cpu_max_ms) =
+            sorted_stats(&encode_cpu_timings);
+        let (hash_cpu_p50_ms, hash_cpu_p95_ms, hash_cpu_p99_ms, hash_cpu_max_ms) =
+            sorted_stats(&hash_cpu_timings);
+        encoded_lens.sort_unstable();
+        let encoded_mean_bytes = if encoded_lens.is_empty() {
+            None
+        } else {
+            Some(encoded_lens.iter().sum::<usize>() as f64 / encoded_lens.len() as f64)
+        };
+        let encoded_p50_bytes = encoded_lens
+            .get(encoded_lens.len() / 2)
+            .copied()
+            .or_else(|| encoded_lens.first().copied());
+        let encoded_max_bytes = encoded_lens.last().copied();
+        compressed_lens.sort_unstable();
+        let compressed_mean_bytes = if compressed_lens.is_empty() {
+            None
+        } else {
+            Some(compressed_lens.iter().sum::<usize>() as f64 / compressed_lens.len() as f64)
+        };
+        let dense_window = robin_engine::sim_timeline::RECENT_TIMELINE_HISTORY_FRAMES as f64;
+        let (occupied_end, slots_lb_end) = slot_stats(&engine);
+        let rss_after_loop_kb = rss_kb();
+        let retained_len_at_end = retained.len();
+        // Shallow inline size only (Vec/Arc headers inside the snapshot);
+        // NOT a heap estimate -- the encoded length above is the size proxy.
+        let shallow_snapshot_bytes = retained
+            .front()
+            .map(|snapshot| std::mem::size_of_val(snapshot))
+            .unwrap_or(0);
+        drop(retained);
+        let rss_after_retained_drop_kb = rss_kb();
         let pass = wall_p99_ms <= 20.0 && wall_p99_9_ms <= 20.0;
         println!(
             "ROBIN_TICK_BENCH_JSON:{}",
@@ -1922,6 +2097,53 @@ fn stock_five_player_navigation_tick_cost() {
                 "cpu_p99_ms": cpu_p99_ms,
                 "cpu_p99_9_ms": cpu_p99_9_ms,
                 "cpu_max_ms": cpu_max_ms,
+                "dense_window_frames": robin_engine::sim_timeline::RECENT_TIMELINE_HISTORY_FRAMES,
+                "retained_len_at_end": retained_len_at_end,
+                "clone_wall_p50_ms": clone_p50_ms,
+                "clone_wall_p95_ms": clone_p95_ms,
+                "clone_wall_p99_ms": clone_p99_ms,
+                "clone_wall_max_ms": clone_max_ms,
+                "clone_cpu_p50_ms": clone_cpu_p50_ms,
+                "clone_cpu_p95_ms": clone_cpu_p95_ms,
+                "clone_cpu_p99_ms": clone_cpu_p99_ms,
+                "clone_cpu_max_ms": clone_cpu_max_ms,
+                "encode_wall_p50_ms": encode_p50_ms,
+                "encode_wall_p95_ms": encode_p95_ms,
+                "encode_wall_p99_ms": encode_p99_ms,
+                "encode_wall_max_ms": encode_max_ms,
+                "encode_cpu_p50_ms": encode_cpu_p50_ms,
+                "encode_cpu_p95_ms": encode_cpu_p95_ms,
+                "encode_cpu_p99_ms": encode_cpu_p99_ms,
+                "encode_cpu_max_ms": encode_cpu_max_ms,
+                "hash_wall_p50_ms": hash_p50_ms,
+                "hash_wall_p95_ms": hash_p95_ms,
+                "hash_wall_p99_ms": hash_p99_ms,
+                "hash_wall_max_ms": hash_max_ms,
+                "hash_cpu_p50_ms": hash_cpu_p50_ms,
+                "hash_cpu_p95_ms": hash_cpu_p95_ms,
+                "hash_cpu_p99_ms": hash_cpu_p99_ms,
+                "hash_cpu_max_ms": hash_cpu_max_ms,
+                "hash_checksum": hash_checksum,
+                "compressed_capture_samples": compressed_timings.len(),
+                "compressed_wall_p50_ms": compressed_p50_ms,
+                "compressed_wall_p95_ms": compressed_p95_ms,
+                "compressed_wall_p99_ms": compressed_p99_ms,
+                "compressed_wall_max_ms": compressed_max_ms,
+                "encoded_bytes_mean": encoded_mean_bytes,
+                "encoded_bytes_p50": encoded_p50_bytes,
+                "encoded_bytes_max": encoded_max_bytes,
+                "retained_encoded_estimate_mean_bytes": encoded_mean_bytes.map(|mean| mean * dense_window),
+                "retained_encoded_estimate_p50_bytes": encoded_p50_bytes.map(|p50| p50 as f64 * dense_window),
+                "compressed_stored_bytes_mean": compressed_mean_bytes,
+                "retained_compressed_estimate_mean_bytes": compressed_mean_bytes.map(|mean| mean * dense_window),
+                "shallow_snapshot_bytes": shallow_snapshot_bytes,
+                "slots_occupied_start": occupied_start,
+                "slots_occupied_end": occupied_end,
+                "slots_len_lower_bound_start": slots_lb_start,
+                "slots_len_lower_bound_end": slots_lb_end,
+                "rss_before_kb": rss_before_kb,
+                "rss_after_loop_kb": rss_after_loop_kb,
+                "rss_after_retained_drop_kb": rss_after_retained_drop_kb,
                 "budget_ms": 20.0,
                 "pass": pass,
             })
