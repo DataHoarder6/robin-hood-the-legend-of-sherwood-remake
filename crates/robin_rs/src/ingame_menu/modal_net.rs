@@ -97,10 +97,21 @@ impl ModalDismissalGate {
         result: DialogResult,
         net: Option<&ModalNet<'_>>,
     ) -> Option<DialogResult> {
-        assert!(
-            matches!(self.state, DismissalState::Open),
-            "modal already has a local outcome"
-        );
+        if !matches!(self.state, DismissalState::Open) {
+            // Every production caller guards with `is_pending` and drops the
+            // screen/gate once a request completes, so a repeat request here
+            // means the state advanced underneath the caller (a repeated UI
+            // tick after completion, or a second dismissal input in one
+            // frame). The gate's contract is to retain the first outcome
+            // without accepting another, so ignore the repeat (logged once
+            // via `record_error`) and retry delivery of the retained
+            // outcome instead of panicking per-frame UI code.
+            self.record_error(
+                "modal dismissal requested again after a local outcome was already recorded; ignoring repeat request"
+                    .to_owned(),
+            );
+            return self.poll(net);
+        }
         self.network = net.map(|net| (net.instance, net.kind.clone()));
         self.state = DismissalState::Pending { result };
         self.poll(net)
@@ -1037,6 +1048,44 @@ mod tests {
             ),
             other => panic!("expected queued fatal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dismissal_gate_second_request_is_ignored_without_panicking() {
+        let (net, incoming, outgoing) = fixture();
+        let modal = bind_modal(&net, kind(), false);
+        let mut gate = ModalDismissalGate::default();
+        assert_eq!(gate.request(DialogResult::Completed, Some(&modal)), None);
+        assert!(matches!(
+            outgoing.try_recv().unwrap(),
+            NetOutbound::ModalProposal(_)
+        ));
+        // A repeat request (second dismissal input in one frame, or a tick
+        // after the outcome was recorded) must not panic: the first outcome
+        // is retained, no second proposal is sent, and the gate stays
+        // pending on it.
+        assert_eq!(gate.request(DialogResult::Aborted, Some(&modal)), None);
+        assert!(gate.is_pending());
+        assert!(outgoing.try_recv().is_err(), "no second proposal");
+        assert!(
+            gate.last_error
+                .as_ref()
+                .unwrap()
+                .contains("ignoring repeat")
+        );
+        // The retained first outcome is the one the host decision closes on.
+        incoming
+            .send(NetEvent::ModalDecision(engine_multiplayer::ModalDecision {
+                instance: modal.instance(),
+                kind: kind(),
+                result: DialogResult::Completed,
+                decision_frame: 0,
+            }))
+            .unwrap();
+        assert_eq!(gate.poll(Some(&modal)), Some(DialogResult::Completed));
+        // Even after completion, a stray repeat request is a logged no-op.
+        assert_eq!(gate.request(DialogResult::Aborted, Some(&modal)), None);
+        assert!(outgoing.try_recv().is_err());
     }
 
     #[test]
