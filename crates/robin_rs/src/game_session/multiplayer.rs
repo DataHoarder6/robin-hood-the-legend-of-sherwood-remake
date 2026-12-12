@@ -372,8 +372,13 @@ fn duration_from_micros(micros: u128) -> Duration {
     )
 }
 
-/// Attach the host snapshot's exact embedded Spellforge package before the
-/// normal immutable-asset compatibility preflight runs.
+/// Attach the host snapshot's exact embedded Spellforge package.
+///
+/// Production snapshot adoption goes through
+/// [`adopt_snapshot_with_staged_spellforge_runtime`] so a rejected
+/// adoption cannot leave the runtime installed; this direct
+/// stage-and-install form remains for callers that have already
+/// validated the snapshot.
 ///
 /// Peers deliberately do not need a second local copy of a custom-mission
 /// archive: the versioned package bytes are authoritative engine state and
@@ -385,11 +390,32 @@ fn attach_snapshot_spellforge_runtime(
     assets: &mut Arc<LevelAssets>,
     spellforge_enabled: impl FnOnce() -> Result<bool, String>,
 ) -> Result<(), String> {
+    if let Some(runtime) =
+        stage_snapshot_spellforge_runtime(snapshot, assets.as_ref(), spellforge_enabled)?
+    {
+        Arc::make_mut(assets).attachments.spellforge_runtime = Some(runtime);
+    }
+    Ok(())
+}
+
+/// Construct the runtime for a snapshot's Spellforge package *without*
+/// installing it into `assets`.
+///
+/// Constructing `SpellforgeRuntime51` runs the guest entry chunk
+/// (`build_vm` executes the entry top level), so staging does not defer
+/// code execution; it defers *installation into shared assets* until the
+/// snapshot has been adopted successfully. Returns `None` when the
+/// snapshot carries no package or a runtime is already attached.
+fn stage_snapshot_spellforge_runtime(
+    snapshot: &Engine,
+    assets: &LevelAssets,
+    spellforge_enabled: impl FnOnce() -> Result<bool, String>,
+) -> Result<Option<Arc<dyn SpellforgeRuntime>>, String> {
     let Some(package) = snapshot.spellforge_package() else {
-        return Ok(());
+        return Ok(None);
     };
     if assets.attachments.spellforge_runtime.is_some() {
-        return Ok(());
+        return Ok(None);
     }
     if !spellforge_enabled()? {
         return Err(format!(
@@ -403,8 +429,69 @@ fn attach_snapshot_spellforge_runtime(
             .map_err(|error| format!("host package validation failed: {error}"))?,
     );
     runtime.set_name_bindings(assets.scripts.names.as_ref().clone());
-    Arc::make_mut(assets).attachments.spellforge_runtime = Some(runtime);
-    Ok(())
+    Ok(Some(runtime))
+}
+
+/// Why a snapshot could not be adopted under a staged runtime: either
+/// staging it failed, or adoption itself rejected the snapshot.
+#[derive(Debug)]
+enum StagedSnapshotAdoptError {
+    Attach(String),
+    Adopt(robin_engine::engine::SnapshotRestoreError),
+}
+
+/// An adopted snapshot plus the trial assets that carried its staged
+/// runtime. Installing [`Self::trial_assets`] into the live assets is
+/// the caller's explicit final step, taken only once every remaining
+/// validation (adopt, plus any caller-specific post-adopt check) has
+/// passed; a rejected adoption drops the trial untouched.
+struct StagedSnapshotAdoption {
+    engine: Engine,
+    trial_assets: Arc<LevelAssets>,
+    staged_runtime: Option<Arc<dyn SpellforgeRuntime>>,
+}
+
+impl StagedSnapshotAdoption {
+    fn install_into(self, assets: &mut Arc<LevelAssets>) -> Engine {
+        let Self {
+            engine,
+            trial_assets,
+            staged_runtime,
+        } = self;
+        if staged_runtime.is_some() {
+            *assets = trial_assets;
+        }
+        engine
+    }
+}
+
+/// Adopt `snapshot` against a trial clone of `assets` carrying the
+/// staged Spellforge runtime, leaving `assets` unchanged on failure.
+/// Adoption requires the runtime to be present (script preflight
+/// compares it against the snapshot package), so the staged runtime
+/// travels in the trial and reaches the live assets only through
+/// [`StagedSnapshotAdoption::install_into`].
+fn adopt_snapshot_with_staged_spellforge_runtime(
+    snapshot: Engine,
+    assets: &Arc<LevelAssets>,
+    spellforge_enabled: impl FnOnce() -> Result<bool, String>,
+) -> Result<StagedSnapshotAdoption, StagedSnapshotAdoptError> {
+    let staged_runtime =
+        stage_snapshot_spellforge_runtime(&snapshot, assets.as_ref(), spellforge_enabled)
+            .map_err(StagedSnapshotAdoptError::Attach)?;
+    let mut trial_assets = assets.clone();
+    if let Some(runtime) = &staged_runtime {
+        Arc::make_mut(&mut trial_assets)
+            .attachments
+            .spellforge_runtime = Some(runtime.clone());
+    }
+    let engine = Engine::adopt_authoritative_snapshot(snapshot, &trial_assets)
+        .map_err(StagedSnapshotAdoptError::Adopt)?;
+    Ok(StagedSnapshotAdoption {
+        engine,
+        trial_assets,
+        staged_runtime,
+    })
 }
 
 /// Drain pending wire events from the multiplayer transport into current
@@ -1007,57 +1094,56 @@ impl NetDrain<'_> {
                 // snapshot after attaching immutable script/grid/sprite data
                 // once from the locally loaded LevelAssets.
                 let host = &*self.host;
-                if let Err(error) =
-                    attach_snapshot_spellforge_runtime(&snapshot, self.assets, || {
+                let adoption = match adopt_snapshot_with_staged_spellforge_runtime(
+                    snapshot,
+                    self.assets,
+                    || {
                         host.application_context().with_active_profile(|profile| {
                             profile.gameplay_config.enable_spellforge_missions
                         })
-                    })
-                {
-                    return Err(SessionProtocolFailure::SpellforgeAttach {
-                        frame,
-                        detail: error,
-                    }
-                    .into());
-                }
-                match Engine::adopt_authoritative_snapshot(snapshot, self.assets.as_ref()) {
-                    Ok(adopted_engine) => {
-                        self.manager.engine = adopted_engine;
-                        self.admission_events
-                            .push(MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame });
-                        let adopted_hash = robin_engine::replay::state_hash(&self.manager.engine);
-                        tracing::info!(
+                    },
+                ) {
+                    Ok(adoption) => adoption,
+                    Err(StagedSnapshotAdoptError::Attach(error)) => {
+                        return Err(SessionProtocolFailure::SpellforgeAttach {
                             frame,
-                            local_timeline_frame = effective_frame,
-                            bytes = engine_bytes.len(),
-                            adopted_hash = format!("{adopted_hash:016x}"),
-                            "multiplayer: adopting host's engine snapshot"
-                        );
-                        self.effective_frame = frame;
-                        if self.host.transport.net().is_some() {
-                            publish_ready_to_sim(&self.host.transport, frame)?;
+                            detail: error,
                         }
-                        *self.rewind_buffer = RewindBuffer::new();
-                        self.rewind_buffer
-                            .seed_initial_anchor(frame, &self.manager.engine);
-                        self.network.adopt_snapshot(
-                            TimelineFrame::from_wire(frame),
-                            replacing_prediction_future,
-                        );
-                        self.rewrote_sim_state = true;
-                        // Pre-snapshot late inputs in this drain belong to
-                        // the abandoned timeline; drop them instead of
-                        // splicing them into the fresh journal.
-                        self.late_inputs.clear();
+                        .into());
                     }
-                    Err(error) => {
+                    Err(StagedSnapshotAdoptError::Adopt(error)) => {
                         return Err(SessionProtocolFailure::SnapshotIncompatible {
                             frame,
                             source: error,
                         }
                         .into());
                     }
+                };
+                self.manager.engine = adoption.install_into(self.assets);
+                self.admission_events
+                    .push(MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame });
+                let adopted_hash = robin_engine::replay::state_hash(&self.manager.engine);
+                tracing::info!(
+                    frame,
+                    local_timeline_frame = effective_frame,
+                    bytes = engine_bytes.len(),
+                    adopted_hash = format!("{adopted_hash:016x}"),
+                    "multiplayer: adopting host's engine snapshot"
+                );
+                self.effective_frame = frame;
+                if self.host.transport.net().is_some() {
+                    publish_ready_to_sim(&self.host.transport, frame)?;
                 }
+                *self.rewind_buffer = RewindBuffer::new();
+                self.rewind_buffer
+                    .seed_initial_anchor(frame, &self.manager.engine);
+                self.network
+                    .adopt_snapshot(TimelineFrame::from_wire(frame), replacing_prediction_future);
+                self.rewrote_sim_state = true;
+                // Pre-snapshot late inputs in this drain belong to
+                // the abandoned timeline; drop them instead of
+                // splicing them into the fresh journal.
+                self.late_inputs.clear();
             }
             Err(e) => {
                 return Err(if frame_zero {
@@ -1103,44 +1189,44 @@ impl NetDrain<'_> {
             }
         } else {
             let host = &*self.host;
-            if let Err(error) = attach_snapshot_spellforge_runtime(&snapshot, self.assets, || {
-                host.application_context().with_active_profile(|profile| {
-                    profile.gameplay_config.enable_spellforge_missions
-                })
-            }) {
-                return Err(SessionProtocolFailure::InitialSpellforgeAttach(error).into());
-            }
-            match Engine::adopt_authoritative_snapshot(snapshot, self.assets.as_ref()) {
-                Ok(adopted) => {
-                    self.manager.engine = adopted;
-                    self.admission_events
-                        .push(MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame });
-                    let adopted_hash = robin_engine::replay::state_hash(&self.manager.engine);
-                    tracing::info!(
-                        local = format!("{local_hash:016x}"),
-                        snap = format!("{snap_hash:016x}"),
-                        adopted = format!("{adopted_hash:016x}"),
-                        "multiplayer: adopted frame-0 host snapshot after \
-                                 local init diverged"
-                    );
-                    *self.rewind_buffer = RewindBuffer::new();
-                    self.rewind_buffer
-                        .seed_initial_anchor(frame, &self.manager.engine);
-                    self.network.adopt_snapshot(
-                        TimelineFrame::from_wire(frame),
-                        replacing_prediction_future,
-                    );
-                    self.rewrote_sim_state = true;
-                    // Divergent frame-0 adoption replaces the local
-                    // timeline; pre-snapshot late inputs are dropped.
-                    self.late_inputs.clear();
-                    if self.host.transport.net().is_some() {
-                        publish_ready_to_sim(&self.host.transport, frame)?;
+            let adoption =
+                match adopt_snapshot_with_staged_spellforge_runtime(snapshot, self.assets, || {
+                    host.application_context().with_active_profile(|profile| {
+                        profile.gameplay_config.enable_spellforge_missions
+                    })
+                }) {
+                    Ok(adoption) => adoption,
+                    Err(StagedSnapshotAdoptError::Attach(error)) => {
+                        return Err(SessionProtocolFailure::InitialSpellforgeAttach(error).into());
                     }
-                }
-                Err(error) => {
-                    return Err(SessionProtocolFailure::InitialSnapshotIncompatible(error).into());
-                }
+                    Err(StagedSnapshotAdoptError::Adopt(error)) => {
+                        return Err(
+                            SessionProtocolFailure::InitialSnapshotIncompatible(error).into()
+                        );
+                    }
+                };
+            self.manager.engine = adoption.install_into(self.assets);
+            self.admission_events
+                .push(MultiplayerAdmissionEvent::InitialSnapshotAdopted { frame });
+            let adopted_hash = robin_engine::replay::state_hash(&self.manager.engine);
+            tracing::info!(
+                local = format!("{local_hash:016x}"),
+                snap = format!("{snap_hash:016x}"),
+                adopted = format!("{adopted_hash:016x}"),
+                "multiplayer: adopted frame-0 host snapshot after \
+                         local init diverged"
+            );
+            *self.rewind_buffer = RewindBuffer::new();
+            self.rewind_buffer
+                .seed_initial_anchor(frame, &self.manager.engine);
+            self.network
+                .adopt_snapshot(TimelineFrame::from_wire(frame), replacing_prediction_future);
+            self.rewrote_sim_state = true;
+            // Divergent frame-0 adoption replaces the local
+            // timeline; pre-snapshot late inputs are dropped.
+            self.late_inputs.clear();
+            if self.host.transport.net().is_some() {
+                publish_ready_to_sim(&self.host.transport, frame)?;
             }
         }
         Ok(())
@@ -1324,12 +1410,46 @@ impl NetDrain<'_> {
                 let decoded = Engine::decode_native_snapshot(&engine_bytes)
                     .map_err(SessionProtocolFailure::CampaignSnapshotDecode)?;
                 let received_hash = robin_engine::replay::state_hash(&decoded);
-                let adopted = Engine::adopt_authoritative_snapshot(decoded, assets)
-                    .map_err(SessionProtocolFailure::CampaignSnapshotAdopt)?;
+                // Stage the snapshot's Spellforge runtime exactly like
+                // the initial-snapshot paths: a valid package whose
+                // runtime this peer lacks locally is adopted, and the
+                // trial assets are installed only once adoption *and*
+                // the hash check below have passed, so a rejected
+                // prepare leaves the live assets untouched.
+                let adoption = match adopt_snapshot_with_staged_spellforge_runtime(
+                    decoded,
+                    self.assets,
+                    || {
+                        host.application_context().with_active_profile(|profile| {
+                            profile.gameplay_config.enable_spellforge_missions
+                        })
+                    },
+                ) {
+                    Ok(adoption) => adoption,
+                    Err(StagedSnapshotAdoptError::Attach(detail)) => {
+                        return Err(SessionProtocolFailure::CampaignSnapshotAdopt(
+                            robin_engine::engine::SnapshotRestoreError::AttachmentFailure {
+                                detail,
+                            },
+                        )
+                        .into());
+                    }
+                    Err(StagedSnapshotAdoptError::Adopt(error)) => {
+                        return Err(SessionProtocolFailure::CampaignSnapshotAdopt(error).into());
+                    }
+                };
+                let StagedSnapshotAdoption {
+                    engine: adopted,
+                    trial_assets,
+                    staged_runtime,
+                } = adoption;
                 require_protocol(
                     robin_engine::replay::state_hash(&adopted) == received_hash,
                     "campaign transition state changed during level attachment",
                 )?;
+                if staged_runtime.is_some() {
+                    *self.assets = trial_assets;
+                }
                 crate::host::PendingSnapshotTransitionPayload::CampaignExit {
                     exit_code,
                     engine: Some(Box::new(adopted)),
@@ -2103,6 +2223,7 @@ mod story_regression;
 mod tests {
     use super::{
         MultiplayerAdmissionEvent, MultiplayerSessionError, SessionProtocolFailure,
+        StagedSnapshotAdoptError, adopt_snapshot_with_staged_spellforge_runtime,
         attach_snapshot_spellforge_runtime, drain_net_inputs, resolve_publication_preference,
         rewind_from_recent_timeline_history, validate_multiplayer_launch_args,
         validate_preflighted_content,
@@ -2373,6 +2494,84 @@ mod tests {
             .expect_err("disabled Spellforge must reject host package");
         assert!(error.contains("disabled in Gameplay settings"));
         assert!(peer_assets.attachments.spellforge_runtime.is_none());
+    }
+
+    #[test]
+    fn adopt_failure_leaves_assets_spellforge_runtime_unchanged() {
+        let package = spellforge_package("function Initialize() return 0 end");
+        let host_snapshot = |package: SpellforgePackage| {
+            let runtime: std::sync::Arc<dyn SpellforgeRuntime> =
+                std::sync::Arc::new(robin_spellforge::SpellforgeRuntime51::new(package).unwrap());
+            let mut host_assets = LevelAssets::new();
+            host_assets.attachments.spellforge_runtime = Some(runtime);
+            Engine::new_for_test(1024.0, 768.0, Campaign::default(), &mut host_assets)
+                .expect("Spellforge host snapshot")
+        };
+
+        // Forced incompatibility that only adopt-time validation sees:
+        // the peer's loaded level names a mission script the
+        // (scriptless) snapshot omits, so script preflight inside
+        // adoption rejects it after the runtime has been staged.
+        let mut peer_assets = std::sync::Arc::new(LevelAssets::new());
+        std::sync::Arc::make_mut(&mut peer_assets)
+            .scripts
+            .mission_name = Some("foreign-mission".to_owned());
+        let error = adopt_snapshot_with_staged_spellforge_runtime(
+            host_snapshot(package.clone()),
+            &peer_assets,
+            || Ok(true),
+        )
+        .err()
+        .expect("incompatible snapshot must be rejected by adoption");
+        match &error {
+            StagedSnapshotAdoptError::Adopt(detail) => {
+                assert!(
+                    detail.to_string().contains("foreign-mission"),
+                    "rejection must come from adopt-time script preflight: {detail}"
+                );
+            }
+            StagedSnapshotAdoptError::Attach(detail) => {
+                panic!("staging must succeed so adoption is what fails: {detail}");
+            }
+        }
+        assert!(
+            peer_assets.attachments.spellforge_runtime.is_none(),
+            "failed adoption must not install the staged runtime into peer assets"
+        );
+
+        // A compatible snapshot installs the staged runtime on success,
+        // and a second adoption reuses it instead of replacing it.
+        let mut peer_assets = std::sync::Arc::new(LevelAssets::new());
+        let adopted = adopt_snapshot_with_staged_spellforge_runtime(
+            host_snapshot(package.clone()),
+            &peer_assets,
+            || Ok(true),
+        )
+        .expect("compatible snapshot adopts under its staged runtime")
+        .install_into(&mut peer_assets);
+        assert_eq!(adopted.spellforge_package().as_deref(), Some(&package));
+        let installed = peer_assets
+            .attachments
+            .spellforge_runtime
+            .clone()
+            .expect("successful adoption installs the staged runtime");
+        assert_eq!(installed.package(), &package);
+
+        let adopted = adopt_snapshot_with_staged_spellforge_runtime(
+            host_snapshot(package.clone()),
+            &peer_assets,
+            || Ok(true),
+        )
+        .expect("second compatible snapshot adopts with the attached runtime")
+        .install_into(&mut peer_assets);
+        assert_eq!(adopted.spellforge_package().as_deref(), Some(&package));
+        assert!(
+            std::sync::Arc::ptr_eq(
+                &installed,
+                peer_assets.attachments.spellforge_runtime.as_ref().unwrap()
+            ),
+            "runtime must be attached exactly once, not replaced on re-adoption"
+        );
     }
 
     fn transition_engine_with_property_maps(engine: &Engine) -> Engine {

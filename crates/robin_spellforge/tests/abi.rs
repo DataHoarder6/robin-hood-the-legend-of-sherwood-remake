@@ -12,7 +12,11 @@ use wasm_bindgen_test::wasm_bindgen_test;
 fn executable_abi_digest_is_stable() {
     // The pinned identity covers the vendored interpreter, this crate's runtime
     // sources and the engine contract sources, byte for byte. It last moved
-    // when the instruction budget became a non-catchable Rust-side counter,
+    // when snapshot validation began accounting retained failure-record
+    // bytes against the combined snapshot budget and `SpellforgeTape::fail`
+    // began capping the diagnostic message/traceback it retains (both in
+    // the hashed engine contract sources). Before that it moved when the
+    // instruction budget became a non-catchable Rust-side counter,
     // allocation-limit pre-checks were added to the string/table stdlib, and
     // gcinfo/print/newproxy were stripped from the guest surface. Packages
     // built against the earlier runtime are deliberately not admitted.
@@ -20,7 +24,7 @@ fn executable_abi_digest_is_stable() {
     // a previous ABI merely because some edits are behavior-preserving.
     assert_eq!(
         spellforge_vm_abi(),
-        "spellforge-v1-sha256:540d198971726040694e74fd7488d155c672527eb91ed73fa671266fdc8fd0d4"
+        "spellforge-v1-sha256:11760fb54014286416b57aae995c811c26b889a9d03c54aa0e543dc757d5701a"
     );
 }
 

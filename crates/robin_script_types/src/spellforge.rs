@@ -36,6 +36,20 @@ pub const SPELLFORGE_EVENT_NATIVE_CALL_LIMIT: usize = 65_536;
 pub const SPELLFORGE_EVENT_TRANSCRIPT_ENTRY_LIMIT: usize = 131_072;
 pub const SPELLFORGE_ARGUMENT_WORD_LIMIT: usize = 256;
 pub const SPELLFORGE_TAPE_STRING_BYTE_LIMIT: usize = 4 * 1024;
+/// Ceiling for the diagnostic failure record retained by
+/// [`SpellforgeTape::fail`]. Honest records are a few KiB at most: engine
+/// message prefixes plus VM messages, whose rendered tracebacks collapse
+/// past ~22 levels (rilua `generate_traceback_raw`), while the VM
+/// call-stack ceiling is 20_000 frames (rilua `MAXCALLS`) and production
+/// traceback vectors are empty or a single syntax frame. The cap keeps a
+/// guest that errors with a multi-MiB string (the VM heap limit is the
+/// 16 MiB package source limit) from retaining a record that taxes every
+/// tape clone/hash or pushes the combined snapshot over its limit.
+/// Snapshot validation still rejects crafted records that bypass
+/// `fail()` (e.g. decoded straight from the wire).
+pub const SPELLFORGE_FAILURE_BYTE_LIMIT: u64 = 1024 * 1024;
+pub const SPELLFORGE_FAILURE_MESSAGE_BYTE_LIMIT: usize = 64 * 1024;
+pub const SPELLFORGE_FAILURE_TRACEBACK_FRAME_LIMIT: usize = 20_000;
 /// Maximum combined uncompressed Lua source retained by one canonical
 /// package. These wire limits live in the engine so replay/save/network
 /// admission can reject hostile serialized packages before constructing a VM.
@@ -801,6 +815,123 @@ pub struct SpellforgeTape {
     pub failure: Option<SpellforgeGuestError>,
 }
 
+/// Canonical retained bytes for an invocation, mirroring
+/// `accounting::measure_invocation_unchecked`.
+fn accounted_invocation_bytes(invocation: &SpellforgeInvocation) -> u64 {
+    let mut total = 1_u64;
+    match &invocation.target {
+        SpellforgeTarget::Global => {}
+        SpellforgeTarget::Actor { class, .. }
+        | SpellforgeTarget::Target { class, .. }
+        | SpellforgeTarget::Scroll { class, .. }
+        | SpellforgeTarget::Zone { class, .. } => {
+            total = total
+                .saturating_add(accounted_string_bytes(class))
+                .saturating_add(4);
+        }
+        SpellforgeTarget::Waypoint { class, .. } => {
+            total = total
+                .saturating_add(accounted_string_bytes(class))
+                .saturating_add(3);
+        }
+    }
+    total
+        .saturating_add(accounted_string_bytes(&invocation.event))
+        .saturating_add(8)
+        .saturating_add((invocation.args.len() as u64).saturating_mul(4))
+        .saturating_add(8)
+}
+
+fn accounted_trace_frame_bytes(frame: &SpellforgeTraceFrame) -> u64 {
+    let mut total = 8_u64
+        .saturating_add(accounted_string_bytes(&frame.source))
+        .saturating_add(4)
+        .saturating_add(1);
+    if let Some(function) = &frame.function {
+        total = total.saturating_add(accounted_string_bytes(function));
+    }
+    total
+}
+
+/// Canonical retained bytes of a retained failure record. The failure is
+/// cloned with every tape clone (per-frame checks and rollback), so its
+/// bytes count against the same combined snapshot budget as the package
+/// and journal.
+fn failure_accounted_bytes(failure: &SpellforgeGuestError) -> u64 {
+    let mut total = 1_u64
+        .saturating_add(1)
+        .saturating_add(accounted_string_bytes(&failure.message))
+        .saturating_add(8);
+    if let Some(invocation) = &failure.invocation {
+        total = total.saturating_add(accounted_invocation_bytes(invocation));
+    }
+    for frame in &failure.traceback {
+        total = total.saturating_add(accounted_trace_frame_bytes(frame));
+    }
+    total
+}
+
+fn truncate_string_to_bytes(value: &mut String, max_bytes: usize) {
+    if value.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.truncate(end);
+}
+
+/// Bound a failure record produced locally before it is retained on the
+/// tape. Per-part caps mirror the honest production shapes (see the
+/// `SPELLFORGE_FAILURE_*` constants); the retained total is then fitted
+/// to [`SPELLFORGE_FAILURE_BYTE_LIMIT`] by dropping outermost traceback
+/// frames and finally shrinking the message. Honest records never reach
+/// any cap, so this only truncates diagnostic text of pathological
+/// failures. Invocations were already validated to the tape limits
+/// before execution, so those caps are no-ops for engine-produced
+/// records.
+fn cap_failure_for_tape(failure: &mut SpellforgeGuestError) {
+    truncate_string_to_bytes(&mut failure.message, SPELLFORGE_FAILURE_MESSAGE_BYTE_LIMIT);
+    failure
+        .traceback
+        .truncate(SPELLFORGE_FAILURE_TRACEBACK_FRAME_LIMIT);
+    for frame in &mut failure.traceback {
+        truncate_string_to_bytes(&mut frame.source, SPELLFORGE_TAPE_STRING_BYTE_LIMIT);
+        if let Some(function) = &mut frame.function {
+            truncate_string_to_bytes(function, SPELLFORGE_TAPE_STRING_BYTE_LIMIT);
+        }
+    }
+    if let Some(invocation) = &mut failure.invocation {
+        truncate_string_to_bytes(&mut invocation.event, SPELLFORGE_TAPE_STRING_BYTE_LIMIT);
+        invocation.args.truncate(SPELLFORGE_ARGUMENT_WORD_LIMIT);
+        match &mut invocation.target {
+            SpellforgeTarget::Global => {}
+            SpellforgeTarget::Actor { class, .. }
+            | SpellforgeTarget::Target { class, .. }
+            | SpellforgeTarget::Scroll { class, .. }
+            | SpellforgeTarget::Zone { class, .. }
+            | SpellforgeTarget::Waypoint { class, .. } => {
+                truncate_string_to_bytes(class, SPELLFORGE_TAPE_STRING_BYTE_LIMIT);
+            }
+        }
+    }
+    let mut accounted = failure_accounted_bytes(failure);
+    while accounted > SPELLFORGE_FAILURE_BYTE_LIMIT {
+        match failure.traceback.pop() {
+            Some(frame) => {
+                accounted = accounted.saturating_sub(accounted_trace_frame_bytes(&frame));
+            }
+            None => break,
+        }
+    }
+    if accounted > SPELLFORGE_FAILURE_BYTE_LIMIT {
+        let excess = accounted.saturating_sub(SPELLFORGE_FAILURE_BYTE_LIMIT) as usize;
+        let target = failure.message.len().saturating_sub(excess);
+        truncate_string_to_bytes(&mut failure.message, target);
+    }
+}
+
 impl SpellforgeTape {
     pub fn initialize(&mut self, package: SpellforgePackage) -> Result<(), String> {
         package.validate_wire()?;
@@ -820,8 +951,9 @@ impl SpellforgeTape {
         }
     }
 
-    pub fn fail(&mut self, failure: SpellforgeGuestError) {
+    pub fn fail(&mut self, mut failure: SpellforgeGuestError) {
         if self.failure.is_none() {
+            cap_failure_for_tape(&mut failure);
             self.failure = Some(failure);
         }
     }
@@ -844,8 +976,16 @@ impl SpellforgeTape {
 
     fn validate_snapshot_with_journal(&self, journal: &SpellforgeJournal) -> Result<(), String> {
         journal.validate()?;
+        let failure_bytes = self.failure.as_ref().map_or(0, failure_accounted_bytes);
         match self.package.as_deref() {
-            None if journal.is_empty() => return Ok(()),
+            None if journal.is_empty() => {
+                if failure_bytes > SPELLFORGE_SNAPSHOT_BYTE_LIMIT {
+                    return Err(format!(
+                        "Spellforge tape retains {failure_bytes} failure bytes; snapshot limit is {SPELLFORGE_SNAPSHOT_BYTE_LIMIT}"
+                    ));
+                }
+                return Ok(());
+            }
             None => return Err("Spellforge tape contains events without package bytes".to_owned()),
             Some(package) => {
                 if self.contract_version != SPELLFORGE_CONTRACT_VERSION {
@@ -857,7 +997,8 @@ impl SpellforgeTape {
                 package.validate_wire()?;
                 let snapshot_bytes = package
                     .accounted_bytes()
-                    .saturating_add(journal.usage.retained_bytes);
+                    .saturating_add(journal.usage.retained_bytes)
+                    .saturating_add(failure_bytes);
                 if snapshot_bytes > SPELLFORGE_SNAPSHOT_BYTE_LIMIT {
                     return Err(format!(
                         "Spellforge package and tape retain {snapshot_bytes} bytes; snapshot limit is {SPELLFORGE_SNAPSHOT_BYTE_LIMIT}"
@@ -1199,5 +1340,96 @@ mod tests {
         assert_eq!(decoded, journal);
         assert_eq!(decoded.usage(), journal.usage());
         assert_eq!(decoded.digest(), journal.digest());
+    }
+
+    #[test]
+    fn tape_with_oversize_failure_message_rejected() {
+        // Honest small failure records validate.
+        let mut honest = SpellforgeTape::default();
+        honest.initialize(package()).unwrap();
+        honest.fail(
+            SpellforgeGuestError::new(
+                SpellforgeGuestErrorKind::Budget,
+                "instruction budget exceeded",
+            )
+            .with_invocation(SpellforgeInvocation {
+                target: SpellforgeTarget::Global,
+                event: "Timer".to_owned(),
+                args: Vec::new(),
+                script_this: 0,
+                current_scroll: 0,
+            }),
+        );
+        honest.validate_snapshot().unwrap();
+
+        // A crafted/decoded record (assigned directly, bypassing the
+        // fail()-time cap exactly as snapshot decoding does) must count
+        // against the combined snapshot budget: ~40 MiB of message
+        // exceeds the 32 MiB package+journal+failure limit even though
+        // the package and journal are tiny.
+        let mut crafted = SpellforgeTape::default();
+        crafted.initialize(package()).unwrap();
+        crafted.failure = Some(SpellforgeGuestError::new(
+            SpellforgeGuestErrorKind::Runtime,
+            "x".repeat(40 * 1024 * 1024),
+        ));
+        let error = crafted.validate_snapshot().unwrap_err();
+        assert!(
+            error.contains("snapshot limit is 33554432"),
+            "oversize failure message must be rejected by the snapshot budget: {error}"
+        );
+
+        // Traceback bytes count too: one giant frame source blows the
+        // same combined budget.
+        let mut crafted_traceback = SpellforgeTape::default();
+        crafted_traceback.initialize(package()).unwrap();
+        crafted_traceback.failure = Some(SpellforgeGuestError {
+            kind: SpellforgeGuestErrorKind::Runtime,
+            message: "boom".to_owned(),
+            invocation: None,
+            traceback: vec![SpellforgeTraceFrame {
+                source: "y".repeat(40 * 1024 * 1024),
+                line: 1,
+                function: None,
+            }],
+        });
+        let error = crafted_traceback.validate_snapshot().unwrap_err();
+        assert!(
+            error.contains("snapshot limit is 33554432"),
+            "oversize traceback must be rejected by the snapshot budget: {error}"
+        );
+    }
+
+    #[test]
+    fn fail_caps_oversize_failure_message_and_traceback() {
+        let mut tape = SpellforgeTape::default();
+        tape.fail(SpellforgeGuestError {
+            kind: SpellforgeGuestErrorKind::Runtime,
+            message: "x".repeat(200 * 1024),
+            invocation: None,
+            traceback: (0..30_000)
+                .map(|_| SpellforgeTraceFrame {
+                    source: "mission.lua".to_owned(),
+                    line: 7,
+                    function: Some("Timer".to_owned()),
+                })
+                .collect(),
+        });
+        let failure = tape.failure.as_ref().unwrap();
+        assert!(
+            failure.message.len() <= SPELLFORGE_FAILURE_MESSAGE_BYTE_LIMIT,
+            "fail() must cap the retained message, got {} bytes",
+            failure.message.len()
+        );
+        assert!(
+            failure.traceback.len() <= SPELLFORGE_FAILURE_TRACEBACK_FRAME_LIMIT,
+            "fail() must cap retained traceback frames, got {}",
+            failure.traceback.len()
+        );
+        assert!(
+            failure_accounted_bytes(failure) <= SPELLFORGE_FAILURE_BYTE_LIMIT,
+            "fail()-retained failure must fit the failure byte ceiling"
+        );
+        tape.validate_snapshot().unwrap();
     }
 }
