@@ -707,3 +707,17 @@ build/release/CI audit; tick hotspot code audit.
   CampaignExit carries no digest by design (next mission re-gates).
   Coordinator fix: Tier-0 soak harness patterns/initializers now forward
   and supply the digest (synthetic peers digest their local assets).
+- **Connect-scrub + legacy modal expects integrated locally**
+  (`9ce430e4d`→`e82b61a03`, `3e69d71e6`→`8b0552917`; coordinator-verified
+  menu 15, modal 70 green; integration push still held for bump window):
+  `?connect=` query ticket path REMOVED (producer search: zero code
+  constructs such URLs; fragment is the only produced channel) and TS
+  capture now scrubs before validating (malformed codes can't linger;
+  stray connect params stripped on boot). Legacy blocking `show_*`
+  adapters no longer panic on presentation failure: shared
+  `present_legacy_modal` helper logs + queues deduped fatal + retires the
+  occurrence + completes locally; ModalDismissalGate repeat-request assert
+  converted to logged-ignore (audit found it unreachable, kept defensive).
+  Residual (dispatched): mid-block service errors inside legacy
+  `show_dialogue`/`show_popup_scroll` loops queue the fatal but those
+  loops never pump the mission drain — can still spin on poll==None.

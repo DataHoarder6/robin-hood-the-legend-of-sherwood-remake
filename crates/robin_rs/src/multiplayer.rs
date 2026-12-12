@@ -13,8 +13,11 @@ mod error;
 pub use clock::{ClockError, current_epoch_ms, try_current_epoch_ms};
 pub use error::{MessageError, MultiplayerError, SharedError};
 use robin_engine::multiplayer::NetChannels as EngineNetChannels;
+// AssetsDigestSlot is consumed by the native module (multiplayer feature).
+#[allow(unused_imports)]
+pub(crate) use robin_engine::multiplayer::AssetsDigestSlot;
 pub(crate) use robin_engine::multiplayer::{
-    AssetsDigestSlot, FrameCursor, InitialSnapshot, NetEvent, NetOutbound, STATE_HASH_INTERVAL,
+    FrameCursor, InitialSnapshot, NetEvent, NetOutbound, STATE_HASH_INTERVAL,
 };
 use std::ops::Deref;
 use std::sync::mpsc::{Receiver, Sender};
