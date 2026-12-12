@@ -371,6 +371,26 @@ pub(super) struct ServerPeers {
     pub(super) readiness: ReadyBarrier,
     pub(super) transitions: SnapshotTransitions,
     pub(super) modals: robin_engine::multiplayer::ModalRecoveryState,
+    /// Every host-authoritative `ConnectSeat` this mission transport has
+    /// published, in publication order. A broadcast reaches only the
+    /// writers connected at publication time, so a peer admitted later
+    /// would otherwise never learn that an earlier seat connected into
+    /// the same journal (the Tier-2 late-joiner desync). The opening
+    /// queue replays the relevant slice to the joiner alone; see
+    /// [`ServerPeers::connect_seat_replay`].
+    pub(super) connect_seat_history: Vec<PublishedConnectSeat>,
+}
+
+/// One published seat-connect input with the exact stamps it was
+/// broadcast at, retained for directed replay to later joiners.
+#[derive(Clone, Debug)]
+pub(super) struct PublishedConnectSeat {
+    /// The seat the connect materialises (`ConnectSeat.player_id`).
+    pub(super) seat: u8,
+    pub(super) server_frame: u32,
+    pub(super) origin_frame: u32,
+    pub(super) target_frame: u32,
+    pub(super) input: PlayerInput,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -459,6 +479,7 @@ impl ServerPeers {
             readiness: ReadyBarrier::default(),
             transitions: SnapshotTransitions::default(),
             modals: Default::default(),
+            connect_seat_history: Vec::new(),
         }
     }
 
@@ -468,7 +489,66 @@ impl ServerPeers {
             readiness: ReadyBarrier::default(),
             transitions: SnapshotTransitions::default(),
             modals: Default::default(),
+            // A replacement mission starts a fresh journal: its seats are
+            // re-admitted and their connects are published (and recorded)
+            // afresh in the new transport, never replayed from the old one.
+            connect_seat_history: Vec::new(),
         }
+    }
+
+    pub(super) fn record_connect_seat(&mut self, connect: PublishedConnectSeat) {
+        self.connect_seat_history.push(connect);
+    }
+
+    /// The slice of published connects a newly admitted peer must receive
+    /// in its opening queue, in original stamp order, so its journal
+    /// applies them at their original target frames exactly like the
+    /// incumbents did.
+    ///
+    /// Guards, each load-bearing:
+    /// - Snapshot floor: a connect whose target is before the opening
+    ///   snapshot's frame is already reflected in the adopted snapshot
+    ///   engine (the client retains queued inputs at or after the
+    ///   snapshot frame and treats earlier ones as below its rewind
+    ///   horizon), so replaying it would force a spurious snapshot
+    ///   reconnect instead of joining the journal.
+    /// - Latest connect per seat: a seat admitted more than once (the
+    ///   common case is a reconnect publishing a fresh connect)
+    ///   replays only its newest connect. Engine application is
+    ///   idempotent, and the newest carries the current nickname.
+    /// - Joiner's own connect: skipped when the admission that follows
+    ///   the opening will publish it live to every writer, including
+    ///   the joiner (fresh and parked-reconnect claims). A seat that is
+    ///   already simulation-connected is never republished, so its
+    ///   connect is replayed like everyone else's.
+    /// - A pending snapshot transition suppresses the replay entirely,
+    ///   mirroring the cached-`BeginSim` suppression in the opening:
+    ///   pending participants rejoin through the replacement mission,
+    ///   which publishes its own connects.
+    pub(super) fn connect_seat_replay(
+        &self,
+        joiner_seat: u8,
+        snapshot_frame: Option<u32>,
+        skip_joiner_connect: bool,
+    ) -> Vec<PublishedConnectSeat> {
+        if self.transitions.pending().is_some() {
+            return Vec::new();
+        }
+        let floor = snapshot_frame.unwrap_or(0);
+        let mut latest: std::collections::HashMap<u8, (usize, PublishedConnectSeat)> =
+            std::collections::HashMap::new();
+        for (index, connect) in self.connect_seat_history.iter().enumerate() {
+            if connect.target_frame < floor {
+                continue;
+            }
+            if skip_joiner_connect && connect.seat == joiner_seat {
+                continue;
+            }
+            latest.insert(connect.seat, (index, connect.clone()));
+        }
+        let mut replay: Vec<(usize, PublishedConnectSeat)> = latest.into_values().collect();
+        replay.sort_by_key(|(index, connect)| (connect.target_frame, connect.server_frame, *index));
+        replay.into_iter().map(|(_, connect)| connect).collect()
     }
 
     /// Publish the seats this session's simulation contains.
@@ -1186,19 +1266,29 @@ pub(super) fn publish_connect_seats(context: &ServerContext, seats: Vec<(u8, Str
     for (seat, nickname) in seats {
         let now = context.frame_cursor.load(Ordering::Relaxed);
         let target = now.saturating_add(INPUT_DELAY_FRAMES);
-        broadcast_input(
-            context,
-            now,
-            now,
-            target,
-            PlayerInput::new(
-                PlayerId::HOST,
-                PlayerCommand::ConnectSeat {
-                    player_id: PlayerId(seat),
-                    nickname,
-                },
-            ),
+        let input = PlayerInput::new(
+            PlayerId::HOST,
+            PlayerCommand::ConnectSeat {
+                player_id: PlayerId(seat),
+                nickname,
+            },
         );
+        // Record the exact publication before broadcasting it: a peer
+        // admitted after this broadcast never receives it live, so its
+        // opening replay (see `connect_seat_replay`) is the only copy it
+        // will ever see. Recording under the same session-dispatch
+        // authority as the broadcast keeps history and wire in lockstep.
+        context
+            .peers
+            .lock()
+            .record_connect_seat(PublishedConnectSeat {
+                seat,
+                server_frame: now,
+                origin_frame: now,
+                target_frame: target,
+                input: input.clone(),
+            });
+        broadcast_input(context, now, now, target, input);
     }
 }
 
@@ -1733,6 +1823,35 @@ pub(super) fn prepare_peer_session(
                     .send(message)
                     .map_err(|_| writer_closed("writer queue closed before modal recovery"))?;
             }
+            // Replay the connects published before this peer claimed its
+            // seat, directed at this writer only (incumbents already have
+            // them in their journals and must not receive duplicates).
+            // The stamps are the originals, so the joiner's journal
+            // applies them at the same target frames as everyone else's;
+            // `connect_seat_replay` keeps out everything the opening
+            // snapshot already reflects and everything the admission
+            // following this opening will publish live.
+            // `simulation_seats` reports exactly `sim_connected` for this
+            // seat because the claim just installed its writer: a seat
+            // the admission path will skip (and therefore never
+            // republish) keeps its connect in the replay, a seat it will
+            // admit gets its connect live instead.
+            let joiner_sim_connected = p
+                .sessions
+                .simulation_seats()
+                .any(|&seat| seat == assigned_seat_u8);
+            for connect in
+                p.connect_seat_replay(assigned_seat_u8, snapshot_frame, !joiner_sim_connected)
+            {
+                sender
+                    .send(NetMsg::BroadcastInput {
+                        server_frame: connect.server_frame,
+                        origin_frame: connect.origin_frame,
+                        target_frame: connect.target_frame,
+                        input: connect.input,
+                    })
+                    .map_err(|_| writer_closed("writer queue closed before ConnectSeat replay"))?;
+            }
             if let Some(transition) = p.transitions.pending() {
                 sender
                     .send(NetMsg::PrepareSnapshotTransition {
@@ -1750,9 +1869,7 @@ pub(super) fn prepare_peer_session(
             // second begin from that authority (D26). The claim just installed
             // a writer, so `simulation_seats` reports exactly `sim_connected`
             // for this seat — whether the admission path will skip it.
-            if p.sessions
-                .simulation_seats()
-                .any(|&seat| seat == assigned_seat_u8)
+            if joiner_sim_connected
                 && p.transitions.pending().is_none()
                 && let Some((frame, start_epoch_ms)) = p.readiness.begun
             {

@@ -748,6 +748,252 @@ fn evicted_owner_reclaim_sends_exactly_one_cached_begin() {
     );
 }
 
+/// Tier-2 late-joiner defect: seat 1's `ConnectSeat` is broadcast when seat 1
+/// is admitted, before seat 2 has even claimed its seat. Seat 2's opening
+/// must replay that earlier connect with its ORIGINAL stamp, ahead of its
+/// own live connect and its `BeginSim`, or seat 2's journal diverges from
+/// the host/seat-1 journal at the first hash comparison. The replay is
+/// directed at the joiner only: the incumbent must never receive a second
+/// copy.
+#[test]
+fn late_joiner_opening_replays_prior_connect_seat_with_original_stamp_before_begin_sim() {
+    let (context, _events) = dispatch_test_context();
+    *context.peers.lock() = ServerPeers::new(3);
+    context.frame_cursor.store(1, super::Ordering::Relaxed);
+    let (sender1, mut wire1) = unbounded_channel();
+    let claim1 = {
+        let mut peers = context.peers.lock();
+        peers.readiness.host_frame = Some(1);
+        peers
+            .sessions
+            .claim_seat(PeerOwner::Native([1; 32]), "peer", sender1)
+            .unwrap()
+    };
+    assert_eq!(claim1.seat, 1);
+    super::connect_all_provisional_seats(&context);
+    let mut incumbent_wire = std::iter::from_fn(|| wire1.try_recv().ok()).collect::<Vec<_>>();
+    // The stamp seat 1 (and the host) applied seat 1's connect at: server
+    // frame 1, target frame 1 + INPUT_DELAY_FRAMES.
+    let (stamp_server, stamp_origin, stamp_target) = match incumbent_wire.first() {
+        Some(NetMsg::BroadcastInput {
+            server_frame,
+            origin_frame,
+            target_frame,
+            input,
+        }) => {
+            assert!(
+                matches!(
+                    &input.command,
+                    robin_engine::player_command::PlayerCommand::ConnectSeat {
+                        player_id,
+                        ..
+                    } if player_id.0 == 1
+                ),
+                "seat 1 admission broadcasts its own ConnectSeat first: {incumbent_wire:?}"
+            );
+            (*server_frame, *origin_frame, *target_frame)
+        }
+        other => panic!("seat 1 admission must broadcast its ConnectSeat, got {other:?}"),
+    };
+
+    // A frame-0 opening snapshot: every connect stamped at target 3 is
+    // still in the joiner's future, so the history replay applies.
+    *context
+        .initial_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((0, vec![1, 2, 3]));
+    *context
+        .assets_digest
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some([3; 32]);
+    let (claim2, mut wire2) =
+        super::prepare_peer_session(&context, PeerOwner::Native([2; 32]), "peer2", false).unwrap();
+    assert_eq!(claim2.seat, 2, "the late joiner takes the next seat");
+    {
+        let mut peers = context.peers.lock();
+        peers
+            .sessions
+            .record_ready(claim1.seat, claim1.generation, 0)
+            .unwrap();
+        peers
+            .sessions
+            .record_ready(claim2.seat, claim2.generation, 0)
+            .unwrap();
+    }
+    super::retry_begin_sim(&context);
+
+    let joiner_wire = std::iter::from_fn(|| wire2.try_recv().ok()).collect::<Vec<_>>();
+    incumbent_wire.extend(std::iter::from_fn(|| wire1.try_recv().ok()));
+    let connect_index = |messages: &[NetMsg], seat: u8| {
+        messages.iter().position(|message| {
+            matches!(
+                message,
+                NetMsg::BroadcastInput { input, .. }
+                    if matches!(
+                        &input.command,
+                        robin_engine::player_command::PlayerCommand::ConnectSeat {
+                            player_id,
+                            ..
+                        } if player_id.0 == seat
+                    )
+            )
+        })
+    };
+    let welcome = joiner_wire
+        .iter()
+        .position(|message| matches!(message, NetMsg::Welcome { .. }))
+        .expect("opening queues Welcome to the joiner");
+    let replayed_seat1 = connect_index(&joiner_wire, 1).unwrap_or_else(|| {
+        panic!(
+            "late joiner must receive seat 1's ConnectSeat replayed in its opening; \
+             joiner wire was {joiner_wire:?}"
+        )
+    });
+    let live_own = connect_index(&joiner_wire, 2)
+        .expect("the joiner's own connect is published live after its opening");
+    let begin = joiner_wire
+        .iter()
+        .position(|message| matches!(message, NetMsg::BeginSim { .. }))
+        .expect("the ready barrier releases BeginSim to the joiner");
+    assert!(
+        welcome < replayed_seat1 && replayed_seat1 < live_own && live_own < begin,
+        "opening order must be Welcome -> replayed ConnectSeat(seat 1) -> \
+         live ConnectSeat(seat 2) -> BeginSim; joiner wire indices \
+         welcome={welcome} replay={replayed_seat1} own={live_own} begin={begin}: {joiner_wire:?}"
+    );
+    match &joiner_wire[replayed_seat1] {
+        NetMsg::BroadcastInput {
+            server_frame,
+            origin_frame,
+            target_frame,
+            input,
+        } => {
+            assert_eq!(
+                (*server_frame, *origin_frame, *target_frame),
+                (stamp_server, stamp_origin, stamp_target),
+                "the replayed connect keeps its original stamps, not join-time stamps"
+            );
+            assert!(
+                matches!(
+                    &input.command,
+                    robin_engine::player_command::PlayerCommand::ConnectSeat {
+                        player_id,
+                        nickname,
+                    } if player_id.0 == 1 && nickname == "peer"
+                ),
+                "the replayed connect names seat 1 with its admitted nickname: {input:?}"
+            );
+        }
+        other => panic!("replayed seat-1 connect must be a BroadcastInput, got {other:?}"),
+    }
+    let incumbent_seat1_connects = incumbent_wire
+        .iter()
+        .filter(|message| {
+            matches!(
+                message,
+                NetMsg::BroadcastInput { input, .. }
+                    if matches!(
+                        &input.command,
+                        robin_engine::player_command::PlayerCommand::ConnectSeat {
+                            player_id,
+                            ..
+                        } if player_id.0 == 1
+                    )
+            )
+        })
+        .count();
+    assert_eq!(
+        incumbent_seat1_connects, 1,
+        "the joiner-only replay must not duplicate seat 1's connect for incumbents: \
+         {incumbent_wire:?}"
+    );
+}
+
+/// The replay selector's guards: the snapshot floor keeps already-reflected
+/// connects out (a sub-horizon replay would force a reconnect loop), the
+/// joiner's own connect is skipped only when the following admission will
+/// publish it live, each seat replays only its newest connect, and a
+/// pending snapshot transition suppresses the replay like it suppresses
+/// the cached `BeginSim`.
+#[test]
+fn connect_seat_replay_respects_snapshot_floor_latest_per_seat_and_transition() {
+    use robin_engine::player_command::{PlayerCommand, PlayerInput};
+    let connect = |seat: u8, target_frame: u32| super::PublishedConnectSeat {
+        seat,
+        server_frame: target_frame - 2,
+        origin_frame: target_frame - 2,
+        target_frame,
+        input: PlayerInput::new(
+            PlayerId::HOST,
+            PlayerCommand::ConnectSeat {
+                player_id: PlayerId(seat),
+                nickname: format!("seat{seat}"),
+            },
+        ),
+    };
+    let seats_and_targets = |replay: &[super::PublishedConnectSeat]| {
+        replay
+            .iter()
+            .map(|published| (published.seat, published.target_frame))
+            .collect::<Vec<_>>()
+    };
+    let mut peers = ServerPeers::new(3);
+    peers.record_connect_seat(connect(1, 3));
+    peers.record_connect_seat(connect(2, 3));
+    // Seat 1 reconnects much later: only this newest connect may replay.
+    peers.record_connect_seat(connect(1, 42));
+
+    assert_eq!(
+        seats_and_targets(&peers.connect_seat_replay(2, Some(0), true)),
+        vec![(1, 42)],
+        "a fresh/reconnecting joiner's own connect is published live after the \
+         opening, so the replay carries only the other seats' latest connects"
+    );
+    assert_eq!(
+        seats_and_targets(&peers.connect_seat_replay(2, Some(0), false)),
+        vec![(2, 3), (1, 42)],
+        "a joiner whose seat is already simulation-connected is never \
+         republished, so its own connect replays too, in stamp order"
+    );
+    assert_eq!(
+        seats_and_targets(&peers.connect_seat_replay(2, Some(42), false)),
+        vec![(1, 42)],
+        "the snapshot floor is inclusive: a connect at the snapshot frame is \
+         not yet reflected in the adopted engine and must still replay"
+    );
+    assert!(
+        peers.connect_seat_replay(2, Some(43), false).is_empty(),
+        "connects before the snapshot frame are already in the adopted \
+         snapshot; replaying them would land below the rewind horizon"
+    );
+    assert_eq!(
+        seats_and_targets(&peers.connect_seat_replay(2, None, true)),
+        vec![(1, 42)],
+        "with no opening snapshot the local engine starts at frame 0, so \
+         every published connect is still in the joiner's future"
+    );
+
+    peers.transitions.begin(PendingSnapshotTransition {
+        id: robin_engine::multiplayer::SnapshotTransitionId {
+            session_id: robin_engine::multiplayer::MultiplayerSessionId([4; 32]),
+            sequence: 1,
+        },
+        payload: robin_engine::multiplayer::SnapshotTransitionPayload::Save {
+            mission_id: 7,
+            save_bytes: vec![1],
+        },
+        awaiting: HashSet::from([1]),
+        answered: HashSet::new(),
+        started_ms: 0,
+        deadline_ms: u64::MAX,
+    });
+    assert!(
+        peers.connect_seat_replay(2, Some(0), false).is_empty(),
+        "a pending snapshot transition suppresses the replay, exactly like \
+         the cached BeginSim in the same opening"
+    );
+}
+
 /// An opening snapshot must carry the host's sealed assets digest. With a
 /// cached snapshot but no seal, the opening fails loudly and the claimed
 /// seat is released rather than left held by a peer that never got in.
