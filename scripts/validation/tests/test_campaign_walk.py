@@ -2569,6 +2569,56 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         suite.ScenarioRun.note_entered_missions(run)
         self.assertEqual(run.choices[0]["entered_idx"], 20)
 
+    def test_start_mission_press_claimed_by_temp_gate_is_reclicked(self):
+        # H39 @ c15830da9: after the Pseudo resolved, mission 36 was
+        # admitted and its team deployed, the driver clicked StartMission
+        # once at (999,125) and waited 90s for a confirmation that never
+        # opened — the press frame's hourglass temp-disable
+        # (`is_pc_guarded`) closed the click gate, so the rail claimed
+        # the pixels instead of activating the control. A lost press
+        # must be re-pressed boundedly while the surface still offers
+        # the control enabled; a press that opens the dialog is never
+        # repeated.
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", display=":99")
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.run = Path("/tmp/evidence")
+        clicks = []
+        rect = {"x": 979, "y": 105, "w": 41, "h": 41}
+
+        def answer(peer, path, body, description):
+            if path == "/state":
+                return {"frame": 1150, "map": "sherwood",
+                        "multiplayer": {"admission": "running"},
+                        "campaign": {"current_mission": 36,
+                                     "next_mission_idx": None}}
+            # First press: claimed by the temp gate (confirmation stays
+            # None). Second press: the dialog opens.
+            return {"sherwood_hud": {
+                "start_mission": rect,
+                "start_mission_enabled": True,
+                "confirmation": "start_mission" if len(clicks) >= 2 else None}}
+
+        run.answer = mock.Mock(side_effect=answer)
+        run.hq_surface = mock.Mock(
+            side_effect=lambda peer, description: answer(
+                peer, "/host-debug", None, description)["sherwood_hud"])
+        run.dismiss_held_surface = mock.Mock(return_value=((None, 0.0), 0))
+        keys = []
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite.input_worker, "client_xtest_click",
+                                  lambda display, x, y, evidence, button=1:
+                                  clicks.append((x, y))), \
+                mock.patch.object(suite.input_worker, "client_key",
+                                  lambda display, name, evidence:
+                                  keys.append(name)):
+            run.start_mission_from_hq(host, 36)
+        self.assertEqual(clicks, [(999, 125), (999, 125)])
+        self.assertEqual(keys, ["Return"])
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_start_mission_reclicked", names)
+        self.assertIn("hq_start_mission_entered", names)
+
     def tracking_answer(self, deployment):
         """An `answer` that publishes the posted selection like the engine.
 

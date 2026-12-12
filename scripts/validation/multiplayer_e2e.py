@@ -3204,18 +3204,42 @@ class ScenarioRun:
             raise RuntimeError(
                 f"{host.name}: /host-debug published no usable StartMission rect: {surface!r}")
         point = (rect["x"] + rect["w"] // 2, rect["y"] + rect["h"] // 2)
-        input_worker.client_xtest_click(host.display, point[0], point[1], self.run)
-        self.events.event("hq_start_mission_clicked", peer=host.name,
-                          rect=rect, point=list(point))
-        deadline = time.monotonic() + BARRIER_DEADLINE_S
-        while time.monotonic() < deadline:
-            surface = self.hq_surface(host, "StartMission confirmation readback")
-            if isinstance(surface, dict) and surface.get("confirmation") == "start_mission":
-                break
-            time.sleep(0.1)
-        else:
-            raise ScenarioDeadline(
-                f"{host.name}: the StartMission click opened no Yes/No confirmation")
+        # One press can be consumed without opening the dialog: the
+        # hourglass temp-disable (`is_pc_guarded`) closes the click gate
+        # for the exact frame the press lands on, and the rail then claims
+        # the pixels instead of activating the control. The readiness
+        # readback above cannot promise the gate stays open until the
+        # press frame. Re-press boundedly while the surface still offers
+        # the control enabled and no confirmation owns input — the same
+        # bounded re-post discipline the Pseudo deployment walk uses.
+        # A press that opens the dialog is never repeated: the loop exits
+        # on `confirmation == "start_mission"` before any further click.
+        click_deadline = time.monotonic() + BARRIER_DEADLINE_S
+        clicks = 0
+        while True:
+            input_worker.client_xtest_click(host.display, point[0], point[1], self.run)
+            clicks += 1
+            self.events.event("hq_start_mission_clicked", peer=host.name,
+                              rect=rect, point=list(point), attempt=clicks)
+            confirm_deadline = time.monotonic() + HQ_SELECTION_PROOF_WINDOW_S
+            while time.monotonic() < confirm_deadline:
+                surface = self.hq_surface(host, "StartMission confirmation readback")
+                if isinstance(surface, dict) and surface.get("confirmation") == "start_mission":
+                    break
+                time.sleep(0.1)
+            else:
+                surface = self.hq_surface(host, "StartMission re-click surface")
+                if (isinstance(surface, dict)
+                        and surface.get("start_mission_enabled")
+                        and time.monotonic() < click_deadline):
+                    self.events.event("hq_start_mission_reclicked", peer=host.name,
+                                      mission_idx=index, attempt=clicks,
+                                      surface=surface)
+                    continue
+                raise ScenarioDeadline(
+                    f"{host.name}: the StartMission click opened no Yes/No "
+                    f"confirmation after {clicks} press(es)")
+            break
         input_worker.client_key(host.display, "Return", self.run)
         self.events.event("hq_start_mission_confirmed", peer=host.name)
         deadline = time.monotonic() + BARRIER_DEADLINE_S
