@@ -396,6 +396,25 @@ impl HeadlessMission {
             .lifecycle_mut()
             .trace(FrameContractStage::Pacing);
         let world_view = self.runtime.world.view();
+        // A headless multiplayer host must not free-run: at a 0ms frame
+        // target it advances hundreds of frames per wall-clock second,
+        // every host clock sample lands beyond each peer's prediction
+        // window (+25 frames), the peer drops them all, and it freezes at
+        // the prediction limit forever (the Tier-2 headless deadlock).
+        // There is no slowest-peer progress signal at this layer to pace
+        // against (peers publish no periodic frame reports), so the host
+        // paces exactly like a graphical host — realtime frame target,
+        // unless `--fast-forward` or engine fast-forward says otherwise —
+        // which keeps its clock inside the window of any peer running at
+        // wall-clock rate. A peer slower than that can still drift out of
+        // the window; the timing owner's repeated-rejection resync latch
+        // is the safety net that re-anchors it by snapshot instead of
+        // freezing. Single-player/replay headless (no session) and
+        // multiplayer peers keep the free-running local target; the peer's
+        // host deadline governs its pacing as before.
+        let multiplayer_host = world_view.host.transport.net().is_some()
+            && world_view.host.transport.local_seat()
+                == robin_engine::player_command::PlayerId::HOST;
         let host_deadline_ms = if world_view.host.transport.net().is_some()
             && world_view.host.transport.local_seat()
                 != robin_engine::player_command::PlayerId::HOST
@@ -415,7 +434,7 @@ impl HeadlessMission {
             crate::window::process_uptime_ms(),
             FramePacing {
                 fast_forward_requested: args.config.cli.fast_forward,
-                headless: true,
+                headless: !multiplayer_host,
                 engine_fast_forward: world_view.manager.engine.is_fast_forward(),
                 slow_motion: world_view.host.frontend.slow_motion,
                 host_deadline_ms,
@@ -966,6 +985,99 @@ mod tests {
                 .commands_for(0)
                 .map(|commands| commands.len()),
             Some(1)
+        );
+    }
+
+    /// Minimal headless mission over a fresh engine, parameterized only by
+    /// the host transport (no session vs. multiplayer host session) for the
+    /// pacing probe below.
+    fn pacing_probe_mission(host: Host) -> HeadlessMission {
+        let (engine, level_assets) = robin_engine::test_support::fresh_engine_sized(640.0, 480.0);
+        let assets = Arc::new(level_assets);
+        let manager = EngineManager::new(engine);
+        let control = MissionControl::new(
+            false,
+            manager.engine.weather().night_color,
+            manager.engine.weather().ambiance,
+        );
+        let timeline = TimelineRuntime::new(
+            ReplayAndRollback {
+                recording_control: Arc::<crate::replay_service::ReplayService>::default()
+                    .recording(),
+                recorder: None,
+                player: None,
+                rollback_checker: None,
+                rewind_buffer: RewindBuffer::new(),
+                start_paused: false,
+            },
+            FrameContract::Headless,
+            false,
+            true,
+        );
+        let runtime = MissionRuntime::new(
+            crate::http_server::SessionIngress::detached_for_test(),
+            MissionWorld::new(host, Game::default(), manager, assets, DevState::default()),
+            timeline,
+            control,
+            None,
+        );
+        HeadlessMission {
+            runtime,
+            policy: HeadlessPolicy::replay_runner(),
+            modals: SessionModalScheduler::default(),
+            scenario: None,
+        }
+    }
+
+    /// The headless MP host must pace like a graphical (realtime) host or
+    /// it free-runs hundreds of frames past every peer's prediction window
+    /// and freezes them all; single-player headless keeps the 0ms
+    /// free-run. Probed through the public per-frame outcome: a sessionless
+    /// mission plans a 0ms sleep on every frame (deterministic — the
+    /// saturating local target), while the multiplayer host plans a
+    /// positive realtime sleep on any frame that completes inside the
+    /// frame budget (retried over a few frames so a loaded host's first
+    /// tick cannot flake the assertion).
+    #[test]
+    fn headless_multiplayer_host_paces_realtime_while_single_player_free_runs() {
+        use super::super::runtime::FrameOutcome;
+
+        let request = crate::main_entry::MissionRequest::default();
+        let sleep_ms = |mission: &mut HeadlessMission| match mission
+            .run_frame(&request)
+            .expect("probe frame succeeds")
+            .outcome
+        {
+            FrameOutcome::Continue { sleep_ms } => sleep_ms,
+            FrameOutcome::Exit(code) => panic!("probe mission exited unexpectedly: {code:?}"),
+        };
+
+        let mut solo = pacing_probe_mission(Host::scratch(640.0, 480.0));
+        for _ in 0..3 {
+            assert_eq!(
+                sleep_ms(&mut solo),
+                0,
+                "single-player headless must keep free-running at a 0ms target"
+            );
+        }
+
+        // The channel ends stay alive for the whole probe (as in
+        // `due_network_commands_are_applied_after_the_headless_checkpoint`);
+        // dropping the outgoing receiver closes the session channel.
+        let (channels, _incoming, _outgoing, _frame_cursor, _initial_snapshot) = NetChannels::new();
+        let mut host = Host::scratch(640.0, 480.0);
+        host.transport = crate::host::HostTransport::test_session(channels, PlayerId::HOST);
+        let mut multiplayer_host = pacing_probe_mission(host);
+        let mut saw_realtime_sleep = false;
+        for _ in 0..10 {
+            if sleep_ms(&mut multiplayer_host) > 0 {
+                saw_realtime_sleep = true;
+                break;
+            }
+        }
+        assert!(
+            saw_realtime_sleep,
+            "a headless multiplayer host must plan realtime sleeps, not free-run"
         );
     }
 
