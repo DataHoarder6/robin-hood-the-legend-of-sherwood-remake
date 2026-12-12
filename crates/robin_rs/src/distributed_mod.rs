@@ -469,6 +469,11 @@ pub fn make_distributed_mod_offer(
         source_url: manifest.source_url.clone(),
         license: manifest.license.clone(),
         host_endpoint_id,
+        // Placeholder: the host replaces this with a fresh nonce when it
+        // sends the offer (server admission). Locally reconstructed offers
+        // (prepared-content comparisons) never cross that boundary, and
+        // offer equality ignores the nonce.
+        possession_nonce: [0; 16],
     };
     offer.validate().map_err(DistributedModError::Manifest)?;
     if offer.encoded_bytes == 0 || offer.encoded_bytes > DISTRIBUTED_MOD_ENCODED_LIMIT as u64 {

@@ -348,6 +348,342 @@ mod tests {
         let _ = (PlayerInput::new(PlayerId(0), PlayerCommand::CrouchDown),);
     }
 
+    /// Content-hosting server for possession-proof tests. The returned
+    /// outbound sender must stay alive for the server's outgoing pump.
+    fn start_hosted_content_test_server(
+        encoded: Vec<u8>,
+    ) -> (
+        crate::multiplayer::native::ServerHandle,
+        Sender<NetOutbound>,
+        Receiver<NetEvent>,
+    ) {
+        let hosted = HostedModContent::from_encoded(encoded).expect("hosted content");
+        let (server_in_tx, server_in_rx) = channel::<NetEvent>();
+        let (server_out_tx, server_out_rx) = channel::<NetOutbound>();
+        let server_cursor = new_frame_cursor();
+        let server_snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let server = start_server_with_key(
+            iroh::SecretKey::generate(),
+            ServerConfig {
+                host_nickname: "host".into(),
+                mission_id: "TestMission".into(),
+                mission_seed: 42,
+                sim_config: robin_engine::engine::SimConfig::default(),
+                speech_timing_locale: None,
+                expected_players: 2,
+                browser_join_enabled: false,
+            },
+            ServerChannels {
+                incoming_tx: server_in_tx,
+                outgoing_rx: server_out_rx,
+                frame_cursor: server_cursor,
+                initial_snapshot: server_snapshot,
+                initial_snapshot_signal: Default::default(),
+                session_seats: Default::default(),
+            },
+            Some(hosted),
+        )
+        .expect("start content server");
+        (server, server_out_tx, server_in_rx)
+    }
+
+    fn connect_content_test_client(
+        server_connect_string: &str,
+    ) -> (
+        ClientHandle,
+        Sender<NetOutbound>,
+        Receiver<NetEvent>,
+        robin_engine::multiplayer::DistributedModOffer,
+    ) {
+        let (in_tx, in_rx) = channel::<NetEvent>();
+        let (out_tx, out_rx) = channel::<NetOutbound>();
+        let client = connect_client_with_key(
+            iroh::SecretKey::generate(),
+            server_connect_string,
+            "alice".into(),
+            in_tx,
+            out_rx,
+        )
+        .expect("connect through content prelude");
+        let offer = client
+            .content_offer()
+            .expect("content offer before Welcome");
+        (client, out_tx, in_rx, offer)
+    }
+
+    /// A possession rejection surfaces as the client's admission startup
+    /// error and never as an admitted session. The server's typed
+    /// `ContentMismatch` also attempts a wire `Reject`, but the connection
+    /// is dropped as the handler returns, so the client reliably observes
+    /// the admission failure (often as connection lost) rather than the
+    /// reason text; the absence of a session and seat is the guarantee.
+    fn await_possession_rejection(client: &ClientHandle) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(error) = client.startup_error() {
+                let message = error.to_string();
+                assert!(
+                    message.contains("admission failed"),
+                    "rejection must fail content admission: {message}"
+                );
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out awaiting possession rejection; session_metadata={:?}",
+                client.session_metadata()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn test_encoded_package() -> (Vec<u8>, [u8; 32]) {
+        let package = test_distributed_mod();
+        let encoded = package.package.encode().expect("encode test full mod");
+        let hash = package.package.manifest.full_mod_sha256;
+        (encoded, hash)
+    }
+
+    #[test]
+    fn fake_client_resume_offset_lie_rejected() {
+        // The verified hole: claim the complete package is already cached
+        // (resume at len) and answer ContentReady without ever downloading.
+        let (encoded, expected_hash) = test_encoded_package();
+        let (server, _server_out, server_in_rx) = start_hosted_content_test_server(encoded.clone());
+        let (mut client, out_tx, _in_rx, _offer) =
+            connect_content_test_client(&server.connect_string());
+        out_tx
+            .send(NetOutbound::ContentRequest(
+                robin_engine::multiplayer::ContentRequest {
+                    full_mod_sha256: expected_hash,
+                    resume_offset: encoded.len() as u64,
+                },
+            ))
+            .expect("lie: complete package already cached");
+        out_tx
+            .send(NetOutbound::ContentReady {
+                full_mod_sha256: expected_hash,
+                possession_proof: [0; 32],
+            })
+            .expect("lie: ready without bytes");
+        await_possession_rejection(&client);
+        assert!(client.session_metadata().is_none(), "no seat without proof");
+        assert!(
+            server_in_rx
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "the lie must not allocate or announce a gameplay seat"
+        );
+        client.shutdown();
+    }
+
+    #[test]
+    fn forged_proof_rejected() {
+        // A proof computed over the wrong bytes (correct nonce, forged
+        // package) must not seat the peer either.
+        let (encoded, expected_hash) = test_encoded_package();
+        let (server, _server_out, server_in_rx) = start_hosted_content_test_server(encoded.clone());
+        let (mut client, out_tx, _in_rx, offer) =
+            connect_content_test_client(&server.connect_string());
+        out_tx
+            .send(NetOutbound::ContentRequest(
+                robin_engine::multiplayer::ContentRequest {
+                    full_mod_sha256: expected_hash,
+                    resume_offset: 0,
+                },
+            ))
+            .expect("request full download");
+        out_tx
+            .send(NetOutbound::ContentReady {
+                full_mod_sha256: expected_hash,
+                possession_proof: robin_engine::multiplayer::content_possession_proof(
+                    &offer.possession_nonce,
+                    b"forged package bytes",
+                ),
+            })
+            .expect("ready with forged proof");
+        await_possession_rejection(&client);
+        assert!(client.session_metadata().is_none());
+        assert!(
+            server_in_rx
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "a forged proof must not allocate a seat"
+        );
+        client.shutdown();
+    }
+
+    #[test]
+    fn honest_full_download_proof_accepted() {
+        let (encoded, expected_hash) = test_encoded_package();
+        let (server, _server_out, server_in_rx) = start_hosted_content_test_server(encoded.clone());
+        let (mut client, out_tx, in_rx, offer) =
+            connect_content_test_client(&server.connect_string());
+        out_tx
+            .send(NetOutbound::ContentRequest(
+                robin_engine::multiplayer::ContentRequest {
+                    full_mod_sha256: expected_hash,
+                    resume_offset: 0,
+                },
+            ))
+            .expect("request full download");
+        let mut downloaded = Vec::new();
+        while downloaded.len() < encoded.len() {
+            match in_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(NetEvent::ContentOffer(_)) => continue,
+                Ok(NetEvent::ContentChunk(robin_engine::multiplayer::ContentChunk {
+                    bytes,
+                    ..
+                })) => downloaded.extend_from_slice(&bytes),
+                Ok(other) => panic!("unexpected pre-admission event {other:?}"),
+                Err(error) => panic!("content transfer timed out: {error}"),
+            }
+        }
+        assert_eq!(downloaded, encoded);
+        out_tx
+            .send(NetOutbound::ContentPrepared {
+                full_mod_sha256: expected_hash,
+                possession_proof: robin_engine::multiplayer::content_possession_proof(
+                    &offer.possession_nonce,
+                    &encoded,
+                ),
+            })
+            .expect("prepared with honest proof");
+        loop {
+            match in_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(NetEvent::Note(note)) if note.contains("without joining a gameplay seat") => {
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error) => panic!("prepared acknowledgement timed out: {error}"),
+            }
+        }
+        assert!(client.session_metadata().is_none());
+        assert!(
+            server_in_rx
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "content preflight must not allocate a seat"
+        );
+        client.shutdown();
+    }
+
+    #[test]
+    fn honest_resume_proof_accepted() {
+        // Resume at len with an honest proof over the cached exact bytes:
+        // no transfer, Welcome and seat follow.
+        let (encoded, expected_hash) = test_encoded_package();
+        let (server, _server_out, _server_in_rx) =
+            start_hosted_content_test_server(encoded.clone());
+        let (mut client, out_tx, in_rx, offer) =
+            connect_content_test_client(&server.connect_string());
+        assert!(matches!(
+            in_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(NetEvent::ContentOffer(seen)) if seen == offer
+        ));
+        out_tx
+            .send(NetOutbound::ContentRequest(
+                robin_engine::multiplayer::ContentRequest {
+                    full_mod_sha256: expected_hash,
+                    resume_offset: encoded.len() as u64,
+                },
+            ))
+            .expect("resume from exact complete package");
+        out_tx
+            .send(NetOutbound::ContentReady {
+                full_mod_sha256: expected_hash,
+                possession_proof: robin_engine::multiplayer::content_possession_proof(
+                    &offer.possession_nonce,
+                    &encoded,
+                ),
+            })
+            .expect("exact cached content ready");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while client.session_metadata().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            client
+                .session_metadata()
+                .expect("admitted Welcome")
+                .mission_id,
+            "TestMission"
+        );
+        assert!(matches!(
+            in_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(NetEvent::AssignedLocalSeat(PlayerId(1))) | Ok(NetEvent::MissionConfig { .. })
+        ));
+        client.shutdown();
+    }
+
+    #[test]
+    fn proof_bound_to_nonce() {
+        // A proof captured from one offer must not replay against the next
+        // offer's fresh nonce.
+        let (encoded, expected_hash) = test_encoded_package();
+        let (server, _server_out, server_in_rx) = start_hosted_content_test_server(encoded.clone());
+        let (mut first, first_out, first_in, first_offer) =
+            connect_content_test_client(&server.connect_string());
+        let captured_proof = robin_engine::multiplayer::content_possession_proof(
+            &first_offer.possession_nonce,
+            &encoded,
+        );
+        first_out
+            .send(NetOutbound::ContentRequest(
+                robin_engine::multiplayer::ContentRequest {
+                    full_mod_sha256: expected_hash,
+                    resume_offset: encoded.len() as u64,
+                },
+            ))
+            .expect("first offer resume");
+        first_out
+            .send(NetOutbound::ContentPrepared {
+                full_mod_sha256: expected_hash,
+                possession_proof: captured_proof,
+            })
+            .expect("first offer prepared");
+        loop {
+            match first_in.recv_timeout(Duration::from_secs(2)) {
+                Ok(NetEvent::Note(note)) if note.contains("without joining a gameplay seat") => {
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error) => panic!("first prepared acknowledgement timed out: {error}"),
+            }
+        }
+        first.shutdown();
+
+        let (mut second, second_out, _second_in, second_offer) =
+            connect_content_test_client(&server.connect_string());
+        assert_ne!(
+            second_offer.possession_nonce, first_offer.possession_nonce,
+            "each offer must carry a fresh nonce"
+        );
+        second_out
+            .send(NetOutbound::ContentRequest(
+                robin_engine::multiplayer::ContentRequest {
+                    full_mod_sha256: expected_hash,
+                    resume_offset: encoded.len() as u64,
+                },
+            ))
+            .expect("second offer resume");
+        second_out
+            .send(NetOutbound::ContentReady {
+                full_mod_sha256: expected_hash,
+                possession_proof: captured_proof,
+            })
+            .expect("replay yesterday's proof");
+        await_possession_rejection(&second);
+        assert!(second.session_metadata().is_none());
+        assert!(
+            server_in_rx
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "a replayed proof must not allocate a seat"
+        );
+        second.shutdown();
+    }
+
     #[test]
     fn host_content_preflight_uses_no_seat_then_exact_resume_reconnects() {
         let package = test_distributed_mod();
@@ -441,6 +777,10 @@ mod tests {
         client_out_tx
             .send(NetOutbound::ContentPrepared {
                 full_mod_sha256: expected_hash,
+                possession_proof: robin_engine::multiplayer::content_possession_proof(
+                    &offer.possession_nonce,
+                    &encoded,
+                ),
             })
             .expect("verified content prepared without a seat");
         assert!(matches!(
@@ -467,10 +807,13 @@ mod tests {
             join_out_rx,
         )
         .expect("reconnect after exact content preflight");
-        assert!(matches!(
-            join_in_rx.recv_timeout(Duration::from_secs(2)),
-            Ok(NetEvent::ContentOffer(seen)) if seen == offer
-        ));
+        // Equality ignores the per-offer nonce; the new nonce is answered
+        // below with a fresh proof over the exact bytes.
+        let seen_offer = match join_in_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(NetEvent::ContentOffer(seen)) => seen,
+            other => panic!("expected content offer on reconnect, got {other:?}"),
+        };
+        assert_eq!(seen_offer, offer);
         join_out_tx
             .send(NetOutbound::ContentRequest(
                 robin_engine::multiplayer::ContentRequest {
@@ -482,6 +825,10 @@ mod tests {
         join_out_tx
             .send(NetOutbound::ContentReady {
                 full_mod_sha256: expected_hash,
+                possession_proof: robin_engine::multiplayer::content_possession_proof(
+                    &seen_offer.possession_nonce,
+                    &encoded,
+                ),
             })
             .expect("exact mounted content ready");
         let deadline = std::time::Instant::now() + Duration::from_secs(2);

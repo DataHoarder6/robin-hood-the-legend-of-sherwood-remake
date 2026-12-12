@@ -1683,13 +1683,29 @@ pub(super) fn release_peer_session(
     }
 }
 
+/// Fresh unpredictable nonce for one content offer. Ambient OS randomness is
+/// correct here (transport admission only, never simulation input), matching
+/// the matchmaking nonce precedent; inventoried in the RNG inventory test.
+#[allow(clippy::disallowed_methods)]
+fn fresh_content_possession_nonce() -> [u8; 16] {
+    loop {
+        let nonce: [u8; 16] = rand::random();
+        if nonce != [0; 16] {
+            return nonce;
+        }
+    }
+}
+
 pub(super) async fn admit_distributed_mod(
     send: &mut SendStream,
     recv: &mut RecvStream,
     content: &HostedModContent,
     host_endpoint_id: String,
 ) -> Result<bool, MultiplayerError> {
-    let offer = content.offer(host_endpoint_id)?;
+    let mut offer = content.offer(host_endpoint_id)?;
+    // Single-use per offer: this nonce lives only for this admission call;
+    // the client's proof must answer it over the canonical bytes.
+    offer.possession_nonce = fresh_content_possession_nonce();
     write_frame_with_timeout(
         send,
         &NetMsg::ContentOffer {
@@ -1779,7 +1795,7 @@ pub(super) async fn admit_distributed_mod(
         }
         offset = end;
     }
-    match read_frame_bounded_with_timeout(
+    let (joining, possession_proof) = match read_frame_bounded_with_timeout(
         recv,
         InboundFramePolicy::ClientToServer,
         CONTENT_READINESS_TIMEOUT,
@@ -1787,16 +1803,14 @@ pub(super) async fn admit_distributed_mod(
     )
     .await?
     {
-        Some(NetMsg::ContentReady { full_mod_sha256 })
-            if full_mod_sha256 == offer.full_mod_sha256 =>
-        {
-            Ok(true)
-        }
-        Some(NetMsg::ContentPrepared { full_mod_sha256 })
-            if full_mod_sha256 == offer.full_mod_sha256 =>
-        {
-            Ok(false)
-        }
+        Some(NetMsg::ContentReady {
+            full_mod_sha256,
+            possession_proof,
+        }) if full_mod_sha256 == offer.full_mod_sha256 => Ok((true, possession_proof)),
+        Some(NetMsg::ContentPrepared {
+            full_mod_sha256,
+            possession_proof,
+        }) if full_mod_sha256 == offer.full_mod_sha256 => Ok((false, possession_proof)),
         Some(NetMsg::ContentReject(robin_engine::multiplayer::ContentReject {
             full_mod_sha256,
             reason,
@@ -1809,7 +1823,24 @@ pub(super) async fn admit_distributed_mod(
         None => Err(MultiplayerError::Handshake(
             "connection closed before content readiness".into(),
         )),
+    }?;
+    // Possession proof, both trust crossings: a seating ContentReady, and a
+    // ContentPrepared that writes the client's cache. The proof must answer
+    // this offer's fresh nonce over the canonical bytes, so claiming
+    // `resume_offset == len` (or any prefix) without holding the package
+    // cannot seat a peer. One SHA-256 pass over at most the 130 MiB package
+    // per admission, negligible next to the transfer it gates.
+    if !robin_engine::multiplayer::verify_content_possession(
+        &offer.possession_nonce,
+        &content.encoded,
+        &possession_proof,
+    ) {
+        let reason = "distributed-mod possession proof mismatch: client did not prove \
+                      possession of the exact canonical package bytes";
+        reject_opening(send, reason).await;
+        return Err(MultiplayerError::ContentMismatch(reason.into()));
     }
+    Ok(joining)
 }
 
 pub(super) async fn reject_opening(send: &mut SendStream, reason: &str) {

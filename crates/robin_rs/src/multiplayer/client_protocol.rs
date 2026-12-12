@@ -231,6 +231,14 @@ impl ClientHandshake {
                         format!("invalid distributed-mod offer: {error}").into(),
                     )
                 })?;
+                // Wire offers must carry the host's fresh possession nonce:
+                // a zero nonce is the locally-reconstructed placeholder and
+                // would make proofs replayable across offers.
+                if offer.possession_nonce == [0; 16] {
+                    return Err(MultiplayerError::ContentMismatch(
+                        "distributed-mod offer carries no possession nonce".into(),
+                    ));
+                }
                 if offer.host_endpoint_id != self.authenticated_host {
                     return Err(MultiplayerError::ContentMismatch(format!(
                         "distributed-mod offer claims host `{}`, but the authenticated iroh endpoint is `{}`",
@@ -396,6 +404,7 @@ mod tests {
             source_url: "https://example.invalid".into(),
             license: "CC0-1.0".into(),
             host_endpoint_id: "endpoint-key".into(),
+            possession_nonce: [7; 16],
         }
     }
 
@@ -600,6 +609,21 @@ mod tests {
             }
             assert!(state.receive(Some(welcome())).is_err());
         }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    fn prelude_rejects_offer_without_a_possession_nonce() {
+        // A zero nonce is the locally-reconstructed placeholder, never a wire
+        // offer: accepting it would let a captured proof replay across offers.
+        let mut no_nonce = offer();
+        no_nonce.possession_nonce = [0; 16];
+        let mut state = ClientHandshake::new("endpoint-key".into(), None);
+        assert!(
+            state
+                .receive(Some(NetMsg::ContentOffer { offer: no_nonce }))
+                .is_err()
+        );
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), test)]

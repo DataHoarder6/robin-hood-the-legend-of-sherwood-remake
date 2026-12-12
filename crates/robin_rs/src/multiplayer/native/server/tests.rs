@@ -1542,6 +1542,7 @@ fn native_server_gameplay_rejects_wrong_direction_messages() {
     assert!(
         validate_server_gameplay_outbound(&super::NetOutbound::ContentPrepared {
             full_mod_sha256: [1; 32],
+            possession_proof: [0; 32],
         })
         .unwrap_err()
         .to_string()

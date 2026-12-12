@@ -62,6 +62,11 @@ pub async fn admit_trusted_distributed_mod(
     channels: &NetChannels,
     offer: &DistributedModOffer,
     purpose: DistributedModAdmissionPurpose,
+    // Slot the transport reads on reconnect to answer the next offer's fresh
+    // possession nonce without re-reading the cache. This workflow publishes
+    // the validated package's possession digest here before acknowledging;
+    // see `ClientSlots::content_possession_digest` in client_session.
+    possession_digest_slot: &std::sync::Arc<std::sync::Mutex<Option<[u8; 32]>>>,
 ) -> Result<AdmittedDistributedMod, String> {
     let (trust_key, _) = offer_trust_identity(offer)?;
     crate::distributed_mod_policy::check_consent(
@@ -187,12 +192,26 @@ pub async fn admit_trusted_distributed_mod(
     admission.mounted()?;
     channels.defer_events(deferred);
     admission.acknowledge()?;
+    // The validated lease holds the exact canonical bytes this client just
+    // proved by hash and mount; answer the offer's fresh possession nonce
+    // from them, and publish the digest so the transport can answer the next
+    // connection's nonce on reconnect (see the slot doc above).
+    // TODO(perf): one extra SHA-256 pass over at most the 130 MiB package at
+    // admission; negligible next to the transfer and mount that precede it.
+    let possession_digest = robin_engine::multiplayer::content_possession_digest(lease.encoded());
+    let possession_proof = robin_engine::multiplayer::content_possession_proof_for_digest(
+        &possession_digest,
+        &offer.possession_nonce,
+    );
+    *possession_digest_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(possession_digest);
     match purpose {
         DistributedModAdmissionPurpose::JoinSession => {
-            channels.send_content_ready(offer.full_mod_sha256)
+            channels.send_content_ready(offer.full_mod_sha256, possession_proof)
         }
         DistributedModAdmissionPurpose::PrepareOnly => {
-            channels.send_content_prepared(offer.full_mod_sha256)
+            channels.send_content_prepared(offer.full_mod_sha256, possession_proof)
         }
     }?;
     Ok(AdmittedDistributedMod {
@@ -374,6 +393,7 @@ mod tests {
             source_url: "https://example.invalid".into(),
             license: "CC0-1.0".into(),
             host_endpoint_id: "host".into(),
+            possession_nonce: [7; 16],
         }
     }
 

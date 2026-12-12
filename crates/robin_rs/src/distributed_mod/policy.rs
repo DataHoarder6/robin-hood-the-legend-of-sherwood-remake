@@ -253,6 +253,7 @@ mod tests {
             source_url: "https://example.invalid".into(),
             license: "CC0-1.0".into(),
             host_endpoint_id: "host".into(),
+            possession_nonce: [7; 16],
         };
         let cached = AdmissionState::new(offer.full_mod_sha256, 4, 4).unwrap();
         assert!(cached.acknowledge().is_err());
