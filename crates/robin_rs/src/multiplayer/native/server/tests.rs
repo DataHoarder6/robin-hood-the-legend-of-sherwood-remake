@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::unbounded_channel;
 
+mod soak_tier1;
+
 // No socket/runtime is needed: tests drive the exact synchronous dispatcher
 // called by run_server_peer_reader after bounded frame decoding.
 fn dispatch_test_context() -> (super::ServerContext, Receiver<NetEvent>) {
