@@ -2626,6 +2626,72 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         self.assertIn("hq_campaign_map_escape", names)
         self.assertIn("hq_start_mission_entered", names)
 
+    def test_start_mission_press_under_pseudo_debrief_is_dismissed_then_reclicked(self):
+        # H39 fresh3 @ b353f6476 (mission 40, second Pseudo): the
+        # conversion reopened the map, its pseudo-debrief timer opened
+        # the PseudoDebrief page, and input_blocker published the bare
+        # family name `sherwood_flow`, so the driver failed fast after
+        # one press. The page advances on Return (Escape is inert
+        # there) and its acknowledgement reopens the map, which Escape
+        # closes. The blocker now names the variant; the driver must
+        # dismiss the debrief, close the map, and re-press — never
+        # guessing, never repeating a press that opened the dialog.
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", display=":99")
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.run = Path("/tmp/evidence")
+        clicks = []
+        rect = {"x": 979, "y": 105, "w": 41, "h": 41}
+        dismissed = {"debrief": False}
+
+        def answer(peer, path, body, description):
+            if path == "/state":
+                return {"frame": 2100, "map": "sherwood",
+                        "multiplayer": {"admission": "running"},
+                        "campaign": {"current_mission": 40,
+                                     "next_mission_idx": None}}
+            # First press: the pseudo debrief owns the frame. After the
+            # Return dismissal the reopened map owns it; after the
+            # Escape close the dialog opens on the re-press.
+            if not dismissed["debrief"]:
+                blocker = "pseudo_debrief"
+            elif len(clicks) >= 2:
+                blocker = None
+            else:
+                blocker = "campaign_map"
+            return {"sherwood_hud": {
+                "start_mission": rect,
+                "start_mission_enabled": True,
+                "input_blocker": blocker,
+                "confirmation": "start_mission" if len(clicks) >= 2 else None}}
+
+        run.answer = mock.Mock(side_effect=answer)
+        run.hq_surface = mock.Mock(
+            side_effect=lambda peer, description: answer(
+                peer, "/host-debug", None, description)["sherwood_hud"])
+        run.dismiss_held_surface = mock.Mock(return_value=((None, 0.0), 0))
+        keys = []
+
+        def client_key(display, name, evidence):
+            keys.append(name)
+            if name == "Return" and not dismissed["debrief"]:
+                dismissed["debrief"] = True
+
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite.input_worker, "client_xtest_click",
+                                  lambda display, x, y, evidence, button=1:
+                                  clicks.append((x, y))), \
+                mock.patch.object(suite.input_worker, "client_key",
+                                  client_key):
+            run.start_mission_from_hq(host, 40)
+        self.assertEqual(clicks, [(999, 125), (999, 125), (999, 125)])
+        self.assertEqual(
+            keys, ["Return", "Escape", "Escape", "Escape", "Escape", "Return"])
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_pseudo_debrief_dismissed", names)
+        self.assertIn("hq_campaign_map_escape", names)
+        self.assertIn("hq_start_mission_entered", names)
+
     def tracking_answer(self, deployment):
         """An `answer` that publishes the posted selection like the engine.
 

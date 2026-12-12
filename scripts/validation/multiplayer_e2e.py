@@ -3231,29 +3231,38 @@ class ScenarioRun:
                 surface = self.hq_surface(host, "StartMission re-click surface")
                 if (isinstance(surface, dict)
                         and surface.get("start_mission_enabled")
-                        and surface.get("input_blocker") == "campaign_map"
+                        and surface.get("input_blocker") in (
+                            "campaign_map", "pseudo_debrief")
                         and time.monotonic() < click_deadline):
                     # The surface has reported the gate open across whole
                     # proof windows of presses, yet no confirmation ever
-                    # owns input, and `/host-debug` now names why: the
-                    # campaign-map overlay still owns the frame (the
-                    # conversion confirmation reopens it, input
-                    # collection is then skipped, and no press reaches
-                    # the rail while the mask stays enabled). The
-                    # driver's direct commit bypassed the map UI, so
-                    # nothing closed it. Close it the player's way:
-                    # Escape finishes the overlay with Quit, which
-                    # returns to Sherwood with the commit standing. The
-                    # overlay may open in walkable-hall mode, where the
-                    # first Escape only leaves the hall (consumed,
-                    # overlay stays up) and the second finishes it —
-                    # send two, one per shape; once closed the presses
-                    # are inert in Sherwood. Any other blocker fails
-                    # fast below naming it, never by guessing presses.
-                    # Bounded by the same deadline.
+                    # owns input, and `/host-debug` now names the flow that
+                    # owns the frame: the conversion confirmation reopened
+                    # the campaign map, its pseudo-debrief timer then opened
+                    # the PseudoDebrief page, and input collection is skipped
+                    # while either is open, so no press reaches the rail
+                    # while the mask stays enabled. The driver's direct
+                    # commit bypassed the map UI, so nothing closed it.
+                    # Close it the player's way, named by the blocker: the
+                    # debriefing page advances on Return (Escape is inert
+                    # there — Cancel is ignored), which acknowledges it and
+                    # reopens the map; the map finishes on Escape → Quit,
+                    # which returns to Sherwood with the commit standing.
+                    # The overlay may open in walkable-hall mode, where the
+                    # first Escape only leaves the hall (consumed, overlay
+                    # stays up) and the second finishes it — send two, one
+                    # per shape; once closed the presses are inert in
+                    # Sherwood. Any other blocker fails fast below naming
+                    # it, never by guessing presses. Bounded by the same
+                    # deadline.
                     self.events.event("hq_start_mission_reclicked", peer=host.name,
                                       mission_idx=index, attempt=clicks,
                                       surface=surface)
+                    if surface.get("input_blocker") == "pseudo_debrief":
+                        input_worker.client_key(host.display, "Return", self.run)
+                        self.events.event("hq_pseudo_debrief_dismissed", peer=host.name,
+                                          mission_idx=index, attempt=clicks)
+                        time.sleep(0.5)
                     input_worker.client_key(host.display, "Escape", self.run)
                     input_worker.client_key(host.display, "Escape", self.run)
                     self.events.event("hq_campaign_map_escape", peer=host.name,
