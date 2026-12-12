@@ -658,6 +658,36 @@ pub(super) async fn await_commit_frame_drains(context: &ServerContext, budget: D
     }
 }
 
+/// Bounded wait for the peer to close its side after a terminal frame
+/// (`ReconnectRequired` or a snapshot commit) was written, before this side
+/// closes the connection.
+///
+/// Writing a frame only buffers it in the local QUIC stack; closing the
+/// connection immediately after can discard buffered-but-undelivered stream
+/// data — the issued `ReconnectRequired` reason was lost exactly that way.
+/// The peer is the only side that can know the frame arrived, and its
+/// session handler closes its connection as soon as it consumes a terminal
+/// frame, so waiting for that close (after the caller finishes the send
+/// stream, making delivery reliable up to it) proves the frame landed. A
+/// peer that never closes is released at the deadline and the caller closes
+/// anyway, mirroring [`await_commit_frame_drains`].
+/// Returns whether the peer closed within the budget.
+pub(super) async fn await_peer_close_before_close(
+    peer_closed: impl std::future::Future<Output = iroh::endpoint::ConnectionError>,
+    budget: Duration,
+) -> bool {
+    match tokio::time::timeout(budget, peer_closed).await {
+        Ok(_) => true,
+        Err(_) => {
+            tracing::warn!(
+                budget_ms = budget.as_millis(),
+                "multiplayer: peer did not close after terminal frame before drain deadline; closing anyway"
+            );
+            false
+        }
+    }
+}
+
 /// Host monotonic milliseconds. Every barrier deadline is expressed in this
 /// clock so tests can advance it without sleeping.
 pub(super) fn elapsed_ms(context: &ServerContext) -> u64 {
@@ -1449,13 +1479,21 @@ pub(super) async fn handle_incoming_peer(
     // from the server's current sim frame at receive time, before
     // broadcasting.  Both halves run in this task via `select!` so
     // either side ending tears the peer down.
+    // A terminal frame (`ReconnectRequired`, or a commit whose drain the
+    // mission runtime has already released) must reach the peer before this
+    // side closes the connection; see `await_peer_close_before_close`.
+    let terminal_frame_written = Arc::new(AtomicBool::new(false));
     let result = {
         let writer = async {
             while let Some(msg) = write_rx.recv().await {
                 let is_commit = matches!(&msg, NetMsg::CommitSnapshotTransition { .. });
+                let is_reconnect_required = matches!(&msg, NetMsg::ReconnectRequired { .. });
                 write_frame(&mut send, &msg).await?;
                 if is_commit {
                     notify_commit_frame_written(&context, assigned_seat.0);
+                }
+                if is_commit || is_reconnect_required {
+                    terminal_frame_written.store(true, Ordering::Release);
                 }
             }
             // Queue closed: seat was dropped (shutdown or cleanup).
@@ -1469,6 +1507,16 @@ pub(super) async fn handle_incoming_peer(
     // bounded drain: nothing more can be delivered on this connection.
     notify_commit_frame_written(&context, assigned_seat.0);
     release_peer_session(&context, assigned_seat, owner, session_generation);
+    if terminal_frame_written.load(Ordering::Acquire) {
+        // The writer queue is drained and every frame up to the terminal one
+        // is buffered on the stream. Finish it so delivery is reliable, then
+        // let the bounded drain prove the peer consumed the terminal frame
+        // (its honest client closes the connection right after) before
+        // closing our side; a peer that never closes is released at the
+        // deadline, exactly like the commit-frame drain.
+        let _ = send.finish();
+        await_peer_close_before_close(conn.closed(), COMMIT_FRAME_DRAIN_TIMEOUT).await;
+    }
     conn.close(CLOSE_GRACEFUL.into(), b"session over");
 
     result
