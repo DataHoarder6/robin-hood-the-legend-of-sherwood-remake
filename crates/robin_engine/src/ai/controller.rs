@@ -884,6 +884,29 @@ impl AiController {
                 .is_none_or(|target| target.get() != id.index())
         };
         self.stimulus_queue.retain(keep);
+        // Live handle fields are resolved every tick (bow tracking reads
+        // `primary_target` through `expect_entity_id_for_index`); a removed
+        // target must leave them here, at the removal seam, or the next
+        // tracking/detection tick panics on the stale handle (observed in
+        // H39 on 7836bd472: `update_bow_defense target handle: missing
+        // entity for raw entity index 60` after the men-to-blazon
+        // conversion removed the tracked PCs).
+        let removed = id.index();
+        let clear = |handle: &mut Option<AiEntityHandle>| {
+            if handle.is_some_and(|h| h.get() == removed) {
+                *handle = None;
+            }
+        };
+        clear(&mut self.primary_target);
+        clear(&mut self.friend_in_trouble);
+        clear(&mut self.detected_body);
+        clear(&mut self.interesting_object);
+        clear(&mut self.antagonist);
+        clear(&mut self.last_stimulus_actor);
+        clear(&mut self.master);
+        clear(&mut self.object_of_desire);
+        clear(&mut self.checkpoint_charly);
+        clear(&mut self.synchronize_charly);
     }
 
     // -- Macro diagnostics --

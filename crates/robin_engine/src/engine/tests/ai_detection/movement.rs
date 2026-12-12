@@ -994,6 +994,56 @@ fn mixed_enemy_walk_rejects_missing_detectable_target_with_context() {
 }
 
 #[test]
+fn removing_an_entity_purges_ai_target_handles_so_bow_tracking_does_not_panic() {
+    use crate::ai::{AiEntityHandle, Substate};
+
+    let (mut engine, assets, observer_id, pc_id, _) = mixed_enemy_fifo_fixture(true);
+    // The conversion shape from H39 on 7836bd472: a bow soldier tracking the
+    // PC being removed still names it in `primary_target`. Removal must
+    // clear the handle at the seam, or the next bow-tracking tick panics
+    // in `expect_entity_id_for_index` (raw index 60 in that run).
+    let Entity::Soldier(observer) = engine.ent_mut(observer_id) else {
+        panic!("bow-tracking observer changed kind")
+    };
+    let ai = observer
+        .npc
+        .ai_brain
+        .enemy_mut()
+        .expect("bow-tracking observer has EnemyAi");
+    ai.base.primary_target = Some(AiEntityHandle::new(pc_id.index()));
+    ai.base.current_substate = Substate::AttackingBowAiming;
+    ai.base.friend_in_trouble = Some(AiEntityHandle::new(pc_id.index()));
+    ai.base.antagonist = Some(AiEntityHandle::new(pc_id.index()));
+
+    engine.remove_entity(pc_id);
+
+    let Entity::Soldier(observer) = engine.ent_mut(observer_id) else {
+        panic!("bow-tracking observer changed kind after removal")
+    };
+    let ai = observer
+        .npc
+        .ai_brain
+        .enemy_mut()
+        .expect("bow-tracking observer has EnemyAi after removal");
+    assert_eq!(
+        ai.base.primary_target, None,
+        "removal must clear a stale primary_target handle"
+    );
+    assert_eq!(
+        ai.base.friend_in_trouble, None,
+        "removal must clear a stale friend_in_trouble handle"
+    );
+    assert_eq!(
+        ai.base.antagonist, None,
+        "removal must clear a stale antagonist handle"
+    );
+
+    crate::sim_rng::with_seed(0xA013_BAD4, |sim| {
+        engine.tick_enemy_ai(TickCtx::new(sim, &assets))
+    });
+}
+
+#[test]
 fn removing_an_entity_purges_detectable_references_so_detection_does_not_panic() {
     use crate::element::DetectableType;
 
