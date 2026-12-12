@@ -353,8 +353,8 @@ impl ClientTransport for NativeClientTransport<'_> {
         post_content_welcome: HANDSHAKE_FRAME_TIMEOUT,
         content_write: Some(CONTENT_TRANSFER_IDLE_TIMEOUT),
         content_chunk_idle: CONTENT_TRANSFER_IDLE_TIMEOUT,
-        content_transfer: CONTENT_DECISION_TIMEOUT,
-        content_decision: None,
+        content_transfer: CONTENT_TRANSFER_TIMEOUT,
+        content_decision: Some(CONTENT_DECISION_TIMEOUT),
         content_readiness: None,
     };
     const CANCELLED: &'static str = "transport cancelled";
