@@ -448,6 +448,14 @@ injected disconnects. It runs in seconds with no sockets, sleeps or game data:
 cargo test -p robin_rs --lib --features multiplayer soak
 ```
 
+The Tier-1 counterpart (`soak_tier1_*` in
+`multiplayer/native/server/tests/soak_tier1.rs`) wraps the channel ends
+around the real iroh transport with the same seeded per-lane fault model
+(control delay-only/FIFO-clamped, gameplay delay/dup with loss only as
+snapshot reconnect, advisory drop/dup) and drives 8 seeds of real loopback
+gameplay, asserting identical stamped broadcast streams at every peer. It
+runs under the same `soak` filter above with no processes or game data.
+
 ### Legacy Linux save fixtures
 
 The five Linux i386 v48 save-parser cases are ignored in the ordinary engine
