@@ -30,6 +30,23 @@ pub(super) enum SherwoodCampaignFlow {
     },
 }
 
+impl SherwoodCampaignFlow {
+    /// The published input-blocker name for this variant, mirroring the
+    /// `mission_ui_owns_input` term that suppresses HUD collection while
+    /// the flow is open. The driver reads this name instead of guessing a
+    /// gesture (H39 mission 40: a bare `sherwood_flow` named neither the
+    /// variant nor its dismissal key).
+    pub(super) fn input_blocker_name(&self) -> &'static str {
+        match self {
+            SherwoodCampaignFlow::Map(_) => "campaign_map",
+            SherwoodCampaignFlow::PseudoDebrief { .. } => "pseudo_debrief",
+            SherwoodCampaignFlow::MissionDescription { .. } => "mission_description",
+            SherwoodCampaignFlow::Confirmation { .. } => "confirmation",
+            SherwoodCampaignFlow::PerksPanel { .. } => "perks_panel",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SherwoodConfirmationAction {
     ReturnToMap,

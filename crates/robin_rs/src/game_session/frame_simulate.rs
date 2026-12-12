@@ -488,6 +488,38 @@ enum ScriptedModalMode {
     AutoDismiss,
 }
 
+/// Whether this frame's scripted lanes may run under a competing owner.
+/// A pending story barrier is not presentation competition: its
+/// acknowledgement is what releases the held clock, and the held clock is
+/// what settles a pending terminal — deferring the lanes lets neither move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptedLaneAdmission {
+    RunInteractive,
+    RunAutoDismiss,
+    Defer,
+}
+
+fn scripted_lane_admission(
+    terminal_active: bool,
+    lost_sherwood_active: bool,
+    story_barrier_pending: bool,
+    auto_dismiss: bool,
+) -> ScriptedLaneAdmission {
+    if story_barrier_pending && !lost_sherwood_active {
+        // The barrier needs a seat's acknowledgement, which only the
+        // interactive lane submits; the auto-dismiss drop cannot release it.
+        return ScriptedLaneAdmission::RunInteractive;
+    }
+    if terminal_active || lost_sherwood_active {
+        return ScriptedLaneAdmission::Defer;
+    }
+    if auto_dismiss {
+        ScriptedLaneAdmission::RunAutoDismiss
+    } else {
+        ScriptedLaneAdmission::RunInteractive
+    }
+}
+
 /// Mission state the normal frame tick and its post-tick RPC drain mutate.
 /// There is deliberately no `EngineManager`: frame execution never replaces
 /// snapshots.
@@ -957,8 +989,12 @@ impl InteractiveFrameSimulation {
             Some("terminal_flow")
         } else if game.persistent.campaign_map_active {
             Some("campaign_map")
-        } else if frontend.ui.sherwood_campaign_flow.is_some() {
-            Some("sherwood_flow")
+        } else if let Some(flow) = frontend.ui.sherwood_campaign_flow.as_ref() {
+            // Name the variant, not the family: each variant has its own
+            // dismissal key (map Escape, debrief Return, YesNo Return), and
+            // a driver that must guess the gesture presses into a frame
+            // whose modal owns the events instead (H39 mission 40).
+            Some(flow.input_blocker_name())
         } else if frontend.ui.active_ui_task.is_some() {
             Some("ui_task")
         } else if frontend
@@ -1389,12 +1425,25 @@ impl InteractiveFrameSimulation {
             LostSherwoodGateProgress::Pending | LostSherwoodGateProgress::Exit
         );
         let terminal_modal_active = ui.terminal_flow_active();
-        if terminal_modal_active || lost_sherwood_modal_active {
+        let story_barrier_pending = host
+            .transport
+            .net()
+            .is_some_and(|net| net.story_barrier_pending());
+        let lane_admission = scripted_lane_admission(
+            terminal_modal_active,
+            lost_sherwood_modal_active,
+            story_barrier_pending,
+            auto_dismiss_modals,
+        );
+        if lane_admission == ScriptedLaneAdmission::Defer {
             // The terminal sequence owns presentation until its typed outcome
             // settles. Network/HTTP/replay still drain through the surrounding
-            // outer frame; only competing scripted surfaces are deferred.
+            // outer frame; only competing scripted surfaces are deferred. A
+            // pending story barrier is exempt: its batch must run so its
+            // acknowledgement releases the held clock that settles the
+            // terminal (H39 debriefing deadlock).
             modal_rendered_this_frame = true;
-        } else if auto_dismiss_modals {
+        } else if lane_admission == ScriptedLaneAdmission::RunAutoDismiss {
             let dismissed = dismiss_pending_modals(host);
             let active_dismissed = usize::from(ui.active_modal.take().is_some());
             if dismissed + active_dismissed > 0 {
@@ -1424,11 +1473,11 @@ impl InteractiveFrameSimulation {
             .await;
         }
 
-        if !terminal_modal_active && !lost_sherwood_modal_active {
+        if lane_admission != ScriptedLaneAdmission::Defer {
             drain_pending_console_display(host, &mut ui.console_overlay);
         }
 
-        if !terminal_modal_active && !lost_sherwood_modal_active {
+        if lane_admission != ScriptedLaneAdmission::Defer {
             modal_rendered_this_frame = drive_leave_mission_prompt(
                 host,
                 &manager.engine,
@@ -1898,7 +1947,8 @@ fn manual_step_ui_block_reason(
 #[cfg(test)]
 mod tests {
     use super::{
-        ScriptedModalMode, UiTaskKind, UiTaskModalAdmission, leave_prompt, ui_task_modal_admission,
+        ScriptedLaneAdmission, ScriptedModalMode, UiTaskKind, UiTaskModalAdmission, leave_prompt,
+        scripted_lane_admission, ui_task_modal_admission,
     };
 
     /// Distinct markers in the two question slots prove which retail entry
@@ -2351,6 +2401,43 @@ mod tests {
                     UiTaskModalAdmission::Run
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pending_story_barrier_runs_scripted_lanes_under_a_pending_terminal() {
+        // The H39 deadlock shape: the peer's story batch is admitted and the
+        // barrier holds the clock, while a terminal is merely pending. The
+        // lanes must run — their acknowledgement is what releases the clock
+        // that settles the terminal. Terminal ownership still defers every
+        // other frame, and the lost-Sherwood gate still defers always.
+        for auto_dismiss in [false, true] {
+            let expected = if auto_dismiss {
+                ScriptedLaneAdmission::RunAutoDismiss
+            } else {
+                ScriptedLaneAdmission::RunInteractive
+            };
+            assert_eq!(
+                scripted_lane_admission(true, false, true, auto_dismiss),
+                ScriptedLaneAdmission::RunInteractive,
+                "pending terminal + pending story barrier runs interactively \
+                 (auto_dismiss={auto_dismiss})"
+            );
+            assert_eq!(
+                scripted_lane_admission(true, false, false, auto_dismiss),
+                ScriptedLaneAdmission::Defer,
+                "pending terminal alone still defers (auto_dismiss={auto_dismiss})"
+            );
+            assert_eq!(
+                scripted_lane_admission(true, true, true, auto_dismiss),
+                ScriptedLaneAdmission::Defer,
+                "lost-Sherwood gate still defers over the barrier (auto_dismiss={auto_dismiss})"
+            );
+            assert_eq!(
+                scripted_lane_admission(false, false, false, auto_dismiss),
+                expected,
+                "no competing owner runs the lanes (auto_dismiss={auto_dismiss})"
+            );
         }
     }
 
