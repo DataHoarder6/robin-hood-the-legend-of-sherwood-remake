@@ -77,6 +77,18 @@ pub struct InitialSnapshotSignal {
     requested_generation: AtomicU64,
     /// Highest generation an encode (or an eager publish) has satisfied.
     satisfied_generation: AtomicU64,
+    /// Mutation generation of the engine state at `dirty_frame`, bumped by
+    /// the game loop when the engine mutates at an already-marked frame
+    /// outside a tick transition (explicit invalidation, or the start of
+    /// an eager re-anchor encode). Frame numbers alone cannot identify
+    /// snapshot state: the engine can change while stamped at the same
+    /// frame (post-initialization at frame 0, restore/step landings), so
+    /// a later joiner must not be fast-path served bytes encoded before
+    /// such a mutation merely because `encoded_frame == dirty_frame`.
+    engine_generation: AtomicU64,
+    /// `engine_generation` value the currently stored encoded pair was
+    /// captured at. `u64::MAX` until the first encode through this signal.
+    encoded_generation: AtomicU64,
     /// Diagnostic counter: real encodes performed through `NetChannels`.
     encode_count: AtomicU64,
 }
@@ -87,6 +99,8 @@ impl Default for InitialSnapshotSignal {
             dirty_frame: AtomicU32::new(u32::MAX),
             requested_generation: AtomicU64::new(0),
             satisfied_generation: AtomicU64::new(0),
+            engine_generation: AtomicU64::new(0),
+            encoded_generation: AtomicU64::new(u64::MAX),
             encode_count: AtomicU64::new(0),
         }
     }
@@ -103,6 +117,21 @@ impl InitialSnapshotSignal {
         self.requested_generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    /// Declare that the engine mutated at the currently marked frame since
+    /// the stored pair was encoded. The next mark that services a request
+    /// re-encodes once instead of reusing the stale slot, and readers stop
+    /// fast-path serving the slot until then. Returns the new generation.
+    pub fn note_engine_mutated(&self) -> u64 {
+        self.engine_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Whether the stored encoded pair was captured at the current engine
+    /// mutation generation (no declared same-frame mutation since).
+    pub fn encoded_is_current(&self) -> bool {
+        self.encoded_generation.load(Ordering::Acquire)
+            == self.engine_generation.load(Ordering::Acquire)
+    }
+
     /// Whether the encoded slot identified by `encoded_frame` may be sent to
     /// a handshake waiting on `generation` without waiting any longer.
     pub fn snapshot_ready(&self, generation: u64, encoded_frame: Option<u32>) -> bool {
@@ -114,8 +143,11 @@ impl InitialSnapshotSignal {
             // (legacy/test contexts), so never block the handshake on one.
             (None, _) => true,
             // Encoded pair already matches the latest marked game state
-            // (e.g. the host is paused at that frame): sending it is exact.
-            (Some(dirty), Some(encoded)) => encoded == dirty,
+            // at the current mutation generation (e.g. the host is paused
+            // at that frame with no same-frame mutation since the encode):
+            // sending it is exact. A declared mutation at this frame makes
+            // the pair stale even though the frame number still matches.
+            (Some(dirty), Some(encoded)) => encoded == dirty && self.encoded_is_current(),
             (Some(_), None) => false,
         }
     }
@@ -1318,8 +1350,28 @@ impl NetChannels {
             .initial_snapshot
             .lock()
             .expect("multiplayer initial snapshot lock poisoned") = Some((frame, engine_bytes));
+        // Record the mutation generation this pair was captured at before
+        // satisfying readers, so a satisfied reader never clones a pair the
+        // signal still reports as stale. Readers that observe the new slot
+        // frame before this store simply poll again (false negative).
+        self.snapshot_signal.encoded_generation.store(
+            self.snapshot_signal
+                .engine_generation
+                .load(Ordering::Acquire),
+            Ordering::Release,
+        );
         self.snapshot_signal.mark_dirty(frame);
         self.snapshot_signal.satisfy_requests();
+    }
+
+    /// Declare that the engine mutated at the currently marked frame since
+    /// the stored snapshot was encoded (a boundary mutation outside a tick
+    /// transition). The next [`Self::mark_initial_snapshot_dirty`] that
+    /// services a pending request re-encodes exactly once even when the
+    /// frame is unchanged, and handshake readers stop fast-path serving
+    /// the stale pair in the meantime. No encode happens here.
+    pub fn invalidate_initial_snapshot(&self) {
+        self.snapshot_signal.note_engine_mutated();
     }
 
     /// Eagerly cache an initial-state snapshot the host will offer to every
@@ -1328,18 +1380,52 @@ impl NetChannels {
     /// immediately; the advancing-tick paths use
     /// [`Self::mark_initial_snapshot_dirty`] instead.
     pub fn set_initial_snapshot(&self, frame: u32, engine: &Engine) {
+        // Invalidate the previous pair before the (lock-free) encode so a
+        // handshake reader cannot fast-path serve it while the re-anchor
+        // encode is in flight; the store below records the new generation.
+        self.snapshot_signal.note_engine_mutated();
         let engine_bytes = self.encode_counted(engine);
         self.store_encoded_snapshot(frame, engine_bytes);
+    }
+
+    /// Eagerly re-anchor the slot after a same-frame stage only when the
+    /// slot is not already stamped at `frame`. Returns whether it encoded.
+    ///
+    /// A stage that runs at an already-snapshotted frame (the graphical
+    /// `PostInitialize` tail at startup is the production case) must not
+    /// replace that frame's canonical bytes: the bootstrap publish already
+    /// broadcast them to early joiners, and every adopter re-executes the
+    /// stage as part of its transition out of the frame — the host's
+    /// recorded frame-0 hash is the pre-stage (bootstrap) state. Replacing
+    /// the slot under the same stamp served later joiners different bytes
+    /// for the same frame and desynced them at the first hash checkpoint.
+    /// Explicit restore/resync re-anchors use [`Self::set_initial_snapshot`]
+    /// (with its reconnect-all protocol) instead of this guard.
+    pub fn set_initial_snapshot_if_frame_changed(&self, frame: u32, engine: &Engine) -> bool {
+        let already_at_frame = {
+            let slot = self
+                .initial_snapshot
+                .lock()
+                .expect("multiplayer initial snapshot lock poisoned");
+            matches!(&*slot, Some((encoded_frame, _)) if *encoded_frame == frame)
+        };
+        if already_at_frame {
+            return false;
+        }
+        self.set_initial_snapshot(frame, engine);
+        true
     }
 
     /// Cheap per-tick successor to [`Self::set_initial_snapshot`]: record the
     /// frame (one atomic store) and encode only when a handshake has
     /// requested a snapshot ([`InitialSnapshotSignal::encode_requested`])
-    /// and the slot is not already at `frame`. The encode runs on this
-    /// (game-loop) thread outside the snapshot mutex, so the frame/bytes
-    /// pair a reader clones is always the state at `frame`. Calling this on
-    /// paused frames with the unchanged frame services a join during pause
-    /// without re-encoding an already-current slot.
+    /// and the slot is not already current at `frame` — current means the
+    /// stamped frame matches *and* no same-frame mutation was declared
+    /// since the encode ([`Self::invalidate_initial_snapshot`]). The encode
+    /// runs on this (game-loop) thread outside the snapshot mutex, so the
+    /// frame/bytes pair a reader clones is always the state at `frame`.
+    /// Calling this on paused frames with the unchanged frame services a
+    /// join during pause without re-encoding an already-current slot.
     pub fn mark_initial_snapshot_dirty(&self, frame: u32, engine: &Engine) {
         self.snapshot_signal.mark_dirty(frame);
         if !self.snapshot_signal.encode_requested() {
@@ -1351,6 +1437,7 @@ impl NetChannels {
                 .lock()
                 .expect("multiplayer initial snapshot lock poisoned");
             matches!(&*slot, Some((encoded_frame, _)) if *encoded_frame == frame)
+                && self.snapshot_signal.encoded_is_current()
         };
         if already_current {
             self.snapshot_signal.satisfy_requests();
@@ -1379,7 +1466,10 @@ impl NetChannels {
             "multiplayer initial snapshot published before level assets were sealed".to_string()
         })?;
         // One encode, reused for both the handshake slot and the outbound
-        // message so every recipient gets byte-identical state.
+        // message so every recipient gets byte-identical state. Bump the
+        // mutation generation first (as in `set_initial_snapshot`) so no
+        // reader fast-path serves the previous pair during the encode.
+        self.snapshot_signal.note_engine_mutated();
         let engine_bytes = self.encode_counted(engine);
         self.store_encoded_snapshot(frame, engine_bytes.clone());
         self.send_required(NetOutbound::InitialSnapshot {
@@ -2731,6 +2821,125 @@ mod tests {
         net.mark_initial_snapshot_dirty(11, &engine);
         assert_eq!(net.initial_snapshot_encode_count(), 2);
         assert!(signal.snapshot_ready(generation, Some(11)));
+    }
+
+    /// Tier-2 production divergence repro (3p/4p/5p frame-0 snapshots):
+    /// the lazy signal used to key slot currency on the frame number
+    /// alone, so a same-frame engine mutation after the bootstrap encode
+    /// was invisible — `snapshot_ready` fast-path served the bootstrap
+    /// pair and the servicing mark re-used it (`already_current`) for any
+    /// joiner, while other joiners could receive a re-encoded pair under
+    /// the same stamp. The game loop now declares boundary mutations via
+    /// `invalidate_initial_snapshot`; the next servicing mark re-encodes
+    /// exactly once and readers stop fast-path serving in between.
+    #[test]
+    fn same_frame_mutation_must_not_serve_stale_snapshot_repro() {
+        let (engine, assets) = crate::test_support::fresh_engine();
+        let (net, _incoming, _outgoing, _cursor, snapshot) = NetChannels::new();
+        let signal = net.initial_snapshot_signal();
+
+        // Bootstrap publish at frame 0 (canonical boundary bytes).
+        net.set_initial_snapshot(0, &engine);
+        assert_eq!(net.initial_snapshot_encode_count(), 1);
+        let bootstrap_bytes = snapshot
+            .lock()
+            .expect("initial snapshot lock")
+            .clone()
+            .expect("bootstrap snapshot")
+            .1;
+
+        // Engine mutates while still stamped at frame 0; the game loop
+        // declares the boundary mutation at the mutation site.
+        let mut mutated = engine.clone();
+        mutated
+            .advance_frame(&assets, crate::engine::SimulationFrameInput::default())
+            .expect("advance mutated engine");
+        let mutated_bytes = mutated.encode_native_snapshot();
+        assert_ne!(
+            bootstrap_bytes, mutated_bytes,
+            "repro requires the mutated encode to differ from bootstrap"
+        );
+        net.invalidate_initial_snapshot();
+
+        let generation = signal.request_encode();
+        assert!(
+            !signal.snapshot_ready(generation, Some(0)),
+            "stale same-frame pair must not fast-path serve after invalidation"
+        );
+
+        net.mark_initial_snapshot_dirty(0, &mutated);
+        assert_eq!(
+            net.initial_snapshot_encode_count(),
+            2,
+            "the servicing same-frame mark re-encodes exactly once"
+        );
+        let served = snapshot
+            .lock()
+            .expect("initial snapshot lock")
+            .clone()
+            .expect("served snapshot");
+        assert_eq!(served.0, 0);
+        assert_eq!(
+            served.1, mutated_bytes,
+            "served bytes must decode to the current engine state at the stamped frame"
+        );
+        assert!(signal.snapshot_ready(generation, Some(served.0)));
+
+        // No new mutation declared: a fresh request at the same frame
+        // reuses the pair without another encode (lazy path preserved).
+        let generation = signal.request_encode();
+        net.mark_initial_snapshot_dirty(0, &mutated);
+        assert_eq!(net.initial_snapshot_encode_count(), 2);
+        assert!(signal.snapshot_ready(generation, Some(0)));
+    }
+
+    /// The graphical PostInitialize tail runs at an already-snapshotted
+    /// frame (frame 0 paused at the begin barrier). Its refresh must not
+    /// replace the canonical bootstrap bytes under the same stamp — every
+    /// adopter re-executes the stage from those bytes. The guarded setter
+    /// encodes only when the slot is not already at the frame.
+    #[test]
+    fn stage_refresh_does_not_replace_canonical_same_frame_snapshot() {
+        let (engine, assets) = crate::test_support::fresh_engine();
+        let (net, _incoming, _outgoing, _cursor, snapshot) = NetChannels::new();
+
+        net.set_initial_snapshot(0, &engine);
+        assert_eq!(net.initial_snapshot_encode_count(), 1);
+        let canonical_bytes = snapshot
+            .lock()
+            .expect("initial snapshot lock")
+            .clone()
+            .expect("canonical snapshot")
+            .1;
+
+        let mut mutated = engine.clone();
+        mutated
+            .advance_frame(&assets, crate::engine::SimulationFrameInput::default())
+            .expect("advance mutated engine");
+
+        assert!(
+            !net.set_initial_snapshot_if_frame_changed(0, &mutated),
+            "same-frame stage refresh must not re-encode over canonical bytes"
+        );
+        assert_eq!(net.initial_snapshot_encode_count(), 1);
+        {
+            let slot = snapshot.lock().expect("initial snapshot lock");
+            let (frame, bytes) = slot.as_ref().expect("canonical snapshot retained");
+            assert_eq!(*frame, 0);
+            assert_eq!(bytes.as_slice(), canonical_bytes.as_slice());
+        }
+
+        // A changed frame (the stage landed after the timeline advanced)
+        // still re-anchors eagerly.
+        assert!(net.set_initial_snapshot_if_frame_changed(1, &mutated));
+        assert_eq!(net.initial_snapshot_encode_count(), 2);
+        let slot = snapshot.lock().expect("initial snapshot lock");
+        let (frame, bytes) = slot.as_ref().expect("re-anchored snapshot");
+        assert_eq!(*frame, 1);
+        assert_eq!(
+            bytes.as_slice(),
+            mutated.encode_native_snapshot().as_slice()
+        );
     }
 
     #[test]

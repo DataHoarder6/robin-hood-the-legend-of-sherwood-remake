@@ -1539,6 +1539,15 @@ const INITIAL_SNAPSHOT_REQUEST_TIMEOUT: Duration = Duration::from_millis(2_000);
 pub(super) fn wait_for_initial_snapshot(context: &ServerContext) -> Option<(u32, Vec<u8>)> {
     let generation = context.initial_snapshot_signal.request_encode();
     let deadline = std::time::Instant::now() + INITIAL_SNAPSHOT_REQUEST_TIMEOUT;
+    // Recover the slot if a prior holder panicked instead of silently
+    // skipping the snapshot send.
+    let clone_slot = |context: &ServerContext| {
+        context
+            .initial_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    };
     loop {
         let encoded_frame = context
             .initial_snapshot
@@ -1550,7 +1559,22 @@ pub(super) fn wait_for_initial_snapshot(context: &ServerContext) -> Option<(u32,
             .initial_snapshot_signal
             .snapshot_ready(generation, encoded_frame)
         {
-            break;
+            // Revalidate against the exact pair about to be served: a
+            // same-frame invalidation/re-anchor may have landed between
+            // the frame read above and this clone. If the cloned pair is
+            // no longer ready, keep waiting for the servicing mark's
+            // re-encode (the deadline/shutdown exits below still bound
+            // the wait and fall back to the latest pair).
+            let served = clone_slot(context);
+            if context
+                .initial_snapshot_signal
+                .snapshot_ready(generation, served.as_ref().map(|(frame, _)| *frame))
+            {
+                return served;
+            }
+            tracing::debug!(
+                "initial snapshot invalidated between readiness check and serve; waiting for re-encode"
+            );
         }
         if context.cancellation.load(Ordering::Acquire) {
             tracing::debug!("initial snapshot wait abandoned on transport shutdown");
@@ -1567,13 +1591,7 @@ pub(super) fn wait_for_initial_snapshot(context: &ServerContext) -> Option<(u32,
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    // Recover the slot if a prior holder panicked instead of silently
-    // skipping the snapshot send.
-    context
-        .initial_snapshot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    clone_slot(context)
 }
 
 /// Claim, opening queue publication and admission are one authority operation.

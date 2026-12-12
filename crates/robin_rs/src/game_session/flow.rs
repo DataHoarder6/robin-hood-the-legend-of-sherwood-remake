@@ -979,8 +979,10 @@ fn finish_interactive_audio(
     runtime.lifecycle_mut().trace(FrameContractStage::Audio);
 }
 
-/// Cross the one-shot post-refresh script boundary and update the initial
-/// authoritative multiplayer snapshot from that completed state.
+/// Cross the one-shot post-refresh script boundary and refresh the
+/// authoritative multiplayer snapshot from that completed state only when
+/// the timeline advanced past the already-published frame (see the
+/// guarded setter below).
 fn run_interactive_post_initialize(
     runtime: &mut super::runtime::TimelineRuntime,
     host: &mut Host,
@@ -1014,7 +1016,17 @@ fn run_interactive_post_initialize(
         // bootstrap seal normally landed first, this call is then a no-op
         // that never recomputes).
         net.seal_level_assets(assets);
-        net.set_initial_snapshot(runtime.frame_number(), &manager.engine);
+        // Do not replace the canonical snapshot when the slot is already
+        // stamped at this frame: at startup the timeline is still at
+        // frame 0 (paused at the begin barrier), the bootstrap publish
+        // already broadcast the canonical frame-0 bytes to early joiners,
+        // and every adopter re-executes PostInitialize from those bytes
+        // as part of its transition out of frame 0. Re-encoding the
+        // post-stage engine under the same stamp served later joiners
+        // different frame-0 bytes (Tier-2 3p/4p/5p desync at frame 25).
+        // When the timeline advanced this frame the slot is behind and
+        // the guarded setter still re-anchors eagerly.
+        net.set_initial_snapshot_if_frame_changed(runtime.frame_number(), &manager.engine);
     }
 }
 
