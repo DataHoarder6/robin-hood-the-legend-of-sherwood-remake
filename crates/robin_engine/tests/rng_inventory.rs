@@ -282,21 +282,54 @@ fn authoritative_rng_source_inventory_is_reviewed() {
         .iter()
         .map(|root| support::rust_sources(root))
         .collect::<Vec<_>>();
-    for source in trees.iter().flat_map(|files| files.iter()) {
+    let needles = [
+        "RngSite",
+        "AuxiliaryRngSite",
+        "sim_rng",
+        "fastrand",
+        "rand::",
+        "rand ::",
+    ];
+    let scanned: Vec<_> = trees
+        .iter()
+        .flat_map(|files| files.iter())
+        .filter(|source| {
+            !(source.path.ends_with("sim_rng.rs") || source.path.ends_with("engine/tests.rs"))
+                && needles.iter().any(|needle| source.text.contains(needle))
+        })
+        .collect();
+    // The visitor borrows its file path, so it cannot cross threads as-is;
+    // return its owned accumulators and merge them here in walk order.
+    struct RngVisit {
+        sites: BTreeMap<String, usize>,
+        auxiliary_sites: BTreeMap<String, usize>,
+        unlabelled_calls: Vec<String>,
+        ambient_rng: Vec<String>,
+        macro_rng: Vec<String>,
+    }
+    for (source, visitor) in
+        scanned
+            .iter()
+            .zip(syntax::visit_parallel(&scanned, |source, syntax| {
+                let mut visitor = RngSourceVisitor {
+                    file: &source.path,
+                    sites: BTreeMap::new(),
+                    auxiliary_sites: BTreeMap::new(),
+                    unlabelled_calls: Vec::new(),
+                    ambient_rng: Vec::new(),
+                    macro_rng: Vec::new(),
+                };
+                visitor.visit_file(syntax);
+                RngVisit {
+                    sites: visitor.sites,
+                    auxiliary_sites: visitor.auxiliary_sites,
+                    unlabelled_calls: visitor.unlabelled_calls,
+                    ambient_rng: visitor.ambient_rng,
+                    macro_rng: visitor.macro_rng,
+                }
+            }))
+    {
         let file = &source.path;
-        if file.ends_with("sim_rng.rs") || file.ends_with("engine/tests.rs") {
-            continue;
-        }
-        let syntax = syntax::parse(source);
-        let mut visitor = RngSourceVisitor {
-            file,
-            sites: BTreeMap::new(),
-            auxiliary_sites: BTreeMap::new(),
-            unlabelled_calls: Vec::new(),
-            ambient_rng: Vec::new(),
-            macro_rng: Vec::new(),
-        };
-        visitor.visit_file(&syntax);
         for (site, count) in visitor.sites {
             *actual.entry(site).or_default() += count;
         }
