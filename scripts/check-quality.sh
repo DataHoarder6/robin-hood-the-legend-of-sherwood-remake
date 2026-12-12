@@ -8,6 +8,13 @@ cd -- "$repository"
 # shellcheck source=runtime-hosts.sh
 source "$repository/scripts/runtime-hosts.sh"
 
+# Filtered single-test suites run through the vacuous-run guard (named filter
+# matching zero tests is a failure, not a green). run_filtered keeps the
+# guard's exit-1-on-vacuous and passes cargo's own code through otherwise.
+run_filtered() {
+    bash "$repository/scripts/vacuous-run.sh" run "$@"
+}
+
 # The runtime is not a build host: compiling the workspace there competes with
 # the agents that live on it. Every suite goes through the build host via
 # scripts/remote-check.sh SUITE. The no-argument call below is the suite listing
@@ -124,9 +131,9 @@ case "$1" in
         # LLVM verifies unwind/destructor semantics, not just panic detection.
         # Cranelift cannot continue through the poison-recovery catch_unwind.
         # Select only fixture-free cases, not every ignored corpus test.
-        cargo test --locked -p robin_spellforge --lib poisoned_runtime_rebuilds_from_committed_history \
+        run_filtered cargo test --locked -p robin_spellforge --lib poisoned_runtime_rebuilds_from_committed_history \
             --config 'profile.test.package.robin_spellforge.codegen-backend="llvm"' -- --ignored
-        cargo test --locked -p robin_lua --test natives_smoke panic_unwind_detaches_native_session \
+        run_filtered cargo test --locked -p robin_lua --test natives_smoke panic_unwind_detaches_native_session \
             --config 'profile.test.package.robin_lua.codegen-backend="llvm"'
         ;;
     engine)
@@ -267,13 +274,13 @@ case "$1" in
         ;;
     gpu)
         # This test also invokes renderer::verify_offscreen_gpu_contract.
-        WGPU_BACKEND=vulkan cargo test --locked -p robin_rs --lib gpu_upscale::tests::headless_downlevel_device_executes_every_multipass_profile -- --ignored --exact
+        run_filtered env WGPU_BACKEND=vulkan cargo test --locked -p robin_rs --lib gpu_upscale::tests::headless_downlevel_device_executes_every_multipass_profile -- --ignored --exact
         ;;
     gpu-gl)
-        WGPU_BACKEND=gl xvfb-run -a cargo test --locked -p robin_rs --lib gpu_upscale::tests::headless_downlevel_device_executes_every_multipass_profile -- --ignored --exact
+        run_filtered env WGPU_BACKEND=gl xvfb-run -a cargo test --locked -p robin_rs --lib gpu_upscale::tests::headless_downlevel_device_executes_every_multipass_profile -- --ignored --exact
         ;;
     host)
-        cargo test --locked -p robin_rs --lib --no-default-features --features hardware-info hardware::tests::native_memory_query_reports_real_total -- --ignored --exact
+        run_filtered cargo test --locked -p robin_rs --lib --no-default-features --features hardware-info hardware::tests::native_memory_query_reports_real_total -- --ignored --exact
         ;;
     tooling)
         # The scripts index is generated from every header under scripts/, so
@@ -337,6 +344,7 @@ case "$1" in
             'bash scripts/test_ship_dev.sh' \
             'bash scripts/tests/gate-shared-fifo.sh' \
             'bash scripts/tests/run-suites.sh' \
+            'bash scripts/tests/vacuous-run.sh' \
             'bash scripts/tests/gate-lanes.sh' \
             'bash scripts/tests/run-fixtures.sh' \
             'bash scripts/test_director_state.sh' \

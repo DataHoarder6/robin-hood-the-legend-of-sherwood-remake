@@ -72,6 +72,15 @@ for index in "${!started[@]}"; do
         result=FAILED
         failed+=("$lane")
     fi
+    # A vacuous-run verdict in the lane log fails the lane (and so the gate)
+    # even if run-suites exited 0.
+    if grep -q '^vacuous-run: named filter matched 0 tests' "$logs/$lane.log"; then
+        if [ "$result" = passed ]; then
+            result=FAILED
+            failed+=("$lane")
+        fi
+        printf 'vacuous-run: lane %s matched 0 tests\n' "$lane" >&2
+    fi
     elapsed_s=$(( ($(date +%s%N) - lane_started[index]) / 1000000000 ))
     printf '=== lane %s %s in %ss\n' "$lane" "$result" "$elapsed_s"
     cat -- "$logs/$lane.log"

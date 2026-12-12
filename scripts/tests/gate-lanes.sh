@@ -22,6 +22,13 @@ printf '%s %s %s\n' "$(basename "$PWD")" "$(git rev-parse --short HEAD)" "$*" >>
 : >"$LANES_DIR/$(basename "$PWD").started"
 for _ in $(seq 100); do [ "$(ls "$LANES_DIR" | wc -l)" -ge "$LANES_EXPECTED" ] && break; sleep 0.05; done
 [ "$(ls "$LANES_DIR" | wc -l)" -ge "$LANES_EXPECTED" ] || { echo "lanes did not overlap"; exit 1; }
+# `format` lands in the main lane only: emit a vacuous verdict there (after
+# the concurrent-lane wait above) but exit 0, so only gate-lanes' log scan
+# can fail the gate. This block must stay above the FAIL_TEST line: the stub
+# has no `set -e`, so the last command's status is the stub's exit status.
+if [[ " $* " == *" format "* ]] && [ -n "${VACUOUS_MAIN:-}" ]; then
+    echo 'vacuous-run: named filter matched 0 tests'; exit 0
+fi
 [[ " $* " != *" test "* ]] || [ -z "${FAIL_TEST:-}" ]
 STUB
 chmod +x "$copy/scripts/"*.sh
@@ -66,6 +73,17 @@ output=$(cd "$copy" && FAIL_TEST=1 bash scripts/gate-lanes.sh test lint 2>&1) ||
     pass 'timing lines print on a failed gate' || fail "failure timing lines: $output"
 grep -q "gate-shared-test $commit test" "$LANES_LOG" && pass 'an existing lane worktree moves to the new commit' ||
     fail "test lane commit: $(cat "$LANES_LOG")"
+
+# A vacuous-run verdict in a lane log fails the gate even when the lane's
+# run-suites exited 0. Only the main lane runs here (LANES_EXPECTED=1).
+: >"$LANES_LOG"; rm -f "$LANES_DIR"/*
+export LANES_EXPECTED=1
+status=0
+output=$(cd "$copy" && VACUOUS_MAIN=1 bash scripts/gate-lanes.sh format 2>&1) || status=$?
+[ "$status" -eq 1 ] && [[ $output == *'failed lanes: main'* ]] &&
+    [[ $output == *'vacuous-run: lane main matched 0 tests'* ]] &&
+    pass 'a vacuous-run verdict fails its lane and the gate' ||
+    fail "exit $status: $output"
 
 printf '\n%s checks failed\n' "$failures"
 (( failures == 0 ))

@@ -25,6 +25,7 @@ case $1 in
     lint) : >lint.started; sleep 0.3 ;;
     docs) [ "${FAIL_DOCS:-}" ] && exit 1 ;;
     engine) [ "${FAIL_ENGINE:-}" ] && exit 1 ;;
+    format) [ "${VACUOUS:-}" ] && { echo 'vacuous-run: named filter matched 0 tests'; exit 0; } ;;
 esac
 exit 0
 STUB
@@ -61,6 +62,15 @@ SUITES='docs format'
 run FAIL_DOCS=1
 [ "$status" -eq 1 ] && [[ $output == *'run-suites: failed: docs'* ]] &&
     pass 'a concurrent suite failure fails the run and is named' ||
+    fail "exit $status: $output"
+
+# A vacuous-run verdict in a concurrent suite's log fails the run even when
+# the suite process exited 0 (its exit code was swallowed upstream).
+SUITES='format'
+run VACUOUS=1
+[ "$status" -eq 1 ] && [[ $output == *'run-suites: failed: format'* ]] &&
+    [[ $output == *'vacuous-run: suite format matched 0 tests'* ]] &&
+    pass 'a vacuous-run verdict fails a concurrent suite and is named' ||
     fail "exit $status: $output"
 
 printf '\n%s checks passed, %s failed\n' "$pass_count" "$failures"

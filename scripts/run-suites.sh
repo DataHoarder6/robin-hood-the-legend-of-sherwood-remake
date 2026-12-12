@@ -48,6 +48,15 @@ for index in "${!concurrent[@]}"; do
         result=FAILED
         failed+=("$suite")
     fi
+    # A vacuous-run verdict in the log fails the suite even if the exit code
+    # was swallowed somewhere between the guard and here.
+    if grep -q '^vacuous-run: named filter matched 0 tests' "$logs/$suite.log"; then
+        if [ "$result" = passed ]; then
+            result=FAILED
+            failed+=("$suite")
+        fi
+        printf 'vacuous-run: suite %s matched 0 tests\n' "$suite" >&2
+    fi
     printf '=== %s %s (ran alongside the cargo suites)\n' "$suite" "$result"
     cat -- "$logs/$suite.log"
 done

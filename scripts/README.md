@@ -148,6 +148,7 @@ The index below is generated from each file's own header block by
 - `test_workspace_hygiene.py`: Read-only repository checks and an isolated agent-launcher fixture.
 - `triage_bug_bundle.py`: Turn a bug-report bundle into a row for docs/DEFECTS.md.
 - `unattended-metrics.sh`: Print the unattended-loop pilot metrics.
+- `vacuous-run.sh`: Vacuous-run guard: a filtered cargo/nextest run that matched zero tests is a failing command, not a green one.
 - `validate.sh`: Light validation entry point for doc/backlog invariants.
 - `validate_sprite_mods.py`: Validate JSON-patched profiles, hackable RHS references, and PNG data.
 - `wasi_run.mjs`: Run a wasm32-wasip1 command binary under node with the filesystem root preopened, e.g. for serial-wasm decode timing of bench examples.
