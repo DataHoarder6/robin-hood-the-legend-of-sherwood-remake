@@ -296,6 +296,10 @@ export ROBIN_E2E_BINARY="$binary"
 export ROBINHOOD_DATA_DIR="$data_abs"
 export ROBIN_E2E_EVIDENCE="$case_evidence"
 export ROBIN_E2E_ONLY_CASE="$case_id"
+if [ -n "\${ROBIN_DOMAIN_HASH_LOG:-}" ]; then
+    printf 'release-evidence: forwarding ROBIN_DOMAIN_HASH_LOG=%s\n' "\$ROBIN_DOMAIN_HASH_LOG" >&2
+    export ROBIN_DOMAIN_HASH_LOG="\$ROBIN_DOMAIN_HASH_LOG"
+fi
 nix develop --command bash scripts/check-quality.sh multiplayer-e2e
 EOF
     then
