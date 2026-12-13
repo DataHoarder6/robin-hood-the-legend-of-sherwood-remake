@@ -850,3 +850,16 @@ build/release/CI audit; tick hotspot code audit.
   preservation 1–4, peer4 kill→fresh-identity relaunch refused cleanly
   with host alive + survivor hashes reconciled. Host replay plays to EOF
   clean (7885 frames, no desync lines) under the nickname fix.**
+- **Release mechanics fixed** (`aced7c873`→`6e2e7bf0a`; coordinator-verified
+  `test_release.sh` green): native publish now gated on a `quality-gate`
+  job requiring a successful rust-quality run at the exact SHA (polls, or
+  dispatches once on the tag; fail-closed) + rust-quality gained a `v[0-9]*`
+  tag trigger; server release image tag derives from `rust-toolchain.toml`
+  channel + Dockerfile hash (stale reuse impossible, toolchain ARG passed
+  explicitly, musl target added); `release.sh` builds the verifier
+  (`--with-verifier`, static musl at HEAD), asserts SOURCE_COMMIT==HEAD,
+  and atomically repoints `authority` before deploy (dry-run prints all);
+  wasm staging stamps builder provenance (rustc/bindgen/wasm-opt/wasm-strip
+  versions actually used) into manifest.json with additive corpus-verifier
+  acceptance; TESTING.md freeze numbers corrected (datadir 24/mission 15).
+  MULTIPLAYER.md needed no change (already constant-referencing).
