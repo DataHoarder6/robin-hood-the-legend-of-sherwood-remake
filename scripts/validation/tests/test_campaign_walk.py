@@ -2706,6 +2706,81 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         suite.ScenarioRun.note_entered_missions(run)
         self.assertEqual(run.choices[0]["entered_idx"], 20)
 
+    def test_deployment_walk_eaten_by_gather_is_reposted_in_readiness_wait(self):
+        # H39 @ 89be095bf (mission 23): the compose burst selected Robin
+        # (character:0) + 3 fillers and one msg-1000 walk admitted only
+        # 3 of beam 4 — Robin's run was interrupted before zone entry
+        # (the speech-gather race the engine test documents). The
+        # readiness wait then polled `/host-debug` for 90s without ever
+        # re-posting GoToExit, although a player re-presses it. Bounded
+        # re-post while the gate stays closed and the team is short.
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", display=":99")
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.run = Path("/tmp/evidence")
+        run.post = mock.Mock(return_value={"ok": True})
+        rect = {"x": 979, "y": 105, "w": 41, "h": 41}
+        walks = {"n": 0}
+        clicks = []
+
+        def answer(peer, path, body, description):
+            if path == "/state":
+                # After the confirmed click the entry readback must see
+                # the mission itself; before that the HQ selection screen.
+                entered = walks["n"] >= 2 and clicks
+                return {"frame": 1200, "map": "sherwood" if not entered else "Derby",
+                        "multiplayer": {"admission": "running"},
+                        "campaign": {"current_mission": 23 if not entered else 23,
+                                     "next_mission_idx": None if entered else 23}}
+            # First walk: team short (3 of 4, Robin missing), gate closed.
+            # After the re-post: team full, requirements met, gate open,
+            # and the click opens the Yes/No confirmation.
+            full = walks["n"] >= 2
+            return {"sherwood_hud": {
+                "start_mission": rect,
+                "start_mission_enabled": full,
+                "start_mission_offered": full,
+                "input_blocker": None,
+                "confirmation": "start_mission" if clicks else None,
+                # (rect published on every read, like the real surface)
+                "deployment": {
+                    "beam_mes": 4,
+                    "mission_team_indices": [5, 4, 7, 0] if full else [5, 4, 7],
+                    "team_requirements_met": full,
+                    "required_characters": [0],
+                }}}
+
+        def post(peer, name, path, body, description):
+            if name == "walk_deploy":
+                walks["n"] += 1
+            return {"ok": True}
+
+        run.post = mock.Mock(side_effect=post)
+        run.answer = mock.Mock(side_effect=answer)
+        run.hq_surface = mock.Mock(
+            side_effect=lambda peer, description: answer(
+                peer, "/host-debug", None, description)["sherwood_hud"])
+        run.dismiss_held_surface = mock.Mock(return_value=((None, 0.0), 0))
+        run.wait_for_cursors = mock.Mock()
+        clicks = []
+        keys = []
+        # The first walk is the commit_choice post (before readiness);
+        # seed it so the re-post inside the wait is the second.
+        walks["n"] = 1
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite, "HQ_SELECTION_PROOF_WINDOW_S", 2), \
+                mock.patch.object(suite.input_worker, "client_xtest_click",
+                                  lambda display, x, y, evidence, button=1:
+                                  clicks.append((x, y))), \
+                mock.patch.object(suite.input_worker, "client_key",
+                                  lambda display, name, evidence:
+                                  keys.append(name)):
+            run.start_mission_from_hq(host, 23)
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_deployment_reposted", names)
+        self.assertEqual(walks["n"], 2)
+        self.assertEqual(clicks, [(999, 125)])
+
     def test_start_mission_press_claimed_by_temp_gate_is_reclicked(self):
         # H39 @ c15830da9/d6cfbe176: after the Pseudo resolved, mission
         # 36 was admitted and its team deployed, the driver clicked

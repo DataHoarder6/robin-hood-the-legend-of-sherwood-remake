@@ -3327,11 +3327,40 @@ class ScenarioRun:
         deadline = time.monotonic() + BARRIER_DEADLINE_S
         held = (None, time.monotonic())
         dismissals = 0
+        walk_deadline = time.monotonic() + HQ_SELECTION_PROOF_WINDOW_S
         while time.monotonic() < deadline:
             sample = self.answer(host, "/state", None, "StartMission readiness state")
             surface = self.hq_surface(host, "StartMission readiness")
             if isinstance(surface, dict) and surface.get("start_mission_enabled"):
                 break
+            # One walk had its chance (~110 frames to the zone). If the
+            # gate is still closed past that window with the team short,
+            # the walk was eaten (speech-gather interrupt, H39 mission
+            # 23: team 3 of 4, required PC selected but never admitted).
+            # Re-post msg-1000 boundedly exactly as a player re-presses
+            # GoToExit and as the Pseudo path re-posts. Cursor-aligned
+            # first: the walk is a replicated post.
+            if isinstance(surface, dict) and time.monotonic() >= walk_deadline:
+                deployment = surface.get("deployment")
+                team = (deployment.get("mission_team_indices")
+                        if isinstance(deployment, dict) else None)
+                beam = (deployment.get("beam_mes")
+                        if isinstance(deployment, dict) else None)
+                short = (isinstance(team, list) and isinstance(beam, int)
+                         and not isinstance(beam, bool) and len(team) < beam)
+                if short:
+                    self.wait_for_cursors(
+                        f"re-post deployment walk for mission {index}",
+                        allow_peer_lag=True)
+                    self.post(host, "walk_deploy", "/command",
+                              {"DispatchStartupMessage": {"msg": 1000,
+                                                          "arg1": 0, "arg2": 0}},
+                              f"campaign walk deploy re-post {index}")
+                    self.events.event("hq_deployment_reposted", peer=host.name,
+                                      mission_idx=index,
+                                      admitted=list(team))
+                    walk_deadline = (time.monotonic()
+                                     + HQ_SELECTION_PROOF_WINDOW_S)
             frame = sample.get("frame") if isinstance(sample, dict) else None
             admission = ((sample or {}).get("multiplayer") or {}).get("admission")
             held, dismissals = self.dismiss_held_surface(
