@@ -19,6 +19,13 @@ pub(super) const SHIPPING_DATADIR_MAGIC: [u8; 8] = *b"RHDDNA16";
 pub const SHIPPING_DATADIR_VERSION: u32 = 16;
 EOF
 touch "$fixture/Cargo.lock" "$work/main/tmp/ssh_deploy_config"
+# release.sh derives the server image tag from these two files; the fixture
+# carries minimal stand-ins whose contents determine the expected tag.
+printf '[toolchain]\nchannel = "nightly-2026-10-21"\n' >"$fixture/rust-toolchain.toml"
+mkdir -p "$fixture/crates/robin_highscores/ops/release-image"
+printf 'FROM debian:bookworm\nARG RUST_TOOLCHAIN=nightly-2026-10-21\n' \
+    >"$fixture/crates/robin_highscores/ops/release-image/Dockerfile"
+expected_image="robin-release-bookworm:nightly-2026-10-21-$(sha256sum "$fixture/crates/robin_highscores/ops/release-image/Dockerfile" | cut -c1-12)"
 printf 'CLOUDFLARE_ACCOUNT_ID=fake\nCLOUDFLARE_ZONE_ID=fake\nCLOUDFLARE_API_TOKEN=fake\n' >"$work/main/.env"
 toolchain=$HOME/.local/share/robin_hood/deployment-toolchain
 staging=$HOME/.local/share/robin_hood/deployment-staging
@@ -63,6 +70,17 @@ if [[ $1 == run ]]; then
     out=${!#}
     mkdir -p "$out"
     echo tarball >"$out/robin-highscores-$FAKE_MAIN.tar.zst"
+    # The image build also produces the musl verifier tarball; mirror
+    # ops/build-release.sh --with-verifier's layout, with SOURCE_COMMIT
+    # overridable so a stale verifier can be simulated.
+    verifier_name=robin-replay-verifier-$FAKE_MAIN
+    stage=$(mktemp -d)
+    mkdir -p "$stage/$verifier_name/bin"
+    printf '%s\n' "${FAKE_VERIFIER_COMMIT:-$FAKE_MAIN}" >"$stage/$verifier_name/SOURCE_COMMIT"
+    echo verifier >"$stage/$verifier_name/bin/robin-replay-verifier"
+    (cd "$stage/$verifier_name" && sha256sum bin/robin-replay-verifier SOURCE_COMMIT >SHA256SUMS)
+    tar --zstd -cf "$out/$verifier_name.tar.zst" -C "$stage" "$verifier_name"
+    rm -rf "$stage"
 fi
 EOF
 fake "$bin/ssh" <<'EOF'
@@ -123,9 +141,13 @@ in_order() {
 # 1. Dry run of a full release: exact command sequence, no side effects.
 release --dry-run
 expect_status 0
-in_order '==> checks' '[dry-run] git worktree add --detach' '[dry-run] docker run --rm' \
-    'build-release.sh' "[dry-run] ssh -F $work/main/tmp/ssh_deploy_config robinhood-vps mkdir" \
+in_order '==> checks' '[dry-run] git worktree add --detach' \
+    "[dry-run] docker build --build-arg RUST_TOOLCHAIN=nightly-2026-10-21 -t $expected_image crates/robin_highscores/ops/release-image" \
+    '[dry-run] docker run --rm' \
+    'build-release.sh' '--with-verifier' "[dry-run] ssh -F $work/main/tmp/ssh_deploy_config robinhood-vps mkdir" \
     '[dry-run] scp -F' "robin-highscores-$FAKE_MAIN.tar.zst robinhood-vps:releases-incoming/" \
+    "robin-replay-verifier-$FAKE_MAIN.tar.zst robinhood-vps:releases-incoming/" \
+    'authority/SOURCE_COMMIT' \
     'sha256sum\ -c' "deploy-$FAKE_MAIN.sh" '127.0.0.1:8787/readyz' \
     '[dry-run] curl -fsS -o /dev/null https://robinhood.phiresky.xyz/api/v1/leaderboard-metadata' \
     'runtime: runtime-old' 'web: datadir unchanged' \
@@ -144,6 +166,8 @@ reject 'release FAILED'
 not_called scp
 not_called node
 not_called 'docker run'
+not_called 'docker build'
+reject 'docker image inspect'
 not_called 'ssh .*deploy-'
 called 'wrangler deployments list'
 if grep '^wrangler' "$FAKE_CALLS" | grep -qv 'deployments list'; then fail 'wrangler used beyond deployments list'; fi
@@ -232,6 +256,14 @@ expect 'release FAILED'
 expect "rollback.sh 0000previous"
 not_called 'curl -fsS -o /dev/null'
 reject '==> web:'
+
+# 5b. A verifier tarball whose SOURCE_COMMIT is not HEAD stops the release
+# before anything is uploaded or deployed.
+FAKE_VERIFIER_COMMIT=2222222222222222222222222222222222222222 release --server-only
+expect_status 1
+expect "verifier SOURCE_COMMIT 2222222222222222222222222222222222222222 is not HEAD $FAKE_MAIN"
+not_called scp
+reject '==> server: upload and deploy'
 
 # 6. A failed web stage prints the recorded Worker versions to roll back to.
 # The one-time migration has already written datadir-release.json from the

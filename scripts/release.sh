@@ -30,7 +30,6 @@ main_repo=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
 ssh_config=${ssh_config:-$main_repo/tmp/ssh_deploy_config}
 host=robinhood-vps
 site=https://robinhood.phiresky.xyz
-image=robin-release-bookworm:nightly-2026-08-25
 toolchain=${ROBIN_RELEASE_TOOLCHAIN:-$HOME/.local/share/robin_hood/deployment-toolchain}
 staging=${ROBIN_RELEASE_STAGING:-$HOME/.local/share/robin_hood/deployment-staging}
 datadir_source=${ROBIN_RELEASE_DATADIR_SOURCE:-$main_repo/datadirs/demo_leicester_ecoste}
@@ -71,6 +70,18 @@ on_exit() {
 }
 trap on_exit EXIT
 
+# Server build image, keyed by content: the toolchain channel is parsed from
+# rust-toolchain.toml (never restated here, so the two cannot drift) and the
+# tag carries a hash of the Dockerfile. A changed Dockerfile or toolchain
+# therefore yields a different tag, and `docker build` below is unconditional
+# (layer cache makes an unchanged rebuild a no-op) instead of the old
+# inspect-or-reuse check that silently kept a stale image.
+[[ -f rust-toolchain.toml ]] || die "missing rust-toolchain.toml; cannot derive the release toolchain"
+rust_toolchain_channel=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
+[[ -n $rust_toolchain_channel ]] || die "cannot parse toolchain channel from rust-toolchain.toml"
+image_hash=$(sha256sum crates/robin_highscores/ops/release-image/Dockerfile | cut -c1-12)
+image="robin-release-bookworm:${rust_toolchain_channel}-${image_hash}"
+
 step "checks"
 [[ -z "$(git status --porcelain --untracked-files=no)" ]] || die "working tree has uncommitted changes; commit first"
 commit=$(git rev-parse HEAD)
@@ -82,6 +93,7 @@ if ((dry_run)); then note "DRY RUN: [dry-run] commands are not executed"; fi
 release_server() {
     local root='~/.local/opt/robin-highscores' build_tree=$main_repo/.worktrees/release-build
     local name=robin-highscores-$commit previous out tarball sha
+    local verifier_name=robin-replay-verifier-$commit verifier_tarball verifier_sha verifier_commit
     [[ -f $ssh_config ]] || die "missing ssh config $ssh_config (pass --ssh-config)"
     step "server: build release tarball in Debian 12"
     note "check: live service release on $host"
@@ -93,18 +105,39 @@ release_server() {
     else
         run git worktree add --detach "$build_tree" "$commit"
     fi
-    docker image inspect "$image" >/dev/null 2>&1 ||
-        run docker build -t "$image" crates/robin_highscores/ops/release-image
+    # Unconditional build of the content-keyed tag (see `image` above): layer
+    # cache makes this a no-op when the Dockerfile and toolchain are unchanged.
+    run docker build --build-arg "RUST_TOOLCHAIN=$rust_toolchain_channel" -t "$image" \
+        crates/robin_highscores/ops/release-image
     out=$build_tree/target/release-tarballs
     # The target dir stays inside the dedicated build worktree, so Debian 12
-    # artifacts never mix with host builds. CARGO_HOME is per container.
+    # artifacts never mix with host builds. CARGO_HOME is per container. The
+    # same image builds the static musl replay verifier (--with-verifier)
+    # that ops/deploy.sh launches through the VPS `authority` symlink; it is
+    # built at this commit (the runtime commit of this release) alongside
+    # the service tarball.
     run docker run --rm -u "$(id -u):$(id -g)" -v "$main_repo:$main_repo" -w "$build_tree" \
         -e HOME=/tmp/buildhome -e CARGO_HOME=/tmp/buildhome/cargo \
         -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc "$image" bash -c \
-        'set -e; mkdir -p "$CARGO_HOME" "$1"; cp -r /opt/cargo/bin "$CARGO_HOME/"; git config --global --add safe.directory "*"; crates/robin_highscores/ops/build-release.sh "$1"' \
+        'set -e; mkdir -p "$CARGO_HOME" "$1"; cp -r /opt/cargo/bin "$CARGO_HOME/"; git config --global --add safe.directory "*"; crates/robin_highscores/ops/build-release.sh "$1"; crates/robin_highscores/ops/build-release.sh --with-verifier "$1"' \
         _ "$out"
     tarball=$out/$name.tar.zst
-    if ((dry_run)); then sha="<sha256>"; else sha=$(sha256sum "$tarball" | cut -d' ' -f1); fi
+    verifier_tarball=$out/$verifier_name.tar.zst
+    if ((dry_run)); then
+        sha="<sha256>"
+        verifier_sha="<sha256>"
+    else
+        sha=$(sha256sum "$tarball" | cut -d' ' -f1)
+        # Fail before any upload or deploy if the verifier built above is
+        # missing or was not built at HEAD: ops/build-release.sh records the
+        # exact build commit in SOURCE_COMMIT inside the tarball.
+        [[ -f $verifier_tarball ]] || die "verifier tarball $verifier_tarball missing after image build; refusing to deploy"
+        verifier_commit=$(tar --zstd -xOf "$verifier_tarball" "$verifier_name/SOURCE_COMMIT") ||
+            die "cannot read SOURCE_COMMIT from $verifier_tarball; refusing to deploy"
+        [[ $verifier_commit == "$commit" ]] ||
+            die "verifier SOURCE_COMMIT $verifier_commit is not HEAD $commit; refusing to deploy"
+        verifier_sha=$(sha256sum "$verifier_tarball" | cut -d' ' -f1)
+    fi
 
     step "server: upload and deploy on $host"
     rollback_hint="  deploy.sh already restores \`current\` when one of its steps fails; read its output
@@ -112,6 +145,14 @@ release_server() {
   Otherwise: ssh -F $ssh_config $host '$root/current/ops/rollback.sh ${previous:-<previous-commit>}'"
     run ssh -F "$ssh_config" "$host" 'mkdir -p ~/releases-incoming'
     run scp -F "$ssh_config" "$tarball" "$host:releases-incoming/"
+    run scp -F "$ssh_config" "$verifier_tarball" "$host:releases-incoming/"
+    # Install the verifier behind the `authority` symlink and prove on the
+    # VPS that its SOURCE_COMMIT is HEAD, before deploy.sh runs. The remote
+    # script verifies the tarball checksum and internal SHA256SUMS, swaps
+    # the old release directory aside only while the new one is verified,
+    # atomically repoints `authority`, and re-reads SOURCE_COMMIT through
+    # the symlink; any mismatch aborts this release before services stop.
+    run ssh -F "$ssh_config" "$host" "set -e; cd ~/releases-incoming; echo '$verifier_sha  $verifier_name.tar.zst' | sha256sum -c -; rm -rf $verifier_name; tar --zstd -xf $verifier_name.tar.zst; (cd $verifier_name && sha256sum --quiet -c SHA256SUMS); test \"\$(cat $verifier_name/SOURCE_COMMIT)\" = '$commit'; test -x $verifier_name/bin/robin-replay-verifier; mkdir -p $root/releases; if [[ -e $root/releases/$verifier_name ]]; then mv $root/releases/$verifier_name $root/releases/.verifier-stale-\$$; fi; mv $verifier_name $root/releases/$verifier_name; ln -sfn $root/releases/$verifier_name $root/authority.new; mv -T $root/authority.new $root/authority; rm -rf $root/releases/.verifier-stale-\$$; test \"\$(cat $root/authority/SOURCE_COMMIT)\" = '$commit'; test -x $root/authority/bin/robin-replay-verifier"
     run ssh -F "$ssh_config" "$host" "set -e; cd ~/releases-incoming; echo '$sha  $name.tar.zst' | sha256sum -c -; tar --zstd -xOf $name.tar.zst $name/ops/deploy.sh >deploy-$commit.sh; bash deploy-$commit.sh ~/releases-incoming/$name.tar.zst"
     step "server: verify"
     run ssh -F "$ssh_config" "$host" 'curl -fsS http://127.0.0.1:8787/readyz'

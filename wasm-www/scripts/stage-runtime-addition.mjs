@@ -44,6 +44,33 @@ export async function readRuntimeContract(repoRoot = resolve(import.meta.dirname
   return contract;
 }
 
+/**
+ * Versions of the tools that actually built the artifact, stamped into
+ * manifest.json so a published runtime can be attributed to its builder
+ * toolchain after the fact. The first line of each `--version` report is
+ * kept verbatim (wasm-opt/wasm-strip formats differ). Commands are
+ * parameters so tests can substitute fakes instead of requiring the
+ * pinned tools on PATH.
+ */
+export function builderProvenance({
+  rustc = "rustc",
+  bindgen = "wasm-bindgen",
+  wasmOpt = "wasm-opt",
+  wasmStrip = "wasm-strip",
+} = {}) {
+  const version = (command) => output(command, ["--version"]).split("\n")[0].trim();
+  const provenance = {
+    rustc: version(rustc),
+    wasmBindgen: version(bindgen),
+    wasmOpt: version(wasmOpt),
+    wasmStrip: version(wasmStrip),
+  };
+  for (const [tool, reported] of Object.entries(provenance)) {
+    if (!reported) throw new Error(`builder tool ${tool} reported no version`);
+  }
+  return provenance;
+}
+
 function output(command, args) {
   const env = { ...process.env };
   if (command === "git") {
@@ -145,6 +172,7 @@ export async function stageRuntimeAddition({
     commit,
     short,
     builtAt: new Date().toISOString().replace(/\.\d{3}Z$/u, "Z"),
+    builderProvenance: builderProvenance({ bindgen }),
     netProtocol: contract.netProtocol,
     ticketSchema: contract.ticketSchema,
     multiplayerContent: {

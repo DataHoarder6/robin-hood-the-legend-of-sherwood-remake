@@ -3,6 +3,11 @@ name: Rust quality
 on:
   push:
     branches: [main]
+    # Release tags get a quality run for the tagged commit so the native
+    # release publish gate can find (and require) a successful conclusion
+    # for that exact SHA; a branch-only trigger would leave tag SHAs
+    # dependent on whatever run the commit once had on main.
+    tags: ["v[0-9]*"]
   pull_request:
   workflow_dispatch:
 

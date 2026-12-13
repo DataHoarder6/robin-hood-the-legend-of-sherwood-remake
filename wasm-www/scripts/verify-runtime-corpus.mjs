@@ -191,10 +191,14 @@ async function validateManifest(
 ) {
   const manifestBytes = await readFile(resolve(root, manifestPath));
   const manifest = json(manifestBytes, manifestPath);
+  // `builderProvenance` is additive: manifests staged before builder
+  // stamping was introduced are retained in corpora without it.
+  const hasProvenance = Object.hasOwn(manifest, "builderProvenance");
   exactKeys(
     manifest,
     [
       "builtAt",
+      ...(hasProvenance ? ["builderProvenance"] : []),
       "commit",
       "files",
       "javascriptModules",
@@ -206,6 +210,19 @@ async function validateManifest(
     ],
     manifestPath,
   );
+  if (hasProvenance) {
+    exactKeys(
+      manifest.builderProvenance,
+      ["rustc", "wasmBindgen", "wasmOpt", "wasmStrip"],
+      `${manifestPath} builderProvenance`,
+    );
+    for (const tool of ["rustc", "wasmBindgen", "wasmOpt", "wasmStrip"]) {
+      const reported = manifest.builderProvenance[tool];
+      if (typeof reported !== "string" || !reported.trim()) {
+        throw new Error(`${manifestPath} builderProvenance.${tool} must be a non-empty version string`);
+      }
+    }
+  }
   if (
     !FULL_COMMIT.test(manifest.commit) ||
     !SHORT_COMMIT.test(manifest.short) ||
