@@ -695,4 +695,48 @@ mod tests {
         engine.initialize_coop_party();
         assert!(engine.coop_can_select(0, engine.world.pc_ids[0]));
     }
+
+    /// H39 mission-28 strand: the driver's HQ burst
+    /// (`UnselectAllPcs`, then `SelectPc` appends from the host seat)
+    /// must hold the host seat's assigned hero (Robin) in
+    /// `hero_selection`. The live run answered every post `ok` yet the
+    /// deployment readback never held PC 57, so one of the silent
+    /// `select_pc` gates dropped it. This drives the real command path
+    /// in a 2-seat Assigned party.
+    #[test]
+    fn assigned_host_selection_holds_its_hero_after_unselect_all() {
+        use crate::player_command::{PlayerCommand, PlayerId, PlayerInput};
+        let mut engine = party(2, 2);
+        engine.control.sim_config.coop.control = CharacterControl::Assigned;
+        engine.initialize_coop_party();
+        let assets = crate::engine::LevelAssets::new();
+        let sim = crate::sim_rng::test_context();
+        let robin = engine.players.seats[0]
+            .assigned_character
+            .expect("seat 0 assigned a hero");
+        let other = engine.world.pc_ids[0];
+
+        engine.apply_frame_commands_with_mode(
+            crate::engine::TickCtx::new(&sim, &assets),
+            &[PlayerInput::host(PlayerCommand::UnselectAllPcs)],
+            crate::engine::commands::SelectionCommandBatchMode::InferNestedSelection,
+        );
+        for id in [robin, other] {
+            engine.apply_frame_commands_with_mode(
+                crate::engine::TickCtx::new(&sim, &assets),
+                &[PlayerInput {
+                    player_id: PlayerId(0),
+                    command: PlayerCommand::SelectPc {
+                        pc_id: id,
+                        append: true,
+                    },
+                }],
+                crate::engine::commands::SelectionCommandBatchMode::InferNestedSelection,
+            );
+        }
+        assert!(
+            engine.hero_selection(PlayerId(0)).contains(&robin),
+            "host selection must hold its assigned hero after the HQ burst"
+        );
+    }
 }
