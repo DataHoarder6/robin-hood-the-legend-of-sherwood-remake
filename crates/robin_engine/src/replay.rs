@@ -1099,6 +1099,39 @@ pub fn state_hash_domain_parts(
             let named = players.seats.len().min(SEAT_PART_NAMES.len());
             for (index, seat) in players.seats[..named].iter().enumerate() {
                 parts.push((SEAT_PART_NAMES[index], compute(seat)));
+                // Field-level seat parts (diagnostic only): a whole-seat
+                // mismatch must name its field without another run.
+                // TEMP instrumentation for H39 frame-25 attribution:
+                // leaked names, diagnostic-only callers; revert or
+                // convert to Cow when the field is named.
+                let prefix = SEAT_PART_NAMES[index];
+                let leak = |suffix: &str| -> &'static str {
+                    Box::leak(format!("{prefix}.{suffix}").into_boxed_str())
+                };
+                parts.push((
+                    leak("assigned_character"),
+                    compute(&seat.assigned_character),
+                ));
+                parts.push((leak("connected"), compute(&seat.connected)));
+                parts.push((leak("nickname"), compute(&seat.nickname)));
+                parts.push((leak("selection"), compute(&seat.selection)));
+                parts.push((leak("selected_action"), compute(&seat.selected_action)));
+                parts.push((leak("planned_action"), compute(&seat.planned_action)));
+                parts.push((
+                    leak("planned_shield_target"),
+                    compute(&seat.planned_shield_target),
+                ));
+                parts.push((
+                    leak("action_before_control"),
+                    compute(&seat.action_before_control),
+                ));
+                parts.push((
+                    leak("quick_select_groups"),
+                    compute(&seat.quick_select_groups),
+                ));
+                parts.push((leak("locker_active"), compute(&seat.locker_active)));
+                parts.push((leak("follow_element"), compute(&seat.follow_element)));
+                parts.push((leak("is_lock_alt"), compute(&seat.is_lock_alt)));
             }
             if players.seats.len() > named {
                 parts.push(("seat[overflow]", compute(&players.seats[named..])));
