@@ -1101,37 +1101,19 @@ pub fn state_hash_domain_parts(
                 parts.push((SEAT_PART_NAMES[index], compute(seat)));
                 // Field-level seat parts (diagnostic only): a whole-seat
                 // mismatch must name its field without another run.
-                // TEMP instrumentation for H39 frame-25 attribution:
-                // leaked names, diagnostic-only callers; revert or
-                // convert to Cow when the field is named.
-                let prefix = SEAT_PART_NAMES[index];
-                let leak = |suffix: &str| -> &'static str {
-                    Box::leak(format!("{prefix}.{suffix}").into_boxed_str())
-                };
-                parts.push((
-                    leak("assigned_character"),
-                    compute(&seat.assigned_character),
-                ));
-                parts.push((leak("connected"), compute(&seat.connected)));
-                parts.push((leak("nickname"), compute(&seat.nickname)));
-                parts.push((leak("selection"), compute(&seat.selection)));
-                parts.push((leak("selected_action"), compute(&seat.selected_action)));
-                parts.push((leak("planned_action"), compute(&seat.planned_action)));
-                parts.push((
-                    leak("planned_shield_target"),
-                    compute(&seat.planned_shield_target),
-                ));
-                parts.push((
-                    leak("action_before_control"),
-                    compute(&seat.action_before_control),
-                ));
-                parts.push((
-                    leak("quick_select_groups"),
-                    compute(&seat.quick_select_groups),
-                ));
-                parts.push((leak("locker_active"), compute(&seat.locker_active)));
-                parts.push((leak("follow_element"), compute(&seat.follow_element)));
-                parts.push((leak("is_lock_alt"), compute(&seat.is_lock_alt)));
+                let names = SEAT_FIELD_PART_NAMES[index];
+                parts.push((names[0], compute(&seat.assigned_character)));
+                parts.push((names[1], compute(&seat.connected)));
+                parts.push((names[2], compute(&seat.nickname)));
+                parts.push((names[3], compute(&seat.selection)));
+                parts.push((names[4], compute(&seat.selected_action)));
+                parts.push((names[5], compute(&seat.planned_action)));
+                parts.push((names[6], compute(&seat.planned_shield_target)));
+                parts.push((names[7], compute(&seat.action_before_control)));
+                parts.push((names[8], compute(&seat.quick_select_groups)));
+                parts.push((names[9], compute(&seat.locker_active)));
+                parts.push((names[10], compute(&seat.follow_element)));
+                parts.push((names[11], compute(&seat.is_lock_alt)));
             }
             if players.seats.len() > named {
                 parts.push(("seat[overflow]", compute(&players.seats[named..])));
@@ -1148,6 +1130,121 @@ pub fn state_hash_domain_parts(
 /// this list fold into one `seat[overflow]` entry.
 const SEAT_PART_NAMES: [&str; 8] = [
     "seat[0]", "seat[1]", "seat[2]", "seat[3]", "seat[4]", "seat[5]", "seat[6]", "seat[7]",
+];
+
+const SEAT_FIELD_PART_NAMES: [[&str; 12]; 8] = [
+    [
+        "seat[0].assigned_character",
+        "seat[0].connected",
+        "seat[0].nickname",
+        "seat[0].selection",
+        "seat[0].selected_action",
+        "seat[0].planned_action",
+        "seat[0].planned_shield_target",
+        "seat[0].action_before_control",
+        "seat[0].quick_select_groups",
+        "seat[0].locker_active",
+        "seat[0].follow_element",
+        "seat[0].is_lock_alt",
+    ],
+    [
+        "seat[1].assigned_character",
+        "seat[1].connected",
+        "seat[1].nickname",
+        "seat[1].selection",
+        "seat[1].selected_action",
+        "seat[1].planned_action",
+        "seat[1].planned_shield_target",
+        "seat[1].action_before_control",
+        "seat[1].quick_select_groups",
+        "seat[1].locker_active",
+        "seat[1].follow_element",
+        "seat[1].is_lock_alt",
+    ],
+    [
+        "seat[2].assigned_character",
+        "seat[2].connected",
+        "seat[2].nickname",
+        "seat[2].selection",
+        "seat[2].selected_action",
+        "seat[2].planned_action",
+        "seat[2].planned_shield_target",
+        "seat[2].action_before_control",
+        "seat[2].quick_select_groups",
+        "seat[2].locker_active",
+        "seat[2].follow_element",
+        "seat[2].is_lock_alt",
+    ],
+    [
+        "seat[3].assigned_character",
+        "seat[3].connected",
+        "seat[3].nickname",
+        "seat[3].selection",
+        "seat[3].selected_action",
+        "seat[3].planned_action",
+        "seat[3].planned_shield_target",
+        "seat[3].action_before_control",
+        "seat[3].quick_select_groups",
+        "seat[3].locker_active",
+        "seat[3].follow_element",
+        "seat[3].is_lock_alt",
+    ],
+    [
+        "seat[4].assigned_character",
+        "seat[4].connected",
+        "seat[4].nickname",
+        "seat[4].selection",
+        "seat[4].selected_action",
+        "seat[4].planned_action",
+        "seat[4].planned_shield_target",
+        "seat[4].action_before_control",
+        "seat[4].quick_select_groups",
+        "seat[4].locker_active",
+        "seat[4].follow_element",
+        "seat[4].is_lock_alt",
+    ],
+    [
+        "seat[5].assigned_character",
+        "seat[5].connected",
+        "seat[5].nickname",
+        "seat[5].selection",
+        "seat[5].selected_action",
+        "seat[5].planned_action",
+        "seat[5].planned_shield_target",
+        "seat[5].action_before_control",
+        "seat[5].quick_select_groups",
+        "seat[5].locker_active",
+        "seat[5].follow_element",
+        "seat[5].is_lock_alt",
+    ],
+    [
+        "seat[6].assigned_character",
+        "seat[6].connected",
+        "seat[6].nickname",
+        "seat[6].selection",
+        "seat[6].selected_action",
+        "seat[6].planned_action",
+        "seat[6].planned_shield_target",
+        "seat[6].action_before_control",
+        "seat[6].quick_select_groups",
+        "seat[6].locker_active",
+        "seat[6].follow_element",
+        "seat[6].is_lock_alt",
+    ],
+    [
+        "seat[7].assigned_character",
+        "seat[7].connected",
+        "seat[7].nickname",
+        "seat[7].selection",
+        "seat[7].selected_action",
+        "seat[7].planned_action",
+        "seat[7].planned_shield_target",
+        "seat[7].action_before_control",
+        "seat[7].quick_select_groups",
+        "seat[7].locker_active",
+        "seat[7].follow_element",
+        "seat[7].is_lock_alt",
+    ],
 ];
 
 #[derive(Default)]
