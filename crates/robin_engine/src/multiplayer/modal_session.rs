@@ -354,7 +354,7 @@ impl NetChannels {
                 break;
             };
             match event {
-                NetEvent::ModalProposal { from, proposal } if is_host => {
+                NetEvent::ModalProposal { from, mut proposal } if is_host => {
                     if proposal.instance.session_id != self.session_id()? {
                         return Err("modal acknowledgement belongs to another session".into());
                     }
@@ -365,13 +365,29 @@ impl NetChannels {
                         continue; // An acknowledgement retransmitted after completion.
                     }
                     if !self.modal_instance_is_active(proposal.instance, &proposal.kind)? {
-                        if !is_shared_story_modal(&proposal.kind) {
-                            self.defer_modal_event(NetEvent::ModalProposal { from, proposal })?;
-                            continue;
+                        if is_shared_story_modal(&proposal.kind) {
+                            return Err(
+                                "modal acknowledgement does not name an admitted instance".into()
+                            );
                         }
-                        return Err(
-                            "modal acknowledgement does not name an admitted instance".into()
-                        );
+                        // A non-shared kind is minted from the presenting
+                        // seat's local cursor; a peer skewed by admission
+                        // frames proposes under a different `opened_frame`
+                        // stamp. Rebind to the host's active instance for
+                        // the same session/kind/occurrence (the peer's
+                        // actual outcome is still recorded, under the
+                        // host key) instead of deferring it forever.
+                        match self
+                            .active_instance_for_occurrence(proposal.instance, &proposal.kind)?
+                        {
+                            Some(host_instance) => {
+                                proposal.instance = host_instance;
+                            }
+                            None => {
+                                self.defer_modal_event(NetEvent::ModalProposal { from, proposal })?;
+                                continue;
+                            }
+                        }
                     }
                     // Every client outcome acknowledges that the page was
                     // read. The host still chooses whether to continue, load,
@@ -600,6 +616,31 @@ impl NetChannels {
             .any(|state| state.kind == *kind && state.active == Some(instance)))
     }
 
+    /// The active instance for the same session, kind and occurrence,
+    /// ignoring the `opened_frame` stamp. A non-shared kind (e.g.
+    /// LeaveMissionNow) is minted from the presenting seat's local
+    /// frame cursor, so a peer one frame skewed at admission proposes
+    /// under a different stamp than the host's admitted instance; the
+    /// host (authority) rebinds that vote to its own instance instead
+    /// of deferring it forever.
+    fn active_instance_for_occurrence(
+        &self,
+        instance: ModalInstanceId,
+        kind: &ModalKind,
+    ) -> Result<Option<ModalInstanceId>, String> {
+        Ok(self
+            .modal_sync
+            .lock()
+            .map_err(|_| "modal state lock poisoned")?
+            .occurrences
+            .iter()
+            .filter(|state| state.kind == *kind)
+            .filter_map(|state| state.active)
+            .find(|active| {
+                active.session_id == instance.session_id && active.occurrence == instance.occurrence
+            }))
+    }
+
     /// Decisions outlive the surface that displays them, so an early close or a
     /// reconnect cannot lose the result merely because no widget was polling.
     pub fn modal_decision(
@@ -611,10 +652,23 @@ impl NetChannels {
             .modal_sync
             .lock()
             .map_err(|_| "modal state lock poisoned")?;
+        // A non-shared kind is minted from the presenting seat's local
+        // cursor, so this seat's stamp may differ from the deciding
+        // seat's by the admission skew. Occurrence identity (session,
+        // kind, occurrence) still names the same page; shared story
+        // kinds keep exact matching (their instances are announced
+        // and adopted whole).
+        let same_page = |decision: &ModalDecision| {
+            decision.kind == *kind
+                && (decision.instance == instance
+                    || (!is_shared_story_modal(kind)
+                        && decision.instance.session_id == instance.session_id
+                        && decision.instance.occurrence == instance.occurrence))
+        };
         Ok(sync
             .decisions
             .iter()
-            .find(|decision| decision.instance == instance && decision.kind == *kind)
+            .find(|decision| same_page(decision))
             .filter(|decision| {
                 requires_modal_acknowledgements(kind)
                     || decision.decision_frame <= self.current_frame()
@@ -672,6 +726,21 @@ impl NetChannels {
                 .position(|old| !pinned.contains(&old.instance))
                 .ok_or("modal decision store is full of decisions still in use")?;
             sync.decisions.remove(index);
+        }
+        // Adopt the deciding seat's instance for this occurrence: a
+        // non-shared page minted here from a skewed cursor must clear
+        // its story barrier when the host decision names the same
+        // occurrence under a different `opened_frame` stamp.
+        let decided = decision.instance;
+        for state in &mut sync.occurrences {
+            if state.kind == decision.kind
+                && state.active.is_some_and(|active| {
+                    active.session_id == decided.session_id
+                        && active.occurrence == decided.occurrence
+                })
+            {
+                state.active = Some(decided);
+            }
         }
         sync.decisions.push(decision);
         Ok(())
@@ -804,10 +873,16 @@ impl NetChannels {
             .modal_sync
             .lock()
             .map_err(|_| "multiplayer modal state lock is poisoned".to_string())?;
-        let decided = sync
-            .decisions
-            .iter()
-            .any(|decision| decision.instance == instance && decision.kind == *kind);
+        // Same occurrence identity as `modal_decision`: a non-shared
+        // page decided under the host's stamp retires under the local
+        // mint (retain has rebound `active` to the deciding stamp).
+        let decided = sync.decisions.iter().any(|decision| {
+            decision.kind == *kind
+                && (decision.instance == instance
+                    || (!is_shared_story_modal(kind)
+                        && decision.instance.session_id == instance.session_id
+                        && decision.instance.occurrence == instance.occurrence))
+        });
         let state = sync
             .occurrences
             .iter_mut()
@@ -817,6 +892,17 @@ impl NetChannels {
             return Ok(());
         }
         if state.active != Some(instance) {
+            let same_page = !is_shared_story_modal(kind)
+                && state.active.is_some_and(|active| {
+                    active.session_id == instance.session_id
+                        && active.occurrence == instance.occurrence
+                });
+            if decided && same_page {
+                state.active = None;
+                sync.votes
+                    .retain(|vote| vote.instance != instance || vote.kind != *kind);
+                return Ok(());
+            }
             if decided {
                 return Ok(());
             }
@@ -1570,6 +1656,64 @@ mod tests {
                 Some(DialogResult::Completed)
             );
         }
+    }
+
+    /// H39 mission-28 win-prompt deadlock: LeaveMissionNow is not a
+    /// shared story modal, so each seat mints its instance from its
+    /// local frame cursor. A peer skewed by one admission frame
+    /// proposes under a different `opened_frame` stamp than the host's
+    /// admitted instance. Occurrence identity (session, kind,
+    /// occurrence) must still converge end-to-end: host decision
+    /// published, client completion retires its surface.
+    #[test]
+    fn leave_prompt_converges_across_admission_frame_skew() {
+        let kind = ModalKind::MissionState {
+            kind: crate::player_command::MissionStateModalKind::LeaveMissionNow,
+        };
+        let (host, host_in, host_out) = fixture();
+        let (client, client_in, client_out) = fixture();
+        host.publish_frame(1);
+        let host_instance = host.present_modal(&kind, true).unwrap();
+        // LeaveMissionNow requires no acknowledgements: the host decides
+        // on its own submit, under its frame-1 instance.
+        assert_eq!(
+            host.submit_modal_outcome(host_instance, &kind, DialogResult::Completed, true)
+                .unwrap(),
+            ModalPublication::HostDecisionQueued
+        );
+        forward(&host_out, &client_in, PlayerId::HOST);
+        client
+            .service_modal_session(false, 0, &mut |_, _, _| {})
+            .unwrap();
+        // The peer presents one frame late and mints its own stamp.
+        client.publish_frame(2);
+        let client_instance = client.present_modal(&kind, false).unwrap();
+        assert_ne!(
+            host_instance, client_instance,
+            "skewed admission stamps differ (the live mismatch)"
+        );
+        assert_eq!(host_instance.occurrence, client_instance.occurrence);
+        client
+            .submit_modal_outcome(client_instance, &kind, DialogResult::Completed, false)
+            .unwrap();
+        forward(&client_out, &host_in, PlayerId(1));
+        host.service_modal_session(true, 0, &mut |_, _, _| {})
+            .unwrap();
+        assert_eq!(
+            host.modal_decision(host_instance, &kind).unwrap(),
+            Some(DialogResult::Completed),
+            "host decision stands under its own instance"
+        );
+        assert_eq!(
+            client.modal_decision(client_instance, &kind).unwrap(),
+            Some(DialogResult::Completed),
+            "client reads the host decision under its minted instance"
+        );
+        client
+            .complete_modal_instance(&kind, client_instance)
+            .unwrap();
+        assert!(!client.story_barrier_pending());
+        assert!(!host.story_barrier_pending());
     }
 
     #[test]
