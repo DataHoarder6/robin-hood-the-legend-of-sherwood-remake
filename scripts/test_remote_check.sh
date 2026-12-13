@@ -470,11 +470,14 @@ else
         "${disc_unit:-none}" "$(cat "$FIXTURE_SYSTEMCTL_LOG" 2>/dev/null)"
     failures=$((failures + 1))
 fi
-disc_tmp_left=$(find /dev/shm -maxdepth 1 -name 'robin-gate.*' 2>/dev/null | wc -l)
-if (( disc_tmp_left == 0 )); then
+# Scope this assertion to the disconnect fixture's own gate TMPDIR. A
+# global /dev/shm/robin-gate.* count also sees the landing gate's parallel
+# main/test/wasm lanes, whose temp dirs are legitimately live here.
+disc_gate_tmp=$(grep -hoE '/dev/shm/robin-gate\.[A-Za-z0-9]+' "$disc_rendered"/*.sh 2>/dev/null | sort -u | head -n 1)
+if [ -n "$disc_gate_tmp" ] && [ ! -e "$disc_gate_tmp" ]; then
     printf 'ok   gate TMPDIR retired after disconnect\n'
 else
-    printf 'FAIL %s gate TMPDIR(s) left after disconnect\n' "$disc_tmp_left"
+    printf 'FAIL gate TMPDIR (%s) left after disconnect\n' "${disc_gate_tmp:-unresolved}"
     failures=$((failures + 1))
 fi
 
