@@ -50,17 +50,42 @@ gen-2 resync in the same evidence (`tb=36`) applies `ConnectSeat` on
 both seats and hashes agree again, which is why later missions in the
 run mostly converged despite repeated rejoins.
 
-## Why no fix lands with this investigation
+## The fix: resend at the retained original target (2026-12-13)
 
 The obvious resend (queue `ConnectSeat` to the joining writer stamped
 after the snapshot frame, mirroring the cached-`BeginSim` resend) is
 not sufficient by itself: the host applied the connect at its original
 target frame, so a resend stamped two frames after the snapshot can
 straddle a multiple-of-25 hash boundary (host applies at 25, joiner at
-27) and still desync. Choosing the stamp/all-seats rule that keeps
-every boundary converged is a protocol decision, and proving it needs
-the H40 process row green. Until then the transport regression stays
-red by design.
+27) and still desync. The shipped rule keeps every boundary converged:
+
+- `publish_connect_seats` retains the published target frame and
+  nickname on the seat (`connect_target_frame`/`connect_nickname`,
+  `peer_sessions.rs`), carried across an `ActiveReplacement` reclaim
+  exactly like `sim_connected`.
+- In `prepare_peer_session`'s opening queue, a `sim_connected` seat
+  whose snapshot frame predates the retained target receives the
+  `ConnectSeat` again, joiner-only, stamped at the retained original
+  target with the retained nickname. A snapshot at or past the target
+  already carries the connect, so nothing is resent. The host's own
+  engine and every other writer receive no second connect.
+- The joiner queues it as a late input; the rollback splice replays
+  it into the adopted journal at its original slot, so the pre-tick
+  state at every later multiple-of-25 boundary (hashes are sampled
+  pre-tick) already includes the connect the host hashed. A fresh
+  snapshot-relative stamp would instead apply after a boundary the
+  host already crossed, reintroducing this desync there. The retained
+  nickname matters for the same reason: `ConnectSeat` overwrites the
+  hashed seat nickname, so resending under the reclaim's Hello name
+  would diverge whenever it differs.
+
+Evidence on `249899d9c` (`case-H40-249899d9cf8b`): the gen-2 reclaim
+lands identically (`ActiveReplacement`, snapshot frame 1), and the
+gen-2 guest recording now executes `ConnectSeat` at its original
+target (timeline 2) instead of never. The run records zero `DESYNC`
+events, `desync_count=0` in every hash sample through frame 650, and
+matches at compared frame 25 onward. H40 still fails elsewhere (see
+below), so the DEFECTS row stays `open` until a full observed run.
 
 ## Regressions
 
@@ -70,14 +95,31 @@ red by design.
   through frame 25 when both apply the same commands; the engine tick
   is not the fault.
 - `rejoined_seat_writer_receives_its_connect_after_the_snapshot_frame`
-  (`crates/robin_rs/src/multiplayer/native/server/tests.rs`): red by
-  design (`#[ignore]` naming D37). Drives the exact
-  `ActiveReplacement` admission order and asserts the replacement
-  writer receives `ConnectSeat` stamped after the adopted snapshot
-  frame. Fails on the unfixed tree with the writer holding only
-  `Welcome` + `InitialSnapshot`.
+  (`crates/robin_rs/src/multiplayer/native/server/tests.rs`): green
+  (un-ignored). Drives the exact `ActiveReplacement` admission order
+  and asserts the replacement writer receives `ConnectSeat` stamped
+  after the adopted snapshot frame. Failed on the unfixed tree with
+  the writer holding only `Welcome` + `InitialSnapshot`.
+- `rejoined_connect_resend_keeps_the_straddled_hash_boundary_converged`
+  (same file): green. Host applies at boundary frame 25, gen-2 adopts
+  frame 24; asserts exactly one resend at the original target 25, so
+  no snapshot-relative stamp (26) straddles the frame-25 hash.
 
 Corroborating family member: proof5 (`case-H40-7dee68166838`) hangs at
 the mission-22 win prompt with host frame 2 vs peer frame 3 — seat
 frame drift at transitions, same admission-order family, not separately
 fixed here.
+
+2026-12-13 follow-up (`case-H40-249899d9cf8b`, snapshot
+`249899d9cf8b6321f7972676b16d88c30845d505`): H40 verdict `failed`, but
+not on this mechanism. The D37 reconvergence above holds (zero desyncs
+through six completed missions); the run dies at mission 22 when the
+peer, after a transport disconnect/reconnect, adopts snapshot frame 19
+and then receives `BeginSim{20}`, which the client admission machine
+rejects (`PeerWaitingForBegin{19}` requires frame == snapshot frame,
+`runtime/admission.rs`), ending the peer session. That is the cached-
+`BeginSim` precedent's own off-by-one on a reconnect whose snapshot
+advanced past the barrier frame — the proof5 frame-drift family, not
+covered by this fix. The D37 mechanism is closed by the recording and
+hash evidence; the H40 row needs that BeginSim/snapshot ordering fixed
+before it can go `observed`.
