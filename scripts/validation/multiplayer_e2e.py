@@ -3232,6 +3232,23 @@ class ScenarioRun:
                 # here polls its own fresh window from this frame.
                 if held_after_application(pc_id, post_frame):
                     break
+                # The burst may have landed on the dying session whose
+                # channels are replaced at install (`send_input` drops
+                # silently, HTTP still ok) — the same eat the Pseudo path
+                # below re-posts through. Re-post once into the live
+                # session and proof from a fresh post-post frame before
+                # judging a genuine reject or moving to the next satisfier.
+                self.events.event("hq_selection_reposted", peer=host.name,
+                                  mission_idx=index, pc_ids=[pc_id],
+                                  requirement=requirement)
+                post_select(pc_id)
+                if pc_id not in chosen_set:
+                    chosen.append(pc_id)
+                    chosen_set.add(pc_id)
+                post_frame, post_admission = host_frame_and_admission()
+                if post_frame is not None and held_after_application(
+                        pc_id, post_frame):
+                    break
                 self.events.event("hq_selection_proof_failed", peer=host.name,
                                   mission_idx=index, pc_ids=[pc_id],
                                   requirement=requirement)

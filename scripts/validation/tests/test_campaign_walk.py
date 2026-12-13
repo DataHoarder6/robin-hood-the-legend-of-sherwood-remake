@@ -3590,6 +3590,50 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         names = [call.args[0] for call in run.events.event.call_args_list]
         self.assertNotIn("hq_selection_proof_select_reposted", names)
 
+    def test_hq_selection_eaten_by_transition_is_reposted_and_proven(self):
+        """A sole satisfier whose first select is eaten is re-posted, proven.
+
+        H39 on 75671e253, mission 28: Robin (PC 57, the only character:0
+        satisfier, published selected at compose) never held after the
+        burst. The burst landed during the snapshot transition into the
+        new Sherwood session; its channels were replaced at install and
+        `send_input` dropped the selects (HTTP still ok) — the exact eat
+        the Pseudo path already re-posts through
+        (`hq_pseudo_select_reposted`). The non-Pseudo proof loop had no
+        such recovery: one unheld read failed the whole composition.
+        Model the eat: PC 51's first select is recorded but never lands;
+        the re-post into the live session lands and proves.
+        """
+        def selected_by_read(since_post, live_selected):
+            if since_post <= 1:
+                return set()
+            return set(live_selected)
+
+        run, host, posts, live = self.hq_proof_run(selected_by_read)
+        original_post = run.post.side_effect
+        eaten = set()
+
+        def post(peer, name, path, body, description):
+            if isinstance(body, dict) and "SelectPc" in body:
+                pc_id = body["SelectPc"]["pc_id"]["Pc"]
+                if pc_id == 51 and pc_id not in eaten:
+                    eaten.add(pc_id)
+                    posts.append((name, path, body))
+                    return {"ok": True}
+            return original_post(peer, name, path, body, description)
+
+        run.post = mock.Mock(side_effect=post)
+        with mock.patch.object(suite.time, "sleep"):
+            run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_selection_reposted", names)
+        selected_posts = [body["SelectPc"]["pc_id"]["Pc"] for _, _, body in posts
+                          if isinstance(body, dict) and "SelectPc" in body]
+        # PC 51 posted twice (eaten burst + proof-driven re-post); the
+        # quota filler is unchanged and no next-satisfier retry posted.
+        self.assertEqual(selected_posts, [51, 20, 58, 73, 55, 51])
+
     def test_hq_selection_proof_fails_loudly_when_no_satisfier_holds(self):
         """No held satisfier for a requirement fails before deploying.
 
@@ -3671,7 +3715,9 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
 
         timeouts = [call.kwargs for call in run.events.event.call_args_list
                     if call.args[0] == "hq_selection_proof_window_timed_out"]
-        self.assertEqual(len(timeouts), 1)
+        # Two windows open (and time out): the burst post and the
+        # transition-eat re-post, each judged before the loud failure.
+        self.assertEqual(len(timeouts), 2)
         self.assertEqual(timeouts[0]["pc_ids"], [51])
         self.assertEqual(timeouts[0]["post_frame"], 0)
         self.assertEqual(timeouts[0]["frame"], 0)
