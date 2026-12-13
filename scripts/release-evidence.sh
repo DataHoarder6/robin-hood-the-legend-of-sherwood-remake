@@ -45,6 +45,14 @@ refused() { # REASON
 die() { refused "$1"; }
 
 case_id=
+domain_hash_log_line=
+case ${ROBIN_DOMAIN_HASH_LOG:-} in
+    ''|0|1) ;;
+    *) printf 'release-evidence: ROBIN_DOMAIN_HASH_LOG must be unset, 0 or 1\n' >&2; exit 2 ;;
+esac
+if [ -n "${ROBIN_DOMAIN_HASH_LOG:-}" ]; then
+    domain_hash_log_line="export ROBIN_DOMAIN_HASH_LOG=\"${ROBIN_DOMAIN_HASH_LOG}\""
+fi
 if [[ ${1:-} == --case ]]; then
     [ $# -ge 3 ] || usage
     case_id=$2
@@ -296,10 +304,7 @@ export ROBIN_E2E_BINARY="$binary"
 export ROBINHOOD_DATA_DIR="$data_abs"
 export ROBIN_E2E_EVIDENCE="$case_evidence"
 export ROBIN_E2E_ONLY_CASE="$case_id"
-if [ -n "\${ROBIN_DOMAIN_HASH_LOG:-}" ]; then
-    printf 'release-evidence: forwarding ROBIN_DOMAIN_HASH_LOG=%s\n' "\$ROBIN_DOMAIN_HASH_LOG" >&2
-    export ROBIN_DOMAIN_HASH_LOG="\$ROBIN_DOMAIN_HASH_LOG"
-fi
+$domain_hash_log_line
 nix develop --command bash scripts/check-quality.sh multiplayer-e2e
 EOF
     then
