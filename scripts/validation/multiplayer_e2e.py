@@ -104,8 +104,11 @@ DEPLOYMENT_READBACK_S = 10
 INPUT_DELAY_FRAMES = 2
 # The frame-aware proof poll is bounded far below the barrier budget:
 # the application window is a handful of frames once the gate opens, so
-# a select still unheld after this many seconds past its window is a
-# genuine engine reject, named loudly before deploying.
+# a select still unheld when this deadline expires is a genuine engine
+# reject, named loudly before deploying. The deadline is the only
+# reject verdict: opening the window is merely the earliest truthful
+# readback, and an apply can land after it (case-H40-f89d7b012044), so
+# the poll keeps running — re-posting once partway — until it expires.
 HQ_SELECTION_PROOF_WINDOW_S = 30
 # A run settles once no peer has advanced a frame or its admission phase for
 # this long: longer than INITIAL_CONNECT_TIMEOUT (15 s,
@@ -2946,11 +2949,24 @@ class ScenarioRun:
         # before Tie was ever proof-checked — a race, not a reject. So
         # proof-reading is frame-aware: after posting a satisfier, poll
         # until admission is `running` AND the `/state` frame is past the
-        # application window, and only then judge held. A PC still unheld
-        # after that window is a genuine reject (the engine refuses a PC
-        # `is_pc_selectable` rejects — inactive, dead, unconscious, ... —
-        # which the command reply does not distinguish): try the next
-        # satisfier, and fail before deploying when none holds.
+        # application window, and return True the moment the PC is seen
+        # held there. But the window opening is only the earliest truthful
+        # readback, not proof of rejection: case-H40-f89d7b012044 mission
+        # 22 posted PC20's select ok at 176.474 and the proof judged a
+        # genuine reject at window-open + one settled re-read (177.405,
+        # two settled reads) — yet the same select held in the 178.091
+        # deploy team list, i.e. its apply landed after the proof had
+        # already moved on to PC65. A first window-open read that misses
+        # the PC is therefore never a reject verdict: the poll keeps
+        # running until `HQ_SELECTION_PROOF_WINDOW_S` expires, re-posts
+        # the select once partway (a post can be eaten by a session
+        # transition — the Pseudo path below already re-posts for
+        # exactly that — while the re-post rebases the application
+        # target), and only at the deadline calls a still-unheld PC a
+        # genuine reject (the engine refuses a PC `is_pc_selectable`
+        # rejects — inactive, dead, unconscious, ... — which the command
+        # reply does not distinguish): try the next satisfier, and fail
+        # before deploying when none holds.
         # Admissions under which a posted select can be applied on a sim
         # tick: `running` once BeginSim has opened the gate, and
         # `not_required` when there is no mission transport to gate it
@@ -2983,7 +2999,7 @@ class ScenarioRun:
                     and frame > post_frame + INPUT_DELAY_FRAMES)
 
         def held_after_application(pc_id, post_frame):
-            """Poll until the select's application window has passed.
+            """Poll until the PC is held, the deadline judging rejection.
 
             `post_frame` is rebased at the first poll that observes an
             open admission: a select posted before the gate opened is
@@ -2991,17 +3007,33 @@ class ScenarioRun:
             (`holds_start_commands` flush), so the target is
             flush_frame + INPUT_DELAY_FRAMES, not the pre-gate frame —
             and a snapshot-frame jump at gate-open must not open the
-            window instantly. Bounded by
-            [`HQ_SELECTION_PROOF_WINDOW_S`]; a timeout (frame never
-            advanced, gate never opened, or the PC still unheld past
-            the window) is reported as unheld with the last frame and
-            admission named, never as an infinite poll. A frame held by
-            a synchronized popup is driven through
+            window instantly. Past the application window the poll
+            returns True the moment the PC reads held; a window-open
+            read that still misses it is never a reject verdict (the
+            H40 mission-22 transient above: the apply landed after two
+            settled window-open reads), so the poll keeps running until
+            [`HQ_SELECTION_PROOF_WINDOW_S`] expires. Partway through —
+            once, and only while the PC is still unheld after the first
+            window-open reads — the select is re-posted: a post eaten
+            by a session transition is indistinguishable from a slow
+            apply, and the re-post rebases `post_frame` so the new
+            target is measured from the re-post. A re-post before the
+            window first opens is not spent: a pre-gate post is
+            deferred, not eaten, and the gate-open rebase already
+            covers it. At the deadline a still-unheld PC is a genuine
+            reject (frame never advanced, gate never opened, or the
+            engine refuses a PC `is_pc_selectable` rejects on every
+            apply): the timeout event names the last frame and
+            admission and the caller tries the next satisfier — never
+            an infinite poll, never an accept without proof. A frame
+            held by a synchronized popup is driven through
             `dismiss_held_surface` like every other HQ readback, so the
             poll can clear the surface instead of burning the bound.
             """
-            deadline = time.monotonic() + HQ_SELECTION_PROOF_WINDOW_S
-            settled = False
+            started = time.monotonic()
+            deadline = started + HQ_SELECTION_PROOF_WINDOW_S
+            repost_at = started + HQ_SELECTION_PROOF_WINDOW_S / 2
+            reposted = False
             rebased = post_frame is None
             held_surface = (None, time.monotonic())
             dismissals = 0
@@ -3014,7 +3046,6 @@ class ScenarioRun:
                     # pre-gate frame a resync jump has left behind.
                     post_frame = frame
                     rebased = True
-                    settled = False
                 held_surface, dismissals = self.dismiss_held_surface(
                     frame, admission, held_surface, dismissals,
                     HQ_DISMISSAL_BUDGET, "hq_selection_proof_dismissed")
@@ -3035,15 +3066,13 @@ class ScenarioRun:
                 if applied_window_open(post_frame, frame, admission):
                     if pc_id in held:
                         return True
-                    # The window has passed and this readback is the
-                    # first that could truthfully show the PC held: a PC
-                    # absent from it is a genuine reject, not a race.
-                    # One settled re-read at the same window guards
-                    # against a flickering snapshot, then judge.
-                    if settled:
-                        return False
-                    settled = True
-                    continue
+                    # The window has passed and this readback could
+                    # truthfully show the PC held, but a settle-read
+                    # absent here is not a reject verdict: the engine
+                    # apply can land after it (case-H40-f89d7b012044).
+                    # Keep polling to the deadline; the half-way
+                    # re-post below covers a post the session
+                    # transition ate.
                 if time.monotonic() >= deadline:
                     self.events.event(
                         "hq_selection_proof_window_timed_out",
@@ -3051,6 +3080,29 @@ class ScenarioRun:
                         pc_ids=[pc_id], post_frame=post_frame,
                         frame=frame, admission=admission)
                     return False
+                if not reposted and time.monotonic() >= repost_at \
+                        and applied_window_open(post_frame, frame, admission):
+                    # The one partway re-post, spent only once the
+                    # window has opened and the PC is still unheld
+                    # (the held case returned above): a pre-gate post
+                    # is deferred by the gate, not eaten, so no re-post
+                    # is burned before the window ever opens.
+                    reposted = True
+                    self.events.event(
+                        "hq_selection_proof_select_reposted",
+                        peer=host.name, mission_idx=index,
+                        pc_ids=[pc_id])
+                    post_select(pc_id)
+                    repost_frame, _repost_admission = (
+                        host_frame_and_admission())
+                    if isinstance(repost_frame, int) \
+                            and not isinstance(repost_frame, bool):
+                        # The re-post's target is stamped at its own
+                        # post-processing, so the window is measured
+                        # from this frame — the same post-post capture
+                        # the caller uses for the burst post.
+                        post_frame = repost_frame
+                    continue
                 time.sleep(0.1)
 
         for requirement in required:
@@ -3100,8 +3152,9 @@ class ScenarioRun:
             else:
                 raise ScenarioDeadline(
                     f"{host.name}: mission {index} requirement {requirement} "
-                    f"is not held in the host selection after the application "
-                    f"window (admission running, frame past post + "
+                    f"is not held in the host selection at the application "
+                    f"proof deadline ({HQ_SELECTION_PROOF_WINDOW_S} s, "
+                    f"admission running, frame past post + "
                     f"{INPUT_DELAY_FRAMES}): PC(s) {satisfiers} do not appear "
                     f"selected in the engine readback after the driver "
                     f"selected them, so the deployment walk would never "
@@ -3116,10 +3169,11 @@ class ScenarioRun:
             # (H39 at 92e2d80cb: 30 ok selects, then blazon-on + msg-1000
             # flushed into a session whose seat selection was empty, team []
             # forever). Proof the conversion team exactly like a required
-            # satisfier: wait out the application window, re-post any PC
-            # the transition ate (the re-post lands in the live session),
-            # and fail before deploy if a convertible still does not hold
-            # — never reach msg-1000 with an unproven selection.
+            # satisfier: `held_after_application` polls to the proof
+            # deadline and re-posts the select once partway (the re-post
+            # lands in the live session), and fail before deploy if a
+            # convertible still does not hold at the deadline — never
+            # reach msg-1000 with an unproven selection.
             for pc_id in list(chosen):
                 post_frame, post_admission = host_frame_and_admission()
                 if post_frame is None:
@@ -3135,24 +3189,16 @@ class ScenarioRun:
                         f"be proved — failing before deploy")
                 if held_after_application(pc_id, post_frame):
                     continue
-                # The first post never landed (consumed by the session
-                # transition, or a genuine engine reject). Re-post once
-                # into the now-running session and proof again from a
-                # fresh post-post frame; still unheld is a real reject.
-                self.events.event("hq_pseudo_select_reposted",
-                                  peer=host.name, mission_idx=index,
-                                  pc_ids=[pc_id])
-                post_select(pc_id)
-                post_frame, post_admission = host_frame_and_admission()
-                if post_frame is None or not held_after_application(
-                        pc_id, post_frame):
-                    raise ScenarioDeadline(
-                        f"{host.name}: Pseudo mission {index} convertible "
-                        f"PC {pc_id} is not held in the host selection "
-                        f"after the application window and a re-post "
-                        f"(frame past post + {INPUT_DELAY_FRAMES}): the "
-                        f"men-to-blazon walk would read an empty selection "
-                        f"and credit zero — failing before deploy")
+                # Still unheld at the deadline even after the proof's
+                # partway re-post: a genuine engine reject.
+                raise ScenarioDeadline(
+                    f"{host.name}: Pseudo mission {index} convertible "
+                    f"PC {pc_id} is not held in the host selection "
+                    f"at the application proof deadline "
+                    f"({HQ_SELECTION_PROOF_WINDOW_S} s, frame past "
+                    f"post + {INPUT_DELAY_FRAMES}): the men-to-blazon "
+                    f"walk would read an empty selection and credit "
+                    f"zero — failing before deploy")
         self.events.event("hq_mission_team_selected", peer=host.name,
                           mission_idx=index, pc_ids=chosen, required=required)
 

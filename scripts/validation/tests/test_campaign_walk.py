@@ -486,17 +486,18 @@ class PseudoBlazonGateTest(unittest.TestCase):
             return track_post(peer, name, path, body, description)
 
         run.post = mock.Mock(side_effect=post)
-        with mock.patch.object(suite.time, "sleep"):
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite, "HQ_SELECTION_PROOF_WINDOW_S", 0.3):
             run.compose_hq_mission_team(host, 2)
         selected = [body["SelectPc"]["pc_id"]["Pc"]
                     for _name, _path, body in posts
                     if isinstance(body, dict) and "SelectPc" in body]
         # Every convertible PC was posted twice: the eaten first burst
-        # and the proof-driven re-post into the live session.
+        # and the proof's partway re-post into the live session.
         self.assertEqual(selected,
                          [52, 53, 54, 55, 56, 57, 58, 59, 60] * 2)
         names = [call.args[0] for call in run.events.event.call_args_list]
-        self.assertIn("hq_pseudo_select_reposted", names)
+        self.assertIn("hq_selection_proof_select_reposted", names)
         self.assertIn("hq_mission_team_selected", names)
 
     def test_pseudo_selection_never_held_fails_before_deploy(self):
@@ -514,7 +515,8 @@ class PseudoBlazonGateTest(unittest.TestCase):
             return {"ok": True}
 
         run.post = mock.Mock(side_effect=post)
-        with mock.patch.object(suite.time, "sleep"):
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite, "HQ_SELECTION_PROOF_WINDOW_S", 0.3):
             with self.assertRaises(suite.ScenarioDeadline):
                 run.compose_hq_mission_team(host, 2)
 
@@ -3393,15 +3395,16 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
             # The compose-time and immediate post readbacks publish
             # nobody selected; later reads publish the live selection
             # minus PC 20, which the engine never held despite the
-            # posted select — a genuine reject, judged only after the
-            # frame-aware proof's application window.
+            # posted select — a genuine reject, judged only at the
+            # proof deadline (after the partway re-post also fails).
             if since_post <= 1:
                 return set()
             return live_selected - {20}
 
         run, host, posts, live = self.hq_proof_run(selected_by_read)
 
-        run.compose_hq_mission_team(host, 22)
+        with mock.patch.object(suite, "HQ_SELECTION_PROOF_WINDOW_S", 0.3):
+            run.compose_hq_mission_team(host, 22)
 
         names = [call.args[0] for call in run.events.event.call_args_list]
         self.assertIn("hq_selection_proof_failed", names)
@@ -3412,7 +3415,9 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         self.assertEqual(detail["requirement"], "action=LittleJohnCarry")
         selected_posts = [body["SelectPc"]["pc_id"]["Pc"] for _, _, body in posts
                           if isinstance(body, dict) and "SelectPc" in body]
-        self.assertEqual(selected_posts, [51, 20, 58, 73, 55, 63])
+        # PC20 was posted twice (burst + the proof's partway re-post)
+        # before the deadline judged it and PC63 took over.
+        self.assertEqual(selected_posts, [51, 20, 58, 73, 55, 20, 63])
 
     def test_hq_selection_proof_waits_for_the_application_window(self):
         """A select absent at frame 0 but held past post+2 is NOT a reject.
@@ -3445,8 +3450,10 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         selected_posts = [body["SelectPc"]["pc_id"]["Pc"] for _, _, body in posts
                           if isinstance(body, dict) and "SelectPc" in body]
         # PC 20 held once its window opened: no retry select (63) was
-        # posted for LittleJohnCarry.
+        # posted for LittleJohnCarry, and no partway re-post either.
         self.assertEqual(selected_posts, [51, 20, 58, 73, 55])
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertNotIn("hq_selection_proof_select_reposted", names)
 
     def test_hq_selection_proof_fails_loudly_when_no_satisfier_holds(self):
         """No held satisfier for a requirement fails before deploying.
@@ -3463,8 +3470,9 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
 
         run, host, posts, live = self.hq_proof_run(selected_by_read)
 
-        with self.assertRaisesRegex(suite.ScenarioDeadline, "not held"):
-            run.compose_hq_mission_team(host, 22)
+        with mock.patch.object(suite, "HQ_SELECTION_PROOF_WINDOW_S", 0.3):
+            with self.assertRaisesRegex(suite.ScenarioDeadline, "not held"):
+                run.compose_hq_mission_team(host, 22)
 
         names = [call.args[0] for call in run.events.event.call_args_list]
         self.assertIn("hq_selection_proof_failed", names)
@@ -3614,6 +3622,90 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
         names = [call.args[0] for call in run.events.event.call_args_list]
         self.assertNotIn("hq_selection_proof_failed", names)
         self.assertNotIn("hq_selection_proof_window_timed_out", names)
+
+    def test_hq_selection_proof_keeps_polling_until_the_deadline(self):
+        """A select held late but before the deadline still proves.
+
+        Evidence case-H40-f89d7b012044 mission 22: PC20's select posted ok
+        at 176.474, the proof judged a genuine reject at window-open +
+        one settled re-read (177.405, two settled reads), and the same
+        select held by the 178.091 team list — the old proof judged
+        reject more than a second before the apply landed. The proof
+        must keep polling after the window opens and return True the
+        moment the PC is seen held, at any point before the deadline.
+        """
+        def selected_by_read(since_post, live_selected):
+            # PC20 is absent from its first window-open readbacks and
+            # lands only on the 24th poll after its post; every other PC
+            # holds as soon as its own window opens.
+            if 20 in live_selected and since_post < 24:
+                return live_selected - {20}
+            return set(live_selected)
+
+        run, host, posts, live = self.hq_proof_run(selected_by_read)
+        with mock.patch.object(suite.time, "sleep", lambda _s: None):
+            run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertNotIn("hq_selection_proof_failed", names)
+        self.assertNotIn("hq_selection_proof_window_timed_out", names)
+        selected_posts = [body["SelectPc"]["pc_id"]["Pc"] for _, _, body in posts
+                          if isinstance(body, dict) and "SelectPc" in body]
+        # PC20 proved without a re-post: the late apply was proof
+        # enough, so no retry select (63) and no duplicate PC20 post.
+        self.assertEqual(selected_posts, [51, 20, 58, 73, 55])
+
+    def test_hq_selection_proof_fails_at_the_deadline_after_one_repost(self):
+        """A PC the engine rejects on every apply fails at the deadline.
+
+        The proof keeps polling until `HQ_SELECTION_PROOF_WINDOW_S`
+        expires — it never judges reject at the first settled window
+        read — re-posts the select once partway (a post eaten by a
+        session transition looks exactly like this), and returns False
+        only at the deadline, so the caller tries the next satisfier.
+        """
+        def selected_by_read(since_post, live_selected):
+            if since_post <= 1:
+                return set()
+            return live_selected - {20}
+
+        run, host, posts, live = self.hq_proof_run(selected_by_read)
+        with mock.patch.object(suite, "HQ_SELECTION_PROOF_WINDOW_S", 1.0), \
+                mock.patch.object(suite.time, "sleep", lambda _s: None):
+            run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertIn("hq_selection_proof_failed", names)
+        detail = next(
+            call.kwargs for call in run.events.event.call_args_list
+            if call.args[0] == "hq_selection_proof_failed")
+        self.assertEqual(detail["pc_ids"], [20])
+        selected_posts = [body["SelectPc"]["pc_id"]["Pc"] for _, _, body in posts
+                          if isinstance(body, dict) and "SelectPc" in body]
+        # PC20 was posted twice — the burst post plus exactly one
+        # partway re-post — then the proof failed it at the deadline and
+        # the walk moved on to the next satisfier, PC63.
+        self.assertEqual(selected_posts, [51, 20, 58, 73, 55, 20, 63])
+
+    def test_hq_selection_proof_held_on_first_read_posts_no_repost(self):
+        """A PC held at its first window-open read proves with no re-post.
+
+        Pair of `test_hq_selection_proof_fails_at_the_deadline_after_one_repost`:
+        the partway re-post fires only while the PC is still unheld, so
+        an instantly-held select is never posted twice.
+        """
+        def selected_by_read(since_post, live_selected):
+            return set(live_selected)
+
+        run, host, posts, live = self.hq_proof_run(selected_by_read)
+        with mock.patch.object(suite.time, "sleep", lambda _s: None):
+            run.compose_hq_mission_team(host, 22)
+
+        names = [call.args[0] for call in run.events.event.call_args_list]
+        self.assertNotIn("hq_selection_proof_failed", names)
+        selected_posts = [body["SelectPc"]["pc_id"]["Pc"] for _, _, body in posts
+                          if isinstance(body, dict) and "SelectPc" in body]
+        self.assertEqual(selected_posts, [51, 20, 58, 73, 55])
 
     def test_hq_team_composition_is_a_no_op_without_a_matching_surface(self):
         run = suite.ScenarioRun.__new__(suite.ScenarioRun)
