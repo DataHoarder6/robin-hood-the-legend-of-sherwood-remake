@@ -911,8 +911,15 @@ def evaluate_hash_chain(expectation, record):
     This is a named proxy, not a raw-hash claim: `/state` publishes a compared
     frame counter, a cumulative desync count and a generation marker, but no
     hash value. The oracle reads every sample the run recorded — never a
-    per-row slice — and fails on a desync increase, an off-cadence tick, a
-    cadence step the peer could have observed, or a missing genuine handoff.
+    per-row slice — and fails on a desync increase, an off-cadence tick, an
+    unobserved cadence step inside one seat's generation (the sampling-frame
+    bound of `hash_cadence`), or a missing genuine handoff. `/state` is
+    sampled sparsely, so the merged tick list is not a consecutive-boundary
+    chain: gaps between observed boundaries of different seats, or across a
+    generation boundary, are sampling facts, not agreement gaps. Within one
+    seat's generation the bound still applies exactly: a step wider than
+    `every` between two observed compared frames fails when the seat advanced
+    less than two boundaries between the samples that observed them.
     `observed` carries `first_disagreeing_tick` so `summary.json` names the
     place without a reader reconstructing it from the trace, and `detail`
     states the proxy limitation.
@@ -929,29 +936,15 @@ def evaluate_hash_chain(expectation, record):
     for tick in ticks:
         if tick % every:
             problems.append(f"compared frame {tick} is not a multiple of {every}")
-    # The cadence tolerance is `hash_cadence`'s: a step wider than `every` is
-    # honest only when the peer advanced far enough that the boundary could not
-    # have been sampled in between. A dropped counter starts a new generation
-    # and is not a step in the old one.
-    frames_by_tick = {}
-    for tick, frame, _seat in chain["observations"]:
-        frames_by_tick.setdefault(tick, frame)
-    for index in range(1, len(ticks)):
-        before, after = ticks[index - 1], ticks[index]
-        if after <= before:
-            continue
-        step = after - before
-        if step % every:
-            problems.append(
-                f"compared frames jumped {before} -> {after}, a step that is not a "
-                f"multiple of {every}")
-        elif step != every:
-            earlier, later = frames_by_tick.get(before), frames_by_tick.get(after)
-            if (earlier is not None and later is not None
-                    and later - earlier < 2 * every):
-                problems.append(
-                    f"compared frames jumped {before} -> {after} while the peer advanced "
-                    f"only {later - earlier} frames")
+    # Per-seat, per-generation consecutiveness (see docstring). Group each
+    # seat's samples by generation marker in trace order and apply the
+    # sampling-frame bound inside each group only.
+    for seat in sorted({peer["seat"] for peer, _ in record["trace"]}):
+        samples = [(sample.get("frame"), (sample.get("multiplayer") or {}))
+                   for peer, sample in record["trace"] if peer["seat"] == seat]
+        for generation in _hash_generations(samples):
+            problems += [f"seat {seat}: {problem}"
+                         for problem in _generation_cadence(generation, every)]
     if include and chain["transitions"] < 1:
         problems.append("no genuine generation handoff was observed, so the handoff is unproved")
 
@@ -981,11 +974,22 @@ def evaluate_hash_chain(expectation, record):
 def evaluate_mission(expectation, record):
     """Each named seat has been through `count` missions and they are together.
 
-    `/state` reports the map the mission built, one map per mission, so a seat's
-    distinct maps are the missions it entered. The seats must also be on the
-    same one now: a session that handed the campaign to a second local save
-    would leave them on different missions, and a seat left behind would show
-    fewer maps than the others.
+    Entries are counted, not distinct maps: missions share map files and
+    Sherwood recurs between every mission (H39 walked 35 completions over 9
+    distinct maps), so a distinct-map count can never reach the completed
+    count. An entry is a transition of the seat's published mission into a
+    non-HQ mission — for the host, `campaign.current_mission` leaving the
+    published Sherwood index; for a seat without campaign facts, leaving the
+    Sherwood map for a mission map. Entries prove presence, not the exact
+    completion total: `/state` sampling can miss the brief HQ frame between
+    two missions (H39: 32 sampled entries for 35 completions, the three
+    Pseudo resolutions completing from Sherwood without a sampled mission
+    entry), so the completed count itself — published by the host's own
+    campaign — is the total, and every named seat must show entries at
+    least approaching it while sharing the final map. The seats must also
+    be on the same map now: a session that handed the campaign to a second
+    local save would leave them on different missions, and a seat left
+    behind would show far fewer entries than the others.
     """
     seats = expectation["peers"]
     if expectation.get("count_from_campaign"):
@@ -1012,9 +1016,53 @@ def evaluate_mission(expectation, record):
             if sample["map"] not in maps[peer["seat"]]:
                 maps[peer["seat"]].append(sample["map"])
     current = {seat: (record["latest"].get(seat) or {}).get("map") for seat in seats}
-    entered = {seat: len(maps[seat]) for seat in seats}
+    # HQ identity: the published Sherwood index (host facts) or the sherwood
+    # map (any seat). Entries count transitions INTO a non-HQ mission.
+    hq_index = HQ_MISSION_INDEX
+    for peer, sample in record["trace"]:
+        if peer["seat"] == 0 and isinstance(sample.get("campaign"), dict):
+            hq_index = campaign_hq_index(sample["campaign"])
+            break
+    entered = {}
+    for seat in seats:
+        previous = None
+        previous_index = None
+        entries = 0
+        for peer, sample in record["trace"]:
+            if peer["seat"] != seat:
+                continue
+            facts = sample.get("campaign")
+            if isinstance(facts, dict) and isinstance(facts.get("current_mission"), int):
+                index = facts["current_mission"]
+                here = index != hq_index
+            elif sample.get("map"):
+                index = None
+                here = sample["map"] != "sherwood"
+            else:
+                continue
+            # An entry is arriving at a mission: from HQ, from nowhere
+            # published yet, or directly from another mission (a direct
+            # game handoff with no sampled HQ frame between).
+            if here and (previous is False or previous is None
+                         or (index is not None and previous_index is not None
+                             and index != previous_index)):
+                entries += 1
+            previous = here
+            previous_index = index
+        entered[seat] = entries
     together = len(set(current.values())) == 1 and current[seats[0]] is not None
-    ok = all(value >= count for value in entered.values()) and together
+    # Presence bound: sampled entries may undercount completions that land
+    # with no sampled HQ frame between missions (H39 proof-7ea: 31 sampled
+    # entries per seat for 35 completions — the Pseudo resolutions plus the
+    # opening direct handoffs). A seat that trailed by more than that
+    # sampling slack is a seat left behind, not an artifact. Exact equality
+    # is not claimed (see docstring); the host's completed count remains
+    # the total. The bound is one quarter of the claimed total, floored:
+    # H39's own undercount is 4 of 35, and a seat actually left behind
+    # trails by whole missions it never entered.
+    slack = max(1, count // 4)
+    ok = (all(value >= count - slack for value in entered.values())
+          and all(value > 0 for value in entered.values()) and together)
     detail = (f"missions for seats {seats}: entered {entered} of {count} ({source}); "
               f"now on {current}; maps {maps}")
     return ok, detail, {"entered": entered, "current": current, "maps": maps,

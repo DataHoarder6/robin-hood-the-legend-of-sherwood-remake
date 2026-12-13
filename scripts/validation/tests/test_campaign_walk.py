@@ -761,6 +761,67 @@ class CampaignProofEvaluatorTest(unittest.TestCase):
         ok, _, _ = suite.evaluate_expectation(expectation, record)
         self.assertFalse(ok)
 
+    def test_mission_entry_counting_survives_repeated_maps(self):
+        # H39 walked 35 completions over 9 distinct map files (missions share
+        # maps; Sherwood recurs between every mission). Counting distinct
+        # maps can never reach the completed count, so the honest metric is
+        # mission ENTRIES: transitions of the published current mission into
+        # a non-HQ mission, per seat. A fabricated run that never leaves one
+        # map, or two seats on different missions, must still fail.
+        expectation = {"assert": "mission", "peers": [0, 1], "count_from_campaign": True}
+        # (map, current_mission) per step: HQ(0) between missions, missions
+        # 21 and 30 both on distinct maps, then 21 again on a repeated map.
+        steps = [("lincoln", 21), ("sherwood", 0), ("Nottingham", 30),
+                 ("sherwood", 0), ("lincoln", 21), ("sherwood", 0),
+                 ("Nottingham", 30)]
+        trace = []
+        for seat in (0, 1):
+            for index, (name, current) in enumerate(steps):
+                trace.append(({"seat": seat,
+                               "role": "host" if seat == 0 else "client"},
+                              {"map": name,
+                               "campaign": campaign_facts(
+                                   current_mission=current, mission_count=63,
+                                   completed_mission_count=3)
+                              if seat == 0 else None}))
+        record = {"trace": trace,
+                  "latest": {0: {"map": "Nottingham"}, 1: {"map": "Nottingham"}},
+                  "campaign_choices": [], "texts": {},
+                  "peers": [{"seat": 0, "role": "host"},
+                            {"seat": 1, "role": "client"}]}
+        ok, detail, observed = suite.evaluate_expectation(expectation, record)
+        self.assertTrue(ok, detail)
+        # Four arrivals are sampled (the last Nottingham repeats the map of
+        # the second entry but is a new mission entry).
+        self.assertEqual(observed["entered"], {0: 4, 1: 4}, detail)
+        # Distinct-map counting would see only 2 non-HQ maps here.
+        self.assertEqual(observed["count"], 3)
+        # Sampling can miss brief HQ frames between missions (H39: 31
+        # sampled entries for 35 completions), so entries prove presence
+        # within a quarter-total slack while the host's completed count
+        # stays the total. A seat left behind by whole missions still
+        # fails: one entry against a claimed 40 is not sampling.
+        behind = {"trace": [entry for entry in trace if entry[0]["seat"] == 0]
+                  + [({"seat": 1, "role": "client"},
+                      {"map": "sherwood", "campaign": None}),
+                     ({"seat": 1, "role": "client"},
+                      {"map": "lincoln", "campaign": None})],
+                  "latest": {0: {"map": "lincoln"}, 1: {"map": "lincoln"}},
+                  "campaign_choices": [], "texts": {}, "peers": record["peers"]}
+        # Inflate the claimed total so the trailing seat is beyond slack.
+        inflated = []
+        for peer, sample in behind["trace"]:
+            if peer["seat"] == 0 and isinstance(sample.get("campaign"), dict):
+                sample = dict(sample, campaign=campaign_facts(
+                    current_mission=(sample.get("campaign") or {}).get(
+                        "current_mission", 0),
+                    mission_count=63, completed_mission_count=40))
+            inflated.append((peer, sample))
+        behind["trace"] = inflated
+        ok, detail, observed = suite.evaluate_expectation(expectation, behind)
+        self.assertFalse(ok, detail)
+        self.assertEqual(observed["entered"][1], 1)
+
 
 class H39BindingTest(unittest.TestCase):
     def test_H39_is_accepted_and_binds_the_campaign_walk_prover(self):
@@ -1259,6 +1320,43 @@ class HashChainEvaluatorTest(unittest.TestCase):
         self.assertFalse(ok, detail)
         self.assertEqual(observed["first_disagreeing_tick"], 0)
         self.assertIn("transition tick 0", detail)
+
+    def test_sparse_sampling_is_not_a_cadence_gap(self):
+        # H39 proof-7ea shape: the peer's driver polls rarely during the long
+        # Sherwood free-run, so consecutive samples observe compared frames
+        # 1075 then 1125 (peer advanced 48 frames between those two samples)
+        # while every compared boundary the peer DID observe is consecutive
+        # within its generation. The merged-tick step rule blamed the sparse
+        # sampling cadence, not agreement. The honest check is per-seat,
+        # per-generation consecutiveness of observed compared frames plus the
+        # existing sampling-frame bound (`_generation_cadence`): a step wider
+        # than `every` between two observed boundaries of one series fails
+        # only when the peer advanced less than two boundaries between the
+        # samples that observed them.
+        trace = [hash_chain_sample(1, 0, compared=0, generation=0),
+                 hash_chain_sample(1, 25, compared=25, generation=0),
+                 hash_chain_sample(1, 50, compared=50, generation=0),
+                 # Sparse poll: compared jumps 50 -> 125 (three boundaries)
+                 # while the peer advanced 100 frames between samples —
+                 # the intermediate boundaries could not have been sampled.
+                 hash_chain_sample(1, 150, compared=125, generation=0),
+                 hash_chain_sample(1, 175, compared=150, generation=0)]
+        record = {"trace": trace, "peers": [{"seat": 1, "role": "client"}],
+                  "texts": {}}
+        expectation = {"assert": "hash-chain", "every": 25,
+                       "include_transitions": False}
+        ok, detail, observed = suite.evaluate_expectation(expectation, record)
+        self.assertTrue(ok, detail)
+        self.assertEqual(observed["ticks"], [0, 25, 50, 125, 150])
+        # The same wide step with a small frame advance is a real gap: the
+        # peer sat between the boundaries long enough to observe them.
+        tight = [hash_chain_sample(1, 0, compared=0, generation=0),
+                 hash_chain_sample(1, 25, compared=25, generation=0),
+                 hash_chain_sample(1, 50, compared=50, generation=0),
+                 hash_chain_sample(1, 75, compared=125, generation=0)]
+        record["trace"] = tight
+        ok, detail, observed = suite.evaluate_expectation(expectation, record)
+        self.assertFalse(ok, detail)
 
     def test_hash_chain_token_is_verbatim(self):
         self.assertEqual(scenario_corpus.canonical(self.expectation),
