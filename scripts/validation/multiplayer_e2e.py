@@ -2194,6 +2194,38 @@ class ScenarioRun:
             return False
         return max(frames) - min(frames) <= max_skew
 
+    def cursors_safe_to_inject(self, allow_peer_lag=False):
+        """Whether a host-authored command is safe to post now.
+
+        The dangerous direction is a peer PREDICTING ahead of the host: the
+        command echo lands as a late input and the rollback replay can
+        diverge (D12/#83, D21/D24). A peer LAGGING behind the host clock is
+        the opposite shape — it has not simulated the command's frame yet,
+        so the echo arrives as a future input, never a late one. In a long
+        free-running Sherwood phase the peer ticks slightly slower and the
+        lag never closes (H39 853s hang: lag 16->38, hashes agreeing at
+        every compared frame), so exact equality is unsatisfiable there.
+        ``allow_peer_lag`` admits that shape for the HQ commit choice only;
+        every other replicated post keeps the exact-equality wait.
+        """
+        if not allow_peer_lag:
+            return self.cursors_aligned()
+        frames = {}
+        for peer in self.peers:
+            if not peer.alive():
+                continue
+            frame = (self.latest.get(peer.seat) or {}).get("frame")
+            if isinstance(frame, int):
+                frames[peer.seat] = frame
+        if len(frames) < 2:
+            return False
+        host_frame = frames.get(0)
+        if host_frame is None:
+            return False
+        # No peer ahead of the host by more than the one-frame tolerance the
+        # other driver gates already use; lag behind is admitted.
+        return all(host_frame - frame >= -1 for frame in frames.values())
+
     def require_live(self, description):
         """Fail now when a seat this wait needs has exited.
 
@@ -2209,7 +2241,7 @@ class ScenarioRun:
                     f"{peer.name} (seat {peer.seat}) exited with status "
                     f"{peer.exit_status()} while waiting to {description}")
 
-    def wait_for_cursors(self, description):
+    def wait_for_cursors(self, description, allow_peer_lag=False):
         """Poll until both live seats publish the same frame cursor.
 
         Every replicated `PlayerCommand` the driver posts is stamped with the
@@ -2220,11 +2252,17 @@ class ScenarioRun:
         `dispatch_faults` already holds `command` / `script-win` to this
         precondition; the other replicated POSTs must hold it too. A seat that
         never catches up raises a named deadline instead of posting anyway.
+
+        With ``allow_peer_lag`` (the HQ commit choice only), a peer lagging
+        BEHIND the host clock satisfies the wait immediately: that direction
+        cannot produce a late input (see `cursors_safe_to_inject`), and in a
+        long Sherwood phase exact equality never occurs. The symmetrical
+        predicting-ahead direction still waits for zero skew.
         """
         deadline = time.monotonic() + BARRIER_DEADLINE_S
         while time.monotonic() < deadline:
             self.require_live(description)
-            if self.cursors_aligned():
+            if self.cursors_safe_to_inject(allow_peer_lag=allow_peer_lag):
                 return
             self.poll()
             time.sleep(0.1)
@@ -3727,7 +3765,8 @@ class ScenarioRun:
         # The selection is a host-authored replicated command too. A client
         # that is still predicting ahead when it arrives replays it late, so
         # the new generation can start from divergent sequence allocation.
-        self.wait_for_cursors(f"commit campaign choice {index}")
+        self.wait_for_cursors(f"commit campaign choice {index}",
+                              allow_peer_lag=True)
         # A Pseudo is never launched — it has no level and a zero beam-me
         # quota, so the playable sequence below (select, blazon-off,
         # msg-1000 walk, StartMission) can never admit a team into it. The

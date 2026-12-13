@@ -2374,6 +2374,43 @@ class ReplicatedInputSkewTest(unittest.TestCase):
         self.assertEqual(posts[0][:3],
                          ("mission_result", "/mission-result", {"result": "aborted"}))
 
+    def test_a_predicting_peer_still_blocks_a_host_authored_commit_choice(self):
+        # The dangerous direction must keep waiting: a peer ahead of the host
+        # predicts frames the host command has not reached, so the echo is a
+        # late input (#128/D24). The lag admission must not admit it.
+        run, host, posts = self.driver(host_frame=800, peer_frame=805,
+                                       advance=(1, 1))
+        with mock.patch.object(suite.time, "sleep"):
+            with mock.patch.object(suite, "BARRIER_DEADLINE_S", 0.3):
+                with self.assertRaises(suite.ScenarioDeadline):
+                    run.wait_for_cursors("commit campaign choice 36",
+                                         allow_peer_lag=True)
+
+    def test_a_lagging_peer_does_not_block_a_host_authored_commit_choice(self):
+        # H39 proof-f89 (853s hang): after a Pseudo resolution the Sherwood
+        # clock runs long with no mission-entry reset; the peer ticks ~4%
+        # slower and lags 16->38 frames while hashes agree at every compared
+        # frame (desync_count=0). Exact-equality `wait_for_cursors` then
+        # never returns and the walk burns its 90s deadline without posting.
+        # The dangerous direction is a PREDICTING peer ahead of the host
+        # (late-input rollback, #128/D24); a lagging peer behind the host
+        # clock is not that shape and must not block the HQ commit.
+        run, host, posts = self.driver(host_frame=805, peer_frame=789,
+                                       advance=(1, 1))
+        captured = {}
+
+        def commit():
+            run.wait_for_cursors("commit campaign choice 36",
+                                   allow_peer_lag=True)
+            captured["posts"] = list(posts)
+
+        with mock.patch.object(suite.time, "sleep"):
+            commit()
+        self.assertEqual(run.poll.call_count, 0,
+                         "a lagging peer must not spin the cursor wait")
+        self.assertEqual(captured["posts"], [],
+                         "the wait returns before any post is made")
+
     def test_an_aligned_pair_posts_after_the_win_frame_only(self):
         run, host, posts = self.driver(100, 100, advance=(2, 2))
         with mock.patch.object(suite.time, "sleep"):
