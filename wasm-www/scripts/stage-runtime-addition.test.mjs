@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runtimeBuildPlan } from "./build-runtime.mjs";
 import { CURRENT_DEMO_URL } from "./datadir-release.mjs";
 import {
   RUNTIME_ADDITION_BUILD,
+  builderProvenance,
   readRuntimeContract,
   stageRuntimeAddition,
   validateFullManifestSha256,
@@ -36,6 +37,46 @@ test("staging reads the compatibility numbers from the checked-in runtime contra
     assert(Number.isSafeInteger(contract[key]));
   assert.equal(validateFullManifestSha256(""), null);
   assert.throws(() => validateFullManifestSha256("bad"), /Full manifest/u);
+});
+
+test("builder provenance stamps each tool's reported version", async () => {
+  const root = await mkdtemp(join(tmpdir(), "robin-runtime-stage-"));
+  try {
+    const fakeTool = async (name, version) => {
+      const path = join(root, name);
+      const body = version
+        ? `#!/bin/sh\necho '${version}'\necho 'ignored second line'\n`
+        : "#!/bin/sh\nexit 0\n";
+      await writeFile(path, body);
+      await chmod(path, 0o755);
+      return path;
+    };
+    const provenance = builderProvenance({
+      rustc: await fakeTool("rustc", "rustc 1.99.0-nightly (fakehash 2026-01-01)"),
+      bindgen: await fakeTool("wasm-bindgen", "wasm-bindgen 0.2.129"),
+      wasmOpt: await fakeTool("wasm-opt", "wasm-opt version 132 (version_132)"),
+      wasmStrip: await fakeTool("wasm-strip", "1.0.41"),
+    });
+    assert.deepEqual(provenance, {
+      rustc: "rustc 1.99.0-nightly (fakehash 2026-01-01)",
+      wasmBindgen: "wasm-bindgen 0.2.129",
+      wasmOpt: "wasm-opt version 132 (version_132)",
+      wasmStrip: "1.0.41",
+    });
+    const emptyRustc = await fakeTool("rustc-empty", "");
+    assert.throws(
+      () =>
+        builderProvenance({
+          rustc: emptyRustc,
+          bindgen: join(root, "wasm-bindgen"),
+          wasmOpt: join(root, "wasm-opt"),
+          wasmStrip: join(root, "wasm-strip"),
+        }),
+      /reported no version/u,
+    );
+  } finally {
+    await rm(root, { recursive: true });
+  }
 });
 
 test("staging rejects a missing or invalid datadir release before creating an artifact", async () => {

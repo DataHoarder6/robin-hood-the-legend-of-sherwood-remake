@@ -69,6 +69,61 @@ jobs:
             echo "should_build=true" >> "${GITHUB_OUTPUT}"
           fi
 
+  # Publish gate: packaging may proceed, but nothing is published unless the
+  # Rust quality workflow concluded successfully for this exact commit. The
+  # gate polls the latest Rust quality run for the triggering SHA; if no run
+  # was ever triggered for it (a tag pushed before the tags trigger existed,
+  # or a manual dispatch on a branch), it dispatches one on the triggering
+  # ref and waits for that. Unknown, missing, in-progress-at-timeout, or
+  # non-success conclusions all fail closed: the release job needs this job.
+  quality-gate:
+    name: Require successful Rust quality for this commit
+    needs: changes
+    if: needs.changes.outputs.should_build == 'true' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      actions: write
+    steps:
+      - name: Wait for a successful Rust quality run for ${{ github.sha }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dispatched=0
+          for ((attempt = 1; attempt <= 300; attempt++)); do
+            runs_json="$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/rust-quality.yml/runs?per_page=100")"
+            latest="$(jq -c --arg sha "${GITHUB_SHA}" '[.workflow_runs[] | select(.head_sha == $sha)][0] // empty' <<<"${runs_json}")"
+            if [[ -z "${latest}" ]]; then
+              if ((dispatched == 0)); then
+                echo "No Rust quality run for ${GITHUB_SHA} yet; dispatching one on ${GITHUB_REF_NAME}."
+                if ! gh api -X POST "/repos/${GITHUB_REPOSITORY}/actions/workflows/rust-quality.yml/dispatches" -f ref="${GITHUB_REF_NAME}"; then
+                  echo "Could not dispatch Rust quality for ${GITHUB_SHA}; refusing to publish (fail closed)." >&2
+                  exit 1
+                fi
+                dispatched=1
+              else
+                echo "Rust quality run for ${GITHUB_SHA} dispatched; waiting for it to appear..."
+              fi
+            else
+              status="$(jq -r .status <<<"${latest}")"
+              conclusion="$(jq -r .conclusion <<<"${latest}")"
+              run_id="$(jq -r .id <<<"${latest}")"
+              if [[ "${status}" == completed ]]; then
+                if [[ "${conclusion}" == success ]]; then
+                  echo "Rust quality run ${run_id} for ${GITHUB_SHA} succeeded."
+                  exit 0
+                fi
+                echo "Latest Rust quality run ${run_id} for ${GITHUB_SHA} concluded '${conclusion}'; refusing to publish." >&2
+                exit 1
+              fi
+              echo "Rust quality run ${run_id} for ${GITHUB_SHA} is ${status}; waiting..."
+            fi
+            sleep 30
+          done
+          echo "Timed out waiting for a successful Rust quality run for ${GITHUB_SHA}; refusing to publish (fail closed)." >&2
+          exit 1
+
   package:
     name: ${{ matrix.name }}
     needs: changes
@@ -356,7 +411,7 @@ jobs:
       group: native-release-publish
       cancel-in-progress: false
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    needs: package
+    needs: [package, quality-gate]
     runs-on: ubuntu-latest
     permissions:
       actions: read
