@@ -385,16 +385,23 @@ class MissionTest(unittest.TestCase):
                 "trace": trace, "statuses": {}, "latest": current}
 
     def test_both_seats_entered_both_missions_together(self):
-        record = self.record({0: ["Lin", "Lin", "Sherwood"], 1: ["Lin", "Sherwood"]})
+        # Entry counting (not distinct maps): each arrival at Lin from
+        # Sherwood is one entered mission; the final Sherwood visit is
+        # the return between missions, not an entry.
+        record = self.record({0: ["Lin", "sherwood", "Lin", "sherwood"],
+                              1: ["Lin", "sherwood", "Lin", "sherwood"]})
         ok, detail, observed = suite.evaluate_expectation(
             {"assert": "mission", "peers": [0, 1], "count": 2}, record)
         self.assertTrue(ok, detail)
         self.assertEqual(observed["entered"], {0: 2, 1: 2})
 
     def test_a_repeated_map_is_one_mission(self):
+        # Consecutive samples on the same map are one entry, however
+        # many samples repeat it; one entry cannot satisfy count 3
+        # even with the sampling slack.
         record = self.record({0: ["Lin", "Lin"], 1: ["Lin", "Lin"]})
         ok, detail, _ = suite.evaluate_expectation(
-            {"assert": "mission", "peers": [0, 1], "count": 2}, record)
+            {"assert": "mission", "peers": [0, 1], "count": 3}, record)
         self.assertFalse(ok)
         self.assertIn("entered {0: 1, 1: 1}", detail)
 

@@ -3702,7 +3702,7 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
             run.compose_hq_mission_team(host, 22)
 
         names = [call.args[0] for call in run.events.event.call_args_list]
-        self.assertIn("hq_selection_reposted", names)
+        self.assertIn("hq_selection_proof_select_reposted", names)
         selected_posts = [body["SelectPc"]["pc_id"]["Pc"] for _, _, body in posts
                           if isinstance(body, dict) and "SelectPc" in body]
         # PC 51 posted twice (eaten burst + proof-driven re-post); the
@@ -3790,9 +3790,10 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
 
         timeouts = [call.kwargs for call in run.events.event.call_args_list
                     if call.args[0] == "hq_selection_proof_window_timed_out"]
-        # Two windows open (and time out): the burst post and the
-        # transition-eat re-post, each judged before the loud failure.
-        self.assertEqual(len(timeouts), 2)
+        # One proof window runs to its deadline (the partway re-post is
+        # spent only once the window opens, which never happens here)
+        # and times out loudly before the failure.
+        self.assertEqual(len(timeouts), 1)
         self.assertEqual(timeouts[0]["pc_ids"], [51])
         self.assertEqual(timeouts[0]["post_frame"], 0)
         self.assertEqual(timeouts[0]["frame"], 0)
