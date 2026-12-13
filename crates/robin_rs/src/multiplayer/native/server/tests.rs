@@ -3584,12 +3584,16 @@ fn hq_return_replacement_mission_delivers_begin_sim_to_host_and_peer() {
 /// `ConnectSeat` broadcast input stamped after the snapshot frame it
 /// adopts, so both engines apply the same connect.
 ///
-/// Red by design until the admission fix lands: the resend stamp rule must
-/// also keep the frame-25 hash boundary converged when the host's original
-/// application and the joiner's resend straddle it, which is a protocol
-/// decision (see `docs/DEFECTS.md` D37), not a test weakening.
+/// The stamp is the seat's original target frame, not a fresh
+/// `snapshot + INPUT_DELAY` one. A fresh stamp can straddle the next
+/// multiple-of-25 hash boundary the host already crossed (host applies
+/// at 25, joiner at 27) and desync there; the original target already
+/// passed on the host, so the joiner's late-input path splices it into
+/// the adopted journal and every boundary forward converges.
+///
+/// [`docs/DEFECTS.md` D37](../../../docs/DEFECTS.md) records the defect;
+/// this regression names the admission order that loses the command.
 #[test]
-#[ignore = "D37: rejoined ActiveReplacement seat never receives its ConnectSeat (DEFECTS D37)"]
 fn rejoined_seat_writer_receives_its_connect_after_the_snapshot_frame() {
     let (context, _events) = dispatch_test_context();
     context.frame_cursor.store(0, super::Ordering::Relaxed);
@@ -3642,5 +3646,80 @@ fn rejoined_seat_writer_receives_its_connect_after_the_snapshot_frame() {
                 && matches!(input.command, robin_engine::player_command::PlayerCommand::ConnectSeat { player_id, .. } if player_id == PlayerId(claim_b.seat))
         )),
         "rejoined seat must receive its ConnectSeat stamped after the adopted snapshot frame 1: {queued:?}"
+    );
+}
+
+/// D37 boundary straddle: the host applied the seat's `ConnectSeat` at
+/// frame 25, a multiple-of-25 hash boundary. The rejoined writer adopts
+/// a frame-24 snapshot (captured before that application) and returns
+/// at host cursor 23. A resend stamped at `snapshot + INPUT_DELAY`
+/// (frame 26) or anywhere past the boundary would leave the joiner's
+/// pre-tick-25 state missing the connect the host hashed at 25, so the
+/// frame-25 comparison desyncs before the resend ever lands. The only
+/// stamp that keeps every boundary converged is the seat's original
+/// target frame (25): the joiner's late-input splice replays it into
+/// the adopted journal at its original slot, so the pre-tick-25 states
+/// agree. The host and the original incarnation must not receive a
+/// second connect.
+#[test]
+fn rejoined_connect_resend_keeps_the_straddled_hash_boundary_converged() {
+    let (context, _events) = dispatch_test_context();
+    let owner = PeerOwner::Native([38; 32]);
+    // First incarnation admitted at host cursor 23: the host broadcasts
+    // ConnectSeat with target frame 25 (23 + INPUT_DELAY), which is
+    // itself a state-hash boundary.
+    context.frame_cursor.store(23, super::Ordering::Relaxed);
+    let (sender_a, mut wire_a) = writer_pair();
+    let claim_a = {
+        let mut peers = context.peers.lock();
+        peers.readiness.host_frame = Some(23);
+        peers.sessions.claim_seat(owner, "peer1", sender_a).unwrap()
+    };
+    super::connect_all_provisional_seats(&context);
+    {
+        let queued: Vec<_> = std::iter::from_fn(|| wire_a.try_recv().ok())
+            .map(|frame| frame.msg)
+            .collect();
+        assert!(
+            queued.iter().any(|message| matches!(
+                message,
+                NetMsg::BroadcastInput { target_frame: 25, input, .. }
+                if matches!(input.command, robin_engine::player_command::PlayerCommand::ConnectSeat { player_id, .. } if player_id == PlayerId(claim_a.seat))
+            )),
+            "first incarnation must receive its ConnectSeat at the boundary frame 25: {queued:?}"
+        );
+    }
+    // Relaunched before the seat was released: adopts the frame-24
+    // snapshot (taken before the host's frame-25 tick applied the
+    // connect) while the host cursor is still 23 in this fixture's
+    // clock terms, so the resend would be stamped past the boundary
+    // under any snapshot-relative rule.
+    *context.initial_snapshot.lock().unwrap() = Some(InitialSnapshotData {
+        frame: 24,
+        engine_bytes: vec![1, 2, 3],
+        state_hash: 0,
+    });
+    let (claim_b, mut wire_b) = super::prepare_peer_session(&context, owner, "peer1").unwrap();
+    assert_eq!(claim_b.kind, super::SeatClaimKind::ActiveReplacement);
+    assert_eq!(claim_b.seat, claim_a.seat);
+    let queued: Vec<_> = std::iter::from_fn(|| wire_b.try_recv().ok())
+        .map(|frame| frame.msg)
+        .collect();
+    let connects: Vec<_> = queued
+        .iter()
+        .filter_map(|message| match message {
+            NetMsg::BroadcastInput {
+                target_frame, input, ..
+            } if matches!(input.command, robin_engine::player_command::PlayerCommand::ConnectSeat { player_id, .. } if player_id == PlayerId(claim_b.seat)) => {
+                Some(*target_frame)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        connects,
+        vec![25],
+        "rejoined seat must receive exactly its original ConnectSeat at the boundary frame 25 \
+         (a snapshot-relative stamp at 26 would straddle the frame-25 hash): {queued:?}"
     );
 }
