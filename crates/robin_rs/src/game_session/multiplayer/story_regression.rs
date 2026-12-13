@@ -1055,6 +1055,153 @@ fn one_robin_startup_scroll_reaches_both_players_in_authored_missions() {
     }
 }
 
+/// H39 frame-25 attribution follow-up: DOMAINHASH proved only
+/// `players.seat[0]` diverges, at generation frame 3, on both seats
+/// to different values. The one-shot PostInitialize stage runs at a
+/// presentation boundary (~frame 3) whose script callbacks may read
+/// presentation-local state. Tick both adopted engines with
+/// PostInitialize at frame 3 and compare seat 0 field by field.
+#[test]
+#[ignore = "requires full game data via ROBINHOOD_DATA_DIR"]
+fn post_initialize_at_frame_3_keeps_seat0_converged() {
+    use robin_engine::engine::{
+        Engine, EngineArgs, LevelLoadArgs, SimConfig, SimulationFrameInput,
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let data = robin_test_support::original_data::data_directory("");
+    let (base_campaign, profiles, context) =
+        crate::main_entry::rust_init_with_roots(Some(&data), Some(root)).unwrap();
+    let files = context.preparation_files().unwrap().clone();
+    let mut bank_host = Host::scratch(640.0, 480.0);
+    bank_host
+        .frontend
+        .resources
+        .frame_holder_before_publication_mut()
+        .initialize_sprite_bank_with_files(".", &files)
+        .unwrap();
+    let mission_name = "H01_Lin_VL";
+    let mut campaign = base_campaign.clone();
+    let mission = campaign
+        .missions
+        .iter()
+        .position(|m| m.profile(&profiles).mission_filename == mission_name)
+        .unwrap();
+    campaign.force_next_mission(&profiles, mission);
+    let config = SimConfig {
+        script_enabled: true,
+        coop: robin_engine::coop::CoopRules {
+            players: 2,
+            team: [b'R', 0, 0, 0, 0],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (campaign, selected, seed, config) =
+        Engine::select_next_mission(campaign, &profiles, 0, config);
+    assert_eq!(selected, mission);
+    let mut assets = LevelAssets::new();
+    assets.profile_manager = profiles.clone();
+    assets.sprite_scriptor = Arc::new(robin_engine::sprite_script::SpriteScriptor::with_resources(
+        Arc::new(robin_engine::sprite_script::MissionResourceEnvironment::from_files(&files)),
+    ));
+    assets.bank_signature = bank_host.frontend.resources.frame_holder().signature();
+    let path = files
+        .resolve_data_path(&format!("Data/Levels/{mission_name}.scb"))
+        .unwrap();
+    let program = robin_engine::script_manager::ScriptProgram::from_scb(
+        robin_assets::scb::parse_file(&path).unwrap(),
+    )
+    .unwrap();
+    assets.scripts.mission_programs = Arc::new(std::collections::BTreeMap::from([(
+        mission_name.to_owned(),
+        Arc::new(program),
+    )]));
+    let mut text = robin_assets::resource_manager::ResourceManager::with_files(files.clone());
+    text.attach_resource_file("Data/Text/Level.res").unwrap();
+    (assets.peasant_firstnames, assets.peasant_surnames) =
+        crate::game_session::load_peasant_name_pool(&mut text).unwrap();
+    assets.fixed_vip_names = crate::game_session::load_fixed_vip_name_map(&mut text).unwrap();
+    let loaded = robin_engine::engine::level_loading::load_mission_for_campaign_with_files(
+        &campaign,
+        &profiles,
+        "Data/Levels",
+        &mut |_| {},
+        &files,
+    )
+    .unwrap();
+    let engine = Engine::new(EngineArgs {
+        campaign,
+        level: LevelLoadArgs {
+            assets: &mut assets,
+            level_directory: "Data/Levels",
+            progress: &mut |_| {},
+            loaded,
+            bg_pixel_dims: (4096.0, 4096.0),
+        },
+        ground_mark_sprite: None,
+        titbit_row_frame_counts: Vec::new(),
+        rng_seed: seed,
+        original_rng_replay: None,
+        sim_config: config,
+    })
+    .unwrap();
+    let assets = Arc::new(assets);
+    let mut host = Peer::new_at(PlayerId::HOST, 0);
+    let mut client = Peer::new_at(PlayerId(1), 0);
+    for peer in [&mut host, &mut client] {
+        peer.assets = assets.clone();
+        peer.manager = EngineManager::new(engine.clone());
+    }
+    client
+        .incoming
+        .send(NetEvent::InitialSnapshot {
+            frame: 0,
+            engine_bytes: host.manager.engine.encode_native_snapshot(),
+            state_hash: robin_engine::replay::state_hash(&host.manager.engine),
+        })
+        .unwrap();
+    let mut link = Link::default();
+    for _ in 0..4 {
+        link.pump(&mut host, &mut client, false);
+    }
+    for frame in 0..25 {
+        for peer in [&mut host, &mut client] {
+            peer.timeline.adopt_frame(TimelineFrame::from_wire(frame));
+            peer.net().publish_frame(frame);
+            let output = peer
+                .manager
+                .engine
+                .advance_frame_without_hash(
+                    &assets,
+                    SimulationFrameInput::default().with_post_initialize(frame == 3),
+                )
+                .unwrap();
+            peer.host.apply_side_effects(output.events);
+            peer.host.apply_side_effects(output.post_boundary_events);
+            if let Some(events) = output.post_initialize_events {
+                peer.host.apply_side_effects(events);
+            }
+        }
+    }
+    let seat0 = |peer: &Peer| format!("{:?}", peer.manager.engine.seats()[0]);
+    assert_eq!(
+        seat0(&host),
+        seat0(&client),
+        "seat[0] must converge after PostInitialize at frame 3\n host={}\n client={}",
+        seat0(&host),
+        seat0(&client)
+    );
+    assert_eq!(
+        robin_engine::replay::state_hash(&host.manager.engine),
+        robin_engine::replay::state_hash(&client.manager.engine),
+        "full hash must converge at frame 25"
+    );
+}
+
 #[test]
 #[ignore = "requires full game data via ROBINHOOD_DATA_DIR"]
 fn stock_three_player_navigation_tick_cost() {
