@@ -837,3 +837,16 @@ build/release/CI audit; tick hotspot code audit.
   `ConnectSeat(seat1)` (broadcast only reached peers connected at
   generation time; seat-1 connect stamped frame 3 predates peer2's join),
   desyncing at frame 25 (recovered). Dispatched as mp-connect-replay.
+- **ConnectSeat replay integrated + Tier-2 5p PASS**
+  (`265715a45`→`859ae3909`; coordinator-verified multiplayer 296 + soak 12):
+  `publish_connect_seats` records every publication; a late joiner's
+  opening queue replays prior seats' connects directed-only with ORIGINAL
+  stamps after modals and before BeginSim, guarded by snapshot floor
+  (inclusive — subsumed connects would loop below-horizon), latest-per-seat,
+  own-connect skip iff live-republished, and transition suppression.
+  No wire change. **Coordinator Tier-2 rerun (5p graphical, 300s soak,
+  fixed binary): completed=true, no_desync_reported=true, desync_count=0,
+  1186 hash-OK lines frames 0–7875, freeze probes all 5 peers, seat
+  preservation 1–4, peer4 kill→fresh-identity relaunch refused cleanly
+  with host alive + survivor hashes reconciled. Host replay plays to EOF
+  clean (7885 frames, no desync lines) under the nickname fix.**
