@@ -102,6 +102,36 @@ while [[ ${1:-} == --* ]]; do shift; done
 exec "$@"
 STUB
 
+# systemd-run and systemctl are stubbed so the rendered gate's scope
+# lifecycle can be observed without a user manager: systemd-run records
+# the unit it was asked to create and then execs its payload (the fixture
+# suite); systemctl records every stop request. The disconnect fixture
+# below delivers SIGHUP to the outer remote shell and asserts the trap
+# stopped the scope unit before removing the gate TMPDIR.
+cat >"$stubs/systemd-run" <<'STUB'
+#!/usr/bin/env bash
+unit=
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --unit=*) unit=${1#--unit=} ;;
+        --unit) shift; unit=${1:-} ;;
+        --scope) ;;
+        -p) shift ;;
+        -*) ;;
+        *) break ;;
+    esac
+    shift
+done
+printf '%s\n' "$unit" >>"$FIXTURE_SCOPE_LOG"
+exec "$@"
+STUB
+
+cat >"$stubs/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FIXTURE_SYSTEMCTL_LOG"
+exit 0
+STUB
+
 cat >"$stubs/df" <<'STUB'
 #!/usr/bin/env bash
 free=${FIXTURE_FREE_GB:-9999}
@@ -117,14 +147,18 @@ printf '%s 1.0.0-fixture\n' '$tool'
 STUB
 done
 
-for stub in ssh rsync git nix systemd-inhibit df cargo rustc; do chmod +x "$stubs/$stub"; done
+for stub in ssh rsync git nix systemd-inhibit systemd-run systemctl df cargo rustc; do chmod +x "$stubs/$stub"; done
 export PATH="$stubs:$PATH"
 export REAL_GIT=$real_git
 
 export FIXTURE_RESULTS=$work/results
 export FIXTURE_STARTED=$work/started
 export FIXTURE_RENDERED=$work/rendered
+export FIXTURE_SCOPE_LOG=$work/scope-units
+export FIXTURE_SYSTEMCTL_LOG=$work/systemctl-calls
 mkdir -p "$FIXTURE_RENDERED"
+: >"$FIXTURE_SCOPE_LOG"
+: >"$FIXTURE_SYSTEMCTL_LOG"
 
 make_repo() {
     local dir=$1 token=$2
@@ -388,6 +422,59 @@ if (( scope_left == 0 )); then
     printf 'ok   idle-poweroff scope marker retired on exit\n'
 else
     printf 'FAIL %s idle-poweroff scope markers left behind\n' "$scope_left"
+    failures=$((failures + 1))
+fi
+
+# Disconnect hardening: when the client vanishes mid-gate (runbg stop,
+# closed ssh), the outer remote shell takes SIGHUP and must stop the
+# detached build scope before its trap deletes the gate TMPDIR. The
+# fixture suite maps to `wasm` (its check-quality stub sleeps 2s), so the
+# signal lands while the scope payload is still running. Assert the
+# stubbed systemctl recorded a stop of the exact unit systemd-run
+# created, and that the gate TMPDIR is gone afterwards.
+: >"$FIXTURE_SCOPE_LOG"
+: >"$FIXTURE_SYSTEMCTL_LOG"
+disc_started="$work/disc-started"
+disc_rendered="$work/disc-rendered"
+mkdir -p "$disc_rendered"
+# The stub ssh execs the rendered heredoc in-process; capture its PID via
+# the rendered script's own $$ by watching for the scope unit line, then
+# signal the process group of that remote-check invocation.
+(
+    cd "$work/repoA"
+    setsid env FIXTURE_RENDERED="$disc_rendered" FIXTURE_STARTED="$disc_started" \
+        bash scripts/remote-check.sh wasm disc-copy
+) >"$work/disc.out" 2>&1 &
+disc_pid=$!
+# Wait until the suite stub has started (scope payload running).
+disc_ready=
+for _attempt in $(seq 200); do
+    [ -e "$disc_started.wasm" ] && { disc_ready=1; break; }
+    kill -0 "$disc_pid" 2>/dev/null || break
+    sleep 0.05
+done
+if [ -n "$disc_ready" ]; then
+    # SIGHUP to the whole session group models the dropped ssh: the outer
+    # remote bash, not just the local wrapper, must run its trap.
+    pgid=$(ps -o pgid= -p "$disc_pid" 2>/dev/null | tr -d ' ')
+    if [ -n "$pgid" ]; then
+        kill -HUP -- "-$pgid" 2>/dev/null || true
+    fi
+fi
+wait "$disc_pid" 2>/dev/null || true
+disc_unit=$(head -n 1 "$FIXTURE_SCOPE_LOG" 2>/dev/null || true)
+if [ -n "$disc_unit" ] && grep -Fq "stop $disc_unit" "$FIXTURE_SYSTEMCTL_LOG"; then
+    printf 'ok   disconnect trap stops the build scope (%s)\n' "$disc_unit"
+else
+    printf 'FAIL disconnect did not stop the build scope (unit=%s, systemctl log: %s)\n' \
+        "${disc_unit:-none}" "$(cat "$FIXTURE_SYSTEMCTL_LOG" 2>/dev/null)"
+    failures=$((failures + 1))
+fi
+disc_tmp_left=$(find /dev/shm -maxdepth 1 -name 'robin-gate.*' 2>/dev/null | wc -l)
+if (( disc_tmp_left == 0 )); then
+    printf 'ok   gate TMPDIR retired after disconnect\n'
+else
+    printf 'FAIL %s gate TMPDIR(s) left after disconnect\n' "$disc_tmp_left"
     failures=$((failures + 1))
 fi
 

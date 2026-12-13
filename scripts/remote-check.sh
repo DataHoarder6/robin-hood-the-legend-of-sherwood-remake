@@ -563,6 +563,33 @@ prepare_cache() {
         # the list below. A stopped server cannot keep an old key space alive.
         ssh "$host" 'sccache --stop-server >/dev/null 2>&1 || true' || true
     fi
+    # The daemon inherits TMPDIR from whichever client started it, and the
+    # gate's private TMPDIR is deleted on exit. A daemon started under a
+    # since-deleted gate_tmp inherits a vanished temp root and every later
+    # compile fails with "Failed to create temp dir" (2026-12-13). Pin the
+    # daemon temp to a stable directory under the copy root and restart it
+    # whenever its inherited temp dir is gone or not the pinned one. The
+    # restart is explicit here (not via the next client's env) because the
+    # daemon is already running: its temp root is fixed at startup.
+    ssh "$host" bash -s <<'SCCACHE_PIN'
+set -euo pipefail
+pinned="$HOME/build/robin/.sccache-tmp"
+mkdir -p "$pinned"
+daemon_pid=$(pgrep -u "$(id -u)" -x sccache | head -n 1 || true)
+if [ -n "$daemon_pid" ]; then
+    daemon_tmp=$(tr '\0' '\n' <"/proc/$daemon_pid/environ" | sed -n 's/^TMPDIR=//p' | head -n 1)
+    if [ "$daemon_tmp" != "$pinned" ] || [ ! -d "$daemon_tmp" ]; then
+        sccache --stop-server >/dev/null 2>&1 || true
+        daemon_pid=
+    fi
+fi
+if [ -z "$daemon_pid" ]; then
+    # Pre-start with the pinned temp root: a daemon lazily started by the
+    # gate client would inherit the gate's private TMPDIR and be poisoned
+    # when the trap deletes it.
+    TMPDIR="$pinned" sccache --start-server >/dev/null 2>&1 || true
+fi
+SCCACHE_PIN
     export ROBIN_SCCACHE_BASEDIRS=$list
     flock -u 8
 }
@@ -615,7 +642,20 @@ export XDG_RUNTIME_DIR=/run/user/\$(id -u)
 # on /dev/shm 0.1 ms, and the persistence tests fsync every atomic write (one
 # client test spent 55 s on it, 2026-11-27).
 gate_tmp=\$(mktemp -d /dev/shm/robin-gate.XXXXXX)
-trap 'rm -rf -- "\$gate_tmp"' EXIT
+# The scope unit name carries this shell's PID (the heredoc renders $$):
+# when the client disconnects (runbg stop, closed ssh), the outer shell
+# exits and this trap must stop the detached scope before removing its
+# TMPDIR, or the orphaned build keeps compiling into a deleted directory
+# and its sccache daemon stays poisoned for later runs (2026-12-13).
+scope_unit="build-${name}-$$"
+cleanup_gate() {
+    systemctl --user stop "\$scope_unit" >/dev/null 2>&1 || true
+    rm -rf -- "\$gate_tmp"
+}
+trap cleanup_gate EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cd $remote_dir
 systemd-run --user --scope --unit=build-${name}-$$ \
     -p RuntimeMaxSec=7200 -p TimeoutStopSec=30 -p CPUWeight=$cpu_weight \
