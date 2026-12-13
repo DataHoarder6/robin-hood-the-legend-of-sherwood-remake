@@ -4144,3 +4144,107 @@ fn restore_rederives_offmap_budget_and_entries_from_authored_assets() {
         .expect("adopt zero-budget snapshot");
     assert_eq!(adopted_zero.inner.ai.global.offmap_budget.total, 0);
 }
+
+/// D37: an engine adopted from the host's frame-1 network snapshot must
+/// tick in lockstep with the host engine that produced the snapshot.
+/// The H40 rejoin evidence adopts at frame 1 and first compares hashes at
+/// frame 25 (`hash-equal(every=25)`), where the rejoined seat diverges
+/// with no rollback (`last_rollback_path=none`) and no seat commands
+/// beyond the frame-2 connect batch. This regression mirrors that shape
+/// at engine level: bootstrap the host seat, snapshot at frame 1, adopt
+/// into a fresh guest engine, then tick both with the host's frame-2
+/// command batch (seat connect for the guest, minimap resize,
+/// orientation) and empty frames through the frame-25 boundary,
+/// asserting full `EngineInner::state_hash` equality at every frame via
+/// `state_hash_domain_diff` attribution.
+#[test]
+fn adopted_frame1_guest_ticks_in_lockstep_with_host_through_frame_25() {
+    use crate::coordinates::{MapPoint, ScreenPoint, ScreenSize};
+    use crate::player_command::{PlayerCommand, PlayerId};
+
+    fn d37_fixture() -> (Engine, LevelAssets) {
+        let (mut engine, assets) = frame_api_fixture();
+        engine.finish_mission_bootstrap(MissionBootstrapCompletion::StartClock);
+        (engine, assets)
+    }
+
+    const BOUNDARY: u32 = 25;
+    let (mut host, assets) = d37_fixture();
+    host.connect_seat(&assets, PlayerId::HOST, "host".to_owned())
+        .expect("bootstrap host seat");
+
+    host.advance_frame(&assets, SimulationFrameInput::default())
+        .expect("host frame 1");
+    assert_eq!(host.frame_counter(), 1);
+    let snapshot_bytes = host.encode_native_snapshot();
+    let decoded = Engine::decode_native_snapshot(&snapshot_bytes).expect("decode frame-1 snapshot");
+    let mut guest =
+        Engine::adopt_authoritative_snapshot(decoded, &assets).expect("adopt frame-1 snapshot");
+    assert_eq!(
+        crate::replay::state_hash(&guest),
+        crate::replay::state_hash(&host),
+        "adopted guest must hash-match the host at the adopt instant"
+    );
+
+    let frame2_batch: Vec<SimCommand> = vec![
+        PlayerInput::new(
+            PlayerId::HOST,
+            PlayerCommand::ConnectSeat {
+                player_id: PlayerId(1),
+                nickname: "peer1".to_owned(),
+            },
+        )
+        .into(),
+        PlayerInput::new(
+            PlayerId::HOST,
+            PlayerCommand::MinimapResize {
+                base: ScreenPoint::new(941.0, 38.0),
+                corner_size: ScreenSize::new(61.0, 52.0),
+            },
+        )
+        .into(),
+        PlayerInput::new(
+            PlayerId::HOST,
+            PlayerCommand::PerformOrientation {
+                mouse_map: MapPoint::new(1425.0, 1000.0),
+            },
+        )
+        .into(),
+    ];
+    for frame in 2..=BOUNDARY {
+        let frame_input = if frame == 2 {
+            SimulationFrameInput::new(frame2_batch.clone())
+        } else if frame == 3 {
+            SimulationFrameInput::new(vec![
+                PlayerInput::new(
+                    PlayerId(1),
+                    PlayerCommand::MinimapResize {
+                        base: ScreenPoint::new(941.0, 38.0),
+                        corner_size: ScreenSize::new(61.0, 52.0),
+                    },
+                )
+                .into(),
+            ])
+        } else {
+            SimulationFrameInput::default()
+        };
+        host.advance_frame(&assets, frame_input.clone())
+            .expect("host tick past adopt");
+        guest
+            .advance_frame(&assets, frame_input)
+            .expect("guest tick past adopt");
+        let host_hash = crate::replay::state_hash(&host);
+        let guest_hash = crate::replay::state_hash(&guest);
+        assert_eq!(
+            guest_hash,
+            host_hash,
+            "D37: adopted guest diverged from host at frame {frame}: {}",
+            crate::replay::state_hash_domain_diff(&host.inner, &guest.inner).map_or_else(
+                || "no domain diff (fold differs?)".to_owned(),
+                |d| d.to_string()
+            )
+        );
+    }
+    assert_eq!(host.frame_counter(), BOUNDARY);
+    assert_eq!(guest.frame_counter(), BOUNDARY);
+}

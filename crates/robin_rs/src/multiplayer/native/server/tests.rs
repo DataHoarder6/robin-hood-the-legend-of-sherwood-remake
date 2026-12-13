@@ -3569,3 +3569,78 @@ fn hq_return_replacement_mission_delivers_begin_sim_to_host_and_peer() {
         .expect("peer must receive mission 2 BeginSim");
     assert!(matches!(peer_begin2.msg, NetMsg::BeginSim { frame: 0, .. }));
 }
+
+/// D37: an `ActiveReplacement` seat (the H40 mid-campaign rejoin: guest
+/// killed and relaunched before the host releases it, adopting the host's
+/// frame-1 snapshot) never receives its `ConnectSeat` in the rejoined
+/// generation. `claim_seat` preserves `sim_connected` across an active
+/// reclaim, so `admit_provisional_sessions`
+/// skips the returning seat and `publish_connect_seats` never re-runs;
+/// the opening path replays snapshot and cached begin only. The host
+/// engine applies `ConnectSeat` on its frame-2 tick while the guest's
+/// adopted engine never does, so the seats' full state hashes first
+/// disagree at the frame-25 boundary (`players.seat[1]` only; evidence
+/// `case-H40-f89d7b012044`). The rejoined writer must receive the seat's
+/// `ConnectSeat` broadcast input stamped after the snapshot frame it
+/// adopts, so both engines apply the same connect.
+///
+/// Red by design until the admission fix lands: the resend stamp rule must
+/// also keep the frame-25 hash boundary converged when the host's original
+/// application and the joiner's resend straddle it, which is a protocol
+/// decision (see `docs/DEFECTS.md` D37), not a test weakening.
+#[test]
+#[ignore = "D37: rejoined ActiveReplacement seat never receives its ConnectSeat (DEFECTS D37)"]
+fn rejoined_seat_writer_receives_its_connect_after_the_snapshot_frame() {
+    let (context, _events) = dispatch_test_context();
+    context.frame_cursor.store(0, super::Ordering::Relaxed);
+    let owner = PeerOwner::Native([37; 32]);
+    // First incarnation: claimed and admitted at host cursor 0, so the
+    // host broadcasts ConnectSeat with target frame 2 (0 + INPUT_DELAY).
+    let (sender_a, mut wire_a) = writer_pair();
+    let claim_a = {
+        let mut peers = context.peers.lock();
+        peers.readiness.host_frame = Some(0);
+        peers.sessions.claim_seat(owner, "peer1", sender_a).unwrap()
+    };
+    super::connect_all_provisional_seats(&context);
+    {
+        let queued: Vec<_> = std::iter::from_fn(|| wire_a.try_recv().ok())
+            .map(|frame| frame.msg)
+            .collect();
+        assert!(
+            queued.iter().any(|message| matches!(
+                message,
+                NetMsg::BroadcastInput { target_frame: 2, input, .. }
+                if matches!(input.command, robin_engine::player_command::PlayerCommand::ConnectSeat { player_id, .. } if player_id == PlayerId(claim_a.seat))
+            )),
+            "first incarnation must receive its ConnectSeat at frame 2: {queued:?}"
+        );
+    }
+    // The guest process is killed and relaunched before the host's reader
+    // releases the seat (H40 rejoin fault, host log `kind=ActiveReplacement`
+    // generation 2): the same owner reclaims the still-active seat with a
+    // fresh writer, inheriting `sim_connected`, so admission skips it. The
+    // host snapshot the guest adopts is frame 1 (taken before the host's
+    // frame-2 tick applied the connect).
+    *context.initial_snapshot.lock().unwrap() = Some(InitialSnapshotData {
+        frame: 1,
+        engine_bytes: vec![1, 2, 3],
+        state_hash: 0,
+    });
+    context.frame_cursor.store(1, super::Ordering::Relaxed);
+    let (claim_b, mut wire_b) = super::prepare_peer_session(&context, owner, "peer1").unwrap();
+    assert_eq!(claim_b.kind, super::SeatClaimKind::ActiveReplacement);
+    assert_eq!(claim_b.seat, claim_a.seat);
+    let queued: Vec<_> = std::iter::from_fn(|| wire_b.try_recv().ok())
+        .map(|frame| frame.msg)
+        .collect();
+    assert!(
+        queued.iter().any(|message| matches!(
+            message,
+            NetMsg::BroadcastInput { target_frame, input, .. }
+            if *target_frame > 1
+                && matches!(input.command, robin_engine::player_command::PlayerCommand::ConnectSeat { player_id, .. } if player_id == PlayerId(claim_b.seat))
+        )),
+        "rejoined seat must receive its ConnectSeat stamped after the adopted snapshot frame 1: {queued:?}"
+    );
+}
