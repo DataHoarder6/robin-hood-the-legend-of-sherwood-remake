@@ -1139,6 +1139,15 @@ pub(super) fn publish_connect_seats(context: &ServerContext, seats: Vec<(u8, Str
     for (seat, nickname) in seats {
         let now = context.frame_cursor.load(Ordering::Relaxed);
         let target = now.saturating_add(INPUT_DELAY_FRAMES);
+        // Retain the target and nickname under the same lock
+        // `prepare_peer_session` reads them under, so an
+        // `ActiveReplacement` reclaim can resend this exact stamp
+        // instead of inventing a snapshot-relative one.
+        context
+            .peers
+            .lock()
+            .sessions
+            .record_connect_target(seat, target, &nickname);
         if let Err(error) = broadcast_input(
             context,
             now,
@@ -1573,6 +1582,39 @@ pub(super) fn prepare_peer_session(
                         payload: transition.payload.clone(),
                     })
                     .map_err(|_| writer_closed("writer queue closed before transition Prepare"))?;
+            }
+            // D37: a seat already `sim_connected` is skipped by
+            // `admit_provisional_sessions`, so `publish_connect_seats` never
+            // re-runs for a replacement writer. When this opening's snapshot
+            // predates the seat's retained connect target, the adopted
+            // engine has not applied that connect; resend it at its
+            // original target frame (never a fresh snapshot-relative
+            // stamp, which would straddle the next hash boundary the host
+            // already crossed). The joiner's late-input splice replays it
+            // into the adopted journal at its original slot. A snapshot at
+            // or past the target already carries the connect, so no resend.
+            if p.transitions.pending().is_none()
+                && p.sessions
+                    .simulation_seats()
+                    .any(|&seat| seat == assigned_seat_u8)
+                && let Some((connect_target, connect_nickname)) =
+                    p.sessions.connect_target(&assigned_seat_u8)
+                && snapshot_frame.is_some_and(|frame| frame < connect_target)
+            {
+                writer
+                    .try_send(NetMsg::BroadcastInput {
+                        server_frame: context.frame_cursor.load(Ordering::Relaxed),
+                        origin_frame: connect_target,
+                        target_frame: connect_target,
+                        input: PlayerInput::new(
+                            PlayerId::HOST,
+                            PlayerCommand::ConnectSeat {
+                                player_id: assigned_seat,
+                                nickname: connect_nickname.to_owned(),
+                            },
+                        ),
+                    })
+                    .map_err(|_| writer_closed("writer queue closed before ConnectSeat resend"))?;
             }
             // `finish_seat_connections` (through `connect_all_provisional_seats`
             // below) is the only authority for seats it admits. A seat already

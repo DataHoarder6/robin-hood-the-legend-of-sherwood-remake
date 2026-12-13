@@ -76,6 +76,18 @@ struct ServerSeat {
     /// seat cannot have adopted a frame this host never sent it.
     snapshot_frame: Option<u32>,
     sim_connected: bool,
+    /// Target frame and nickname of the `ConnectSeat` this generation
+    /// admitted the seat with, retained across an `ActiveReplacement`
+    /// reclaim. The host's own engine already applied the connect at this
+    /// frame with this nickname (both are hashed engine state), so a
+    /// replacement writer receives it stamped and named exactly as
+    /// published — never at a fresh snapshot-relative frame, which would
+    /// straddle the next hash boundary, and never under the reclaim's
+    /// Hello nickname, which the host never applied. The joiner's
+    /// late-input splice replays it into the adopted journal at its
+    /// original slot. `None` until admission publishes the connect.
+    connect_target_frame: Option<u32>,
+    connect_nickname: Option<String>,
 }
 
 impl PeerSessions {
@@ -196,6 +208,29 @@ impl PeerSessions {
             .get_mut(&seat)
             .expect("simulation connection requires an authenticated seat");
         Ok(!std::mem::replace(&mut session.sim_connected, true))
+    }
+
+    /// The `ConnectSeat` target and nickname this seat was admitted with,
+    /// if any. Kept across an `ActiveReplacement` reclaim so the opening
+    /// path can resend the connect exactly as the host applied it.
+    pub(super) fn connect_target(&self, seat: &u8) -> Option<(u32, &str)> {
+        self.seats.get(seat).and_then(|session| {
+            Some((
+                session.connect_target_frame?,
+                session.connect_nickname.as_deref()?,
+            ))
+        })
+    }
+
+    /// Record the `ConnectSeat` target and nickname just published for
+    /// `seat`, under the same peers lock that will broadcast it.
+    pub(super) fn record_connect_target(&mut self, seat: u8, target_frame: u32, nickname: &str) {
+        let session = self
+            .seats
+            .get_mut(&seat)
+            .expect("a published connect requires an authenticated seat");
+        session.connect_target_frame = Some(target_frame);
+        session.connect_nickname = Some(nickname.to_owned());
     }
 
     /// Admit all current provisional (freshly claimed) streams together.
@@ -459,10 +494,17 @@ impl PeerSessions {
             (seat, SeatClaimKind::Fresh)
         };
         self.next_session_generation = next_generation;
-        let sim_connected = self
+        let (sim_connected, connect_target_frame, connect_nickname) = self
             .seats
             .get(&seat)
-            .is_some_and(|session| session.sim_connected);
+            .map(|session| {
+                (
+                    session.sim_connected,
+                    session.connect_target_frame,
+                    session.connect_nickname.clone(),
+                )
+            })
+            .unwrap_or((false, None, None));
         self.seats.insert(
             seat,
             ServerSeat {
@@ -480,6 +522,8 @@ impl PeerSessions {
                 ready_frame: None,
                 snapshot_frame: None,
                 sim_connected,
+                connect_target_frame,
+                connect_nickname,
             },
         );
         Ok(SeatClaim {
