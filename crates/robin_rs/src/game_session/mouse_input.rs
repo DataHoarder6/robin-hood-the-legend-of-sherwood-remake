@@ -2647,6 +2647,18 @@ impl SherwoodCtx<'_> {
                         engine_api::ExternalActionResult::AcknowledgePseudoMissionDebrief
                     ));
                     frame.record_applied_external_action(action);
+                    // The acknowledgement resets hashed campaign state; the
+                    // peer never runs this overlay, so the same reset must
+                    // ride the replicated stream or the seats desync at the
+                    // next hash boundary (H39 frame 1900). The synchronous
+                    // admission above already applied it locally for the
+                    // modal result; every seat re-applies the replicated
+                    // copy at its target frame (idempotent reset).
+                    dispatch_local_command(
+                        &host.transport,
+                        &mut frame.stage_commands(),
+                        &PlayerCommand::AcknowledgePseudoMissionDebrief,
+                    );
                     if engine.campaign().get_ares() == 0 {
                         return Ok(HandlerAction::Exit(GameCode::Quit));
                     }
@@ -3218,6 +3230,14 @@ impl SherwoodCtx<'_> {
                         engine_api::ExternalActionResult::AcknowledgePseudoMissionDebrief
                     ));
                     frame.record_applied_external_action(action);
+                    // Replicate the hashed-state reset to every seat (see
+                    // the PseudoDebrief flow): the peer has no overlay and
+                    // would otherwise keep the stale pseudo status.
+                    dispatch_local_command(
+                        &host.transport,
+                        &mut frame.stage_commands(),
+                        &PlayerCommand::AcknowledgePseudoMissionDebrief,
+                    );
                     let ares_after = engine.campaign().get_ares();
                     if ares_after == 0 {
                         return Ok(HandlerAction::Exit(GameCode::Quit));

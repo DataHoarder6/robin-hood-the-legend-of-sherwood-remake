@@ -628,6 +628,7 @@ fn matrix(ids: Ids) -> Vec<(PlayerCommand, Expected)> {
             Expected::Any,
         ),
         (HarnessScriptedWin, Expected::Any),
+        (AcknowledgePseudoMissionDebrief, Expected::Any),
     ]
 }
 

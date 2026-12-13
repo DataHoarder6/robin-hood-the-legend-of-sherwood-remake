@@ -2882,6 +2882,170 @@ mod campaign_lifecycle_tests {
         assert_eq!(gang_count, 1, "exactly one Lady Marianne in the gang");
     }
 
+    /// The Pseudo debriefing acknowledgement is campaign state every seat
+    /// hashes. The host dismissed its modal through a synchronous external
+    /// action; the peer was gated out of the Sherwood overlay, so its
+    /// `last_pseudo_mission_status` stayed Won while the host reset to
+    /// Available and the next hash boundary desynced (H39 frame 1900).
+    /// The replicated host-authored command must converge both seats
+    /// without a snapshot.
+    #[test]
+    fn acknowledging_the_pseudo_debrief_converges_both_seats() {
+        let assets = LevelAssets::default();
+        let build = || {
+            let mut campaign = marked_campaign();
+            campaign.last_pseudo_mission_status = MissionStatus::Won;
+            EngineInner::new_with_campaign(campaign)
+        };
+        let mut host_seat = build();
+        let mut peer_seat = build();
+        let sim_host = crate::sim_rng::test_context();
+        let sim_peer = crate::sim_rng::test_context();
+
+        let tick = |engine: &mut EngineInner, sim: &crate::sim_rng::SimulationContext| {
+            engine.apply_frame_commands_with_mode(
+                TickCtx::new(sim, &assets),
+                &[crate::player_command::PlayerInput::host(
+                    PlayerCommand::AcknowledgePseudoMissionDebrief,
+                )],
+                crate::engine::commands::SelectionCommandBatchMode::InferNestedSelection,
+            );
+        };
+        tick(&mut host_seat, &sim_host);
+        tick(&mut peer_seat, &sim_peer);
+
+        assert_eq!(
+            host_seat.campaign().get_last_pseudo_mission_status(),
+            MissionStatus::Available,
+            "host acknowledgement resets the pseudo status"
+        );
+        assert_eq!(
+            peer_seat.campaign().get_last_pseudo_mission_status(),
+            MissionStatus::Available,
+            "peer must converge on the acknowledgement without a snapshot"
+        );
+        assert_eq!(
+            crate::replay::state_hash(&host_seat),
+            crate::replay::state_hash(&peer_seat),
+            "both seats hash identically after the replicated acknowledgement"
+        );
+        // A client-authored copy is refused by the host-authority gate.
+        let mut rogue = build();
+        let sim_rogue = crate::sim_rng::test_context();
+        rogue.apply_frame_commands_with_mode(
+            TickCtx::new(&sim_rogue, &assets),
+            &[crate::player_command::PlayerInput {
+                player_id: crate::player_command::PlayerId(1),
+                command: PlayerCommand::AcknowledgePseudoMissionDebrief,
+            }],
+            crate::engine::commands::SelectionCommandBatchMode::InferNestedSelection,
+        );
+        assert_eq!(
+            rogue.campaign().get_last_pseudo_mission_status(),
+            MissionStatus::Won,
+            "a client-authored acknowledgement must not mutate campaign state"
+        );
+    }
+
+    /// The men-to-blazon conversion is a replicated command every seat
+    /// applies at its own frame. From identical state and identical sim
+    /// contexts the outcome must be bit-identical (gang, reservists,
+    /// lost members, blazon balance, accessible set); any divergence
+    /// here is a determinism defect in the conversion itself, not an
+    /// input-timing artifact. Regression for the H39 frame-1900 DESYNC
+    /// after Pseudo #4: hashes agreed every 25 frames through 1875 and
+    /// disagreed at 1900 in the long Sherwood free-run.
+    #[test]
+    fn conversion_from_identical_state_is_deterministic_across_seats() {
+        // Shipped-order cast: 0 RobinHood (VIP), 7/8/9 peasants.
+        let mut profiles = ProfileManager::default();
+        for (idx, vip) in [(0u32, true), (7, false), (8, false), (9, false)] {
+            profiles.characters.push(crate::profiles::CharacterProfile {
+                index: idx,
+                vip,
+                ..Default::default()
+            });
+        }
+        profiles.missions.push(MissionProfile {
+            mission_type: MissionType::Hq,
+            ..MissionProfile::default()
+        });
+        profiles.missions.push(MissionProfile {
+            mission_type: MissionType::Historical,
+            ..MissionProfile::default()
+        });
+        profiles.missions.push(MissionProfile {
+            mission_type: MissionType::Pseudo,
+            number_of_blazons_to_win: 3,
+            peasant_to_blazon_quotation: 3,
+            ..MissionProfile::default()
+        });
+        let assets = LevelAssets {
+            profile_manager: Arc::new(profiles),
+            ..LevelAssets::default()
+        };
+
+        let build = || {
+            let mut campaign = marked_campaign();
+            campaign.missions = (0..3)
+                .map(|index| {
+                    let mut mission = Mission::new();
+                    mission.profile_idx = Some(index as u32);
+                    mission
+                })
+                .collect();
+            campaign.current_mission_idx = Some(0);
+            campaign.next_mission_idx = Some(2);
+            campaign.blazon_mission_idx = Some(2);
+            campaign.accessible_mission_indices = vec![1, 2];
+            for i in 0..9 {
+                let profile_idx = [0, 7, 8, 9][i % 4];
+                let mut desc = crate::campaign::PcDescription {
+                    character_profile_idx: Some(crate::profiles::CharacterProfileIdx(profile_idx)),
+                    ..Default::default()
+                };
+                desc.status.life_points = 40 + (i as i16) * 7;
+                campaign.characters.push(desc);
+            }
+            campaign.gang_indices = (0..9).collect();
+            campaign.mission_team_indices = (0..9).collect();
+            EngineInner::new_with_campaign(campaign)
+        };
+
+        let mut seat_a = build();
+        let mut seat_b = build();
+        let sim_a = crate::sim_rng::test_context();
+        let sim_b = crate::sim_rng::test_context();
+
+        // Each seat applies the replicated conversion command from an
+        // identical snapshot with an identical sim stream.
+        for (engine, sim) in [(&mut seat_a, &sim_a), (&mut seat_b, &sim_b)] {
+            engine.apply_frame_commands_with_mode(
+                TickCtx::new(sim, &assets),
+                &[crate::player_command::PlayerInput::host(
+                    PlayerCommand::CampaignConvertSelectedPeasantsToBlazons,
+                )],
+                crate::engine::commands::SelectionCommandBatchMode::InferNestedSelection,
+            );
+        }
+
+        let domains_a = crate::replay::state_hash_domains(&seat_a);
+        let domains_b = crate::replay::state_hash_domains(&seat_b);
+        assert_eq!(
+            domains_a, domains_b,
+            "identical conversion inputs must hash identically on both seats"
+        );
+        let ca = seat_a.campaign();
+        let cb = seat_b.campaign();
+        assert_eq!(ca.gang_indices, cb.gang_indices);
+        assert_eq!(ca.accessible_mission_indices, cb.accessible_mission_indices);
+        assert_eq!(
+            ca.get_value(CampaignValue::Blazon),
+            cb.get_value(CampaignValue::Blazon)
+        );
+        assert_eq!(ca.missions[2].status, cb.missions[2].status);
+    }
+
     #[test]
     fn only_successful_quit_freezes_achievement_results() {
         let sim = crate::sim_rng::test_context();

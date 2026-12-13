@@ -1577,6 +1577,20 @@ pub enum PlayerCommand {
     /// the wire and in binary replays, so a new variant must never be inserted
     /// before an existing one (see `element_kinds.rs` / `ai_values.rs`).
     HarnessScriptedWin,
+    /// The host dismissed the Pseudo-mission debriefing page. Resets
+    /// `last_pseudo_mission_status` (Won/Lost -> Available), which is hashed
+    /// campaign state every seat must apply identically. The client never
+    /// runs the Sherwood overlay, so the acknowledgement must ride the
+    /// replicated command stream (host-authored, echoed at the target frame
+    /// like `QuitMissionRequested`); a host-local external action desyncs
+    /// the seats at the next hash boundary (H39 frame 1900). Only the host
+    /// seat may issue it; a client's copy is refused by the host-authority
+    /// gate.
+    ///
+    /// Appended last: `PlayerCommand` is bitcode-encoded by variant ordinal on
+    /// the wire and in binary replays, so a new variant must never be inserted
+    /// before an existing one (see `element_kinds.rs` / `ai_values.rs`).
+    AcknowledgePseudoMissionDebrief,
 }
 
 impl PlayerCommand {
@@ -1630,6 +1644,7 @@ impl PlayerCommand {
                 | Self::ApplyQuitMissionUpdates { .. }
                 | Self::AttestMissionAchievementResults { .. }
                 | Self::QuitMissionRequested
+                | Self::AcknowledgePseudoMissionDebrief
                 | Self::SetAmountOfSpeaking { .. }
                 | Self::SetFixHardReactionTimes { .. }
                 | Self::SetUnbindingEnabled { .. }

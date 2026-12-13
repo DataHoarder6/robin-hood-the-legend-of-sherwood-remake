@@ -311,6 +311,7 @@ impl EngineInner {
             | CampaignConvertSelectedPeasantsToBlazons
             | ApplyQuitMissionUpdates { .. }
             | QuitMissionRequested
+            | AcknowledgePseudoMissionDebrief
             | ForceMissionEnd { .. }
             | SetAmountOfSpeaking { .. }
             | SetFixHardReactionTimes { .. }
@@ -609,6 +610,10 @@ impl EngineInner {
                 &tcx.assets.profile_manager,
             ),
             QuitMissionRequested => self.apply_quit_mission_requested_command(),
+            AcknowledgePseudoMissionDebrief => self
+                .mission_domain
+                .campaign
+                .reset_last_pseudo_mission_status(),
             ForceMissionEnd { .. } if seat != PlayerId::HOST.0 as usize => {
                 // The session authority ends a mission. A client that latched
                 // one locally would end a mission its host is still running.
