@@ -802,6 +802,122 @@ fn attestation_command_converges_when_applied_by_a_late_rewound_seat() {
     }
 }
 
+/// H1 discriminator (H39 frame-25 generation-start desyncs): a seat
+/// whose story barrier engages late predicts live hourglass ticks for
+/// frames the host spends paused. Paused admissions (`no_hourglass`)
+/// still apply commands/facts and drain side effects, so they must be
+/// state-neutral: extra paused admissions interleaved at the same
+/// engine frame must not change the state once both seats reach frame
+/// 25 by live ticks.
+#[test]
+fn paused_admission_asymmetry_does_not_change_state_at_frame_25() {
+    let (mut paused_seat, assets) = frame_api_fixture();
+    let (mut live_seat, _) = frame_api_fixture();
+    for _frame in 1..=25 {
+        live_seat
+            .advance_frame_without_hash(&assets, SimulationFrameInput::default())
+            .unwrap();
+        paused_seat
+            .advance_frame_without_hash(&assets, SimulationFrameInput::default())
+            .unwrap();
+        if _frame <= 3 {
+            // The frozen seat re-admits the same timeline frame as
+            // paused (no-hourglass) admissions while its barrier holds.
+            paused_seat
+                .advance_frame_without_hash(&assets, SimulationFrameInput::no_hourglass())
+                .unwrap();
+        }
+    }
+    let paused_domains = crate::replay::state_hash_domains(&paused_seat.inner);
+    let live_domains = crate::replay::state_hash_domains(&live_seat.inner);
+    assert_eq!(
+        paused_domains, live_domains,
+        "paused-vs-live admission asymmetry over frames 1..3 must not \
+         change any hashed domain at frame 25 (H1)"
+    );
+    assert_eq!(
+        crate::replay::state_hash(&paused_seat.inner),
+        crate::replay::state_hash(&live_seat.inner)
+    );
+}
+
+/// H2 discriminator (H39 frame-25 generation-start desyncs): the peer
+/// adopts the host's frame-0 snapshot before BeginSim. Adoption must
+/// be a no-op on hashed state, and the adopted engine must then track
+/// a never-adopted twin for 25 live ticks. The synthetic fixture
+/// constructs both engines identically, so this can only falsify
+/// adoption residue; it cannot reproduce construction divergence.
+#[test]
+fn snapshot_adoption_leaves_no_residue_over_first_25_ticks() {
+    let (host, assets) = frame_api_fixture();
+    let snapshot = host.encode_native_snapshot();
+    let decoded = Engine::decode_native_snapshot(&snapshot).expect("adopt frame-0 snapshot");
+    let mut adopted =
+        Engine::adopt_authoritative_snapshot(decoded, &assets).expect("attach decoded snapshot");
+    let (mut pristine, _) = frame_api_fixture();
+    assert_eq!(
+        crate::replay::state_hash(&adopted.inner),
+        crate::replay::state_hash(&pristine.inner),
+        "adoption itself must not change hashed state"
+    );
+    for _frame in 1..=25 {
+        adopted
+            .advance_frame_without_hash(&assets, SimulationFrameInput::default())
+            .unwrap();
+        pristine
+            .advance_frame_without_hash(&assets, SimulationFrameInput::default())
+            .unwrap();
+    }
+    let adopted_domains = crate::replay::state_hash_domains(&adopted.inner);
+    let pristine_domains = crate::replay::state_hash_domains(&pristine.inner);
+    assert_eq!(
+        adopted_domains, pristine_domains,
+        "adopted engine must track its pristine twin for 25 ticks (H2)"
+    );
+}
+
+/// H2b discriminator: the host finishes bootstrap (`StartClock`,
+/// which resets `MissionLength`) before publishing its frame-0
+/// snapshot, so the published bytes already carry the reset value.
+/// The peer adopts those bytes and never runs its own reset. If the
+/// reset instead leaked around publication, the adopted engine
+/// would carry the pre-reset accumulator while the host ticks from
+/// zero, diverging in the campaign domain within 25 frames.
+#[test]
+fn host_bootstrap_reset_is_published_before_frame_zero_adoption() {
+    let (mut host, assets) = frame_api_fixture();
+    host.inner
+        .mission_domain
+        .campaign
+        .set_value(crate::campaign::CampaignValue::MissionLength, 23);
+    host.finish_mission_bootstrap(MissionBootstrapCompletion::StartClock);
+    let snapshot = host.encode_native_snapshot();
+    let decoded = Engine::decode_native_snapshot(&snapshot).expect("decode frame-0 snapshot");
+    let mut adopted =
+        Engine::adopt_authoritative_snapshot(decoded, &assets).expect("attach frame-0 snapshot");
+    assert_eq!(
+        adopted
+            .inner
+            .mission_domain
+            .campaign
+            .get_value(crate::campaign::CampaignValue::MissionLength),
+        0,
+        "published frame-0 snapshot must carry the reset MissionLength"
+    );
+    for _frame in 1..=25 {
+        host.advance_frame_without_hash(&assets, SimulationFrameInput::default())
+            .unwrap();
+        adopted
+            .advance_frame_without_hash(&assets, SimulationFrameInput::default())
+            .unwrap();
+    }
+    assert_eq!(
+        crate::replay::state_hash_domains(&adopted.inner),
+        crate::replay::state_hash_domains(&host.inner),
+        "adopted engine must track the host for 25 ticks after publication (H2b)"
+    );
+}
+
 fn frame_api_fixture() -> (Engine, LevelAssets) {
     let mut assets = LevelAssets::new();
     let sim_config = SimConfig {
