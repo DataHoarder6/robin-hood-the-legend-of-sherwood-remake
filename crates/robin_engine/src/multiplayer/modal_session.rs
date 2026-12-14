@@ -1895,6 +1895,64 @@ mod tests {
         );
     }
 
+    /// H39 mission-24 confirmation hang: the peer presented its locally
+    /// admitted PopupText0 (opened_frame 3) before any adoption could
+    /// replace it, and voted under that stamp. The host's instance is
+    /// opened_frame 3 too here, but its occurrence retired earlier: the
+    /// proposal names a stamp the host no longer treats as active only
+    /// when the host presented under a different stamp (frame 1 vs peer
+    /// frame 3). The host must rebind the vote to its active instance for
+    /// the same occurrence instead of erroring, or the decision is never
+    /// published and the peer's debriefing never opens. RED before the
+    /// fix: `service_modal_session` errors and no decision exists.
+    #[test]
+    fn a_skewed_story_vote_rebinds_to_the_hosts_active_instance() {
+        let kind = story();
+        let (host, host_in, host_out) = fixture();
+        let (client, client_in, client_out) = fixture();
+        // Host admits and presents at frame 1 and votes.
+        host.publish_frame(1);
+        host.modal_effect_admission()
+            .admit(std::slice::from_ref(&kind))
+            .unwrap();
+        let host_instance = host.present_modal(&kind, true).unwrap();
+        assert_eq!(
+            host.submit_modal_outcome(host_instance, &kind, DialogResult::Completed, true)
+                .unwrap(),
+            ModalPublication::HostVoteQueued
+        );
+        // Peer admits at frame 3 and presents its own stamp (no adoption
+        // runs before its vote, as in the live hang).
+        client.publish_frame(3);
+        client
+            .modal_effect_admission()
+            .admit(std::slice::from_ref(&kind))
+            .unwrap();
+        let local_instance = client.present_modal(&kind, false).unwrap();
+        assert_ne!(local_instance, host_instance);
+        assert_eq!(local_instance.occurrence, host_instance.occurrence);
+        client
+            .submit_modal_outcome(local_instance, &kind, DialogResult::Completed, false)
+            .unwrap();
+        forward(&client_out, &host_in, PlayerId(1));
+        host.service_modal_session(true, 0, &mut |_, _, _| {})
+            .unwrap();
+        assert_eq!(
+            host.modal_decision(host_instance, &kind).unwrap(),
+            Some(DialogResult::Completed),
+            "the rebound vote completes the barrier under the host instance"
+        );
+        forward(&host_out, &client_in, PlayerId::HOST);
+        client
+            .service_modal_session(false, 0, &mut |_, _, _| {})
+            .unwrap();
+        assert_eq!(
+            client.modal_decision(local_instance, &kind).unwrap(),
+            Some(DialogResult::Completed),
+            "the deciding seat's instance clears the peer's local surface"
+        );
+    }
+
     #[test]
     fn terminal_client_requests_acknowledge_without_overriding_host_choice() {
         let kind = ModalKind::FinalDebriefing {
