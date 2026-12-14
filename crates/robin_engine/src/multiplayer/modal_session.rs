@@ -1716,6 +1716,71 @@ mod tests {
         assert!(!host.story_barrier_pending());
     }
 
+    /// H39 mission-28 win-prompt deadlock, shared-story form: the host admits
+    /// PopupText0 at its frame 1 and announces it; the peer's own simulation
+    /// admits the same effect at its skewed frame 3 before the announcement
+    /// is consumed. The peer must adopt the host's announced instance whole
+    /// (same occurrence, host stamp), so its vote names the instance the
+    /// host is waiting on. RED before the fix: adoption skipped the
+    /// announcement as already-seen, the peer voted under its local stamp,
+    /// and the host hard-errored on a vote that named no admitted instance,
+    /// wedging every later frame (H39 `case-H39-e5da5f38fc89` host log ends
+    /// on the PopupText0 vote with frames frozen at host 2 / peer 3).
+    #[test]
+    fn story_announcement_replaces_a_skewed_local_admission() {
+        let kind = story();
+        let (host, host_in, host_out) = fixture();
+        let (client, client_in, client_out) = fixture();
+        // Host admits and presents at frame 1, votes, and announces.
+        host.publish_frame(1);
+        host.modal_effect_admission()
+            .admit(std::slice::from_ref(&kind))
+            .unwrap();
+        let host_instance = host.present_modal(&kind, true).unwrap();
+        assert_eq!(host_instance.opened_frame, 1);
+        assert_eq!(
+            host.submit_modal_outcome(host_instance, &kind, DialogResult::Completed, true)
+                .unwrap(),
+            ModalPublication::HostVoteQueued
+        );
+        // The peer's simulation admits the same effect at its frame 3.
+        client.publish_frame(3);
+        client
+            .modal_effect_admission()
+            .admit(std::slice::from_ref(&kind))
+            .unwrap();
+        let local_instance = client.open_modal_instance(&kind).unwrap();
+        assert_eq!(local_instance.opened_frame, 3);
+        assert_eq!(local_instance.occurrence, host_instance.occurrence);
+        // The announcement arrives; adoption must replace the local stamp.
+        forward(&host_out, &client_in, PlayerId::HOST);
+        client
+            .service_modal_session(false, 0, &mut |_, _, _| {})
+            .unwrap();
+        assert_eq!(
+            client.take_ready_story_announcements(3).unwrap(),
+            vec![kind.clone()],
+            "the announced story still opens on the peer"
+        );
+        assert_eq!(
+            client.current_modal_instance(&kind).unwrap(),
+            host_instance,
+            "the peer presents the host's announced instance, not its local stamp"
+        );
+        // The peer's vote now names the host instance and closes the page.
+        client
+            .submit_modal_outcome(host_instance, &kind, DialogResult::Completed, false)
+            .unwrap();
+        forward(&client_out, &host_in, PlayerId(1));
+        host.service_modal_session(true, 0, &mut |_, _, _| {})
+            .unwrap();
+        assert_eq!(
+            host.modal_decision(host_instance, &kind).unwrap(),
+            Some(DialogResult::Completed),
+            "both votes under one instance decide the page"
+        );
+    }
+
     #[test]
     fn terminal_client_requests_acknowledge_without_overriding_host_choice() {
         let kind = ModalKind::FinalDebriefing {
