@@ -2017,6 +2017,184 @@ class WalkAnswerSettleTest(unittest.TestCase):
         self.assertEqual(len(settled), 1)
         self.assertEqual(settled[0]["pages"], row["pages"])
 
+    def test_a_guest_page_appearing_during_the_settle_is_pressed(self):
+        """H39 mission 24: the guest page can appear after the first press round.
+
+        Exact-tree evidence `case-H39-e5da5f38fc89.prev-20261214-0255hang`
+        (events/samples/host+peer logs, 2026-12-14): the host published the
+        FinalDebriefing at frame 4 while the guest stayed at frame 4 with no
+        presentation (its sim sat a frame ahead on an intervening PopupText).
+        The walk waited the full settle budget for the guest page, pressed the
+        host alone, and `settle_terminals` then only observed the host page
+        for another budget before the deadline: it never re-posted. When the
+        guest page does appear during that settle, the walk must press it
+        then (once, for that seat), or the shared page never closes. This
+        must fail against the one-shot press: the guest is never pressed and
+        the pending stays open past its budget.
+        """
+        page = {"kind": debriefing_kind("FinalDebriefing")}
+        step = {"action": "answer_page", "result": "Completed", "kind": page["kind"]}
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", port=1, alive=lambda: True)
+        guest = types.SimpleNamespace(seat=1, name="peer1", port=2, alive=lambda: True)
+        run.peers = [host, guest]
+        run.expanded = {"walk": "full-campaign", "expect": []}
+        run.terminal_pending = []
+        run.terminals = []
+        run.debriefing_pages_seen = {0}
+        run.pages_seen = {0}
+        run.terminal_page_seen = True
+        run.last_fault_at = 0.0
+        events = []
+        run.events = types.SimpleNamespace(
+            event=mock.Mock(side_effect=lambda kind, **fields: events.append((kind, fields))))
+        run.latest = {
+            0: state(None, presentation=page, frame=4),
+            1: state(None, presentation=None, frame=4),
+        }
+        requests = []
+
+        def answer(peer, path, body, description):
+            requests.append((peer.seat, path, body))
+            return {"direction": "terminal-modal-dismissal", "queued": True}
+
+        run.answer = mock.Mock(side_effect=answer)
+        # The guest never publishes during the walk's first wait; armed after
+        # the answer, it publishes on the first settle poll, as the
+        # intervening popup resolves.
+        armed = [False]
+        appeared = []
+
+        def poll():
+            if armed[0] and not appeared:
+                appeared.append(True)
+                run.latest[1] = state(None, presentation=page, frame=5)
+                run.debriefing_pages_seen.add(1)
+                run.pages_seen.add(1)
+
+        run.poll = mock.Mock(side_effect=poll)
+
+        with mock.patch.object(suite, "TERMINAL_SETTLE_BUDGET_S", 0.3), \
+                mock.patch.object(suite.time, "sleep"):
+            run.walk_act(run.latest[0], step, host)
+            # The settle drives the re-post: opening the pending is not the end
+            # of the answer, it is the start of the bounded wait for both pages.
+            armed[0] = True
+            run.poll()
+            run.settle_terminals()
+            # One press per seat in total: the host at the answer, the guest
+            # when its page appeared during the settle.
+            self.assertEqual({seat for seat, _, _ in requests}, {0, 1})
+            self.assertEqual(run.answer.call_count, 2)
+            self.assertEqual(len(run.terminal_pending), 1)
+
+        # Both pages clear: the same pending closes with both recorded gone.
+        run.latest[0] = state(None, presentation=None, frame=5)
+        run.latest[1] = state(None, presentation=None, frame=5)
+        run.settle_terminals()
+        self.assertEqual(run.terminal_pending, [])
+        self.assertEqual(len(run.terminals), 1)
+        self.assertEqual(run.terminals[0]["pages"], {"0": "gone", "1": "gone"})
+
+    def test_a_posted_seat_is_never_repressed_while_its_page_persists(self):
+        """D25 bound: a seat whose press was accepted is pressed once.
+
+        The engine refuses a second dismissal while `http_result` retains the
+        first (`terminal modal already retains a local decision pending
+        publication or authority`), so the settle's re-post must target only
+        seats that have not been pressed for this answer, never re-press a
+        seat still showing the page after its accepted press.
+        """
+        page = {"kind": debriefing_kind("FinalDebriefing")}
+        step = {"action": "answer_page", "result": "Completed", "kind": page["kind"]}
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        host = types.SimpleNamespace(seat=0, name="host", port=1, alive=lambda: True)
+        guest = types.SimpleNamespace(seat=1, name="peer1", port=2, alive=lambda: True)
+        run.peers = [host, guest]
+        run.expanded = {"walk": "full-campaign", "expect": []}
+        run.terminal_pending = []
+        run.terminals = []
+        run.debriefing_pages_seen = {0, 1}
+        run.pages_seen = {0, 1}
+        run.terminal_page_seen = True
+        run.last_fault_at = 0.0
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        run.latest = {
+            0: state(None, presentation=page, frame=5),
+            1: state(None, presentation=page, frame=5),
+        }
+        run.answer = mock.Mock(return_value={
+            "direction": "terminal-modal-dismissal", "queued": True})
+        run.poll = mock.Mock()
+
+        run.walk_act(run.latest[0], step, host)
+        self.assertEqual(run.answer.call_count, 2)
+
+        # Both pages persist through several settle polls: no seat is pressed
+        # a second time, and the pending stays open inside its budget.
+        run.settle_terminals()
+        run.settle_terminals()
+        self.assertEqual(run.answer.call_count, 2)
+        self.assertEqual(len(run.terminal_pending), 1)
+
+
+class FrozenSkewLeaveTest(unittest.TestCase):
+    """H39 mission 28: frozen skewed cursors must not deadlock the leave.
+
+    Exact-tree evidence `case-H39-e5da5f38fc89` (2026-12-14): the win prompt
+    froze the seats at host frame 2 / peer frame 3 behind an unacknowledged
+    PopupText; the frames never moved again, so zero skew was unreachable by
+    construction and the leave confirmation died on its deadline without
+    ever posting. A skew whose frames are moving still waits for alignment
+    (D24 late input); a skew whose frames have stopped moving is a stall
+    the post itself must resolve, so the wait posts once the frames are
+    measured frozen instead of concluding at the deadline.
+    """
+
+    def driver(self, host_frame=0, peer_frame=0):
+        run = suite.ScenarioRun.__new__(suite.ScenarioRun)
+        run.latest = {0: {"frame": host_frame}, 1: {"frame": peer_frame}}
+        host = types.SimpleNamespace(seat=0, name="host", alive=lambda: True)
+        run.peers = [host, types.SimpleNamespace(seat=1, name="peer1", alive=lambda: True)]
+        run.events = types.SimpleNamespace(event=mock.Mock())
+        posts = []
+        run.post = mock.Mock(side_effect=lambda peer, name, path, body, description:
+                             posts.append((name, path, body)) or {"ok": True})
+        run.poll = mock.Mock()
+        return run, host, posts
+
+    def test_a_frozen_skew_posts_the_leave_instead_of_deadlocking(self):
+        # Mission-28 shape: start frame 0, host frozen at 2, peer frozen at 3.
+        run, host, posts = self.driver(host_frame=0, peer_frame=0)
+
+        def poll():
+            run.latest[0]["frame"] = 2
+            run.latest[1]["frame"] = 3
+
+        run.poll = mock.Mock(side_effect=poll)
+        with mock.patch.object(suite.time, "sleep"), \
+                mock.patch.object(suite, "BARRIER_DEADLINE_S", 5), \
+                mock.patch.object(suite, "SURFACE_RETRY_S", 0):
+            run.confirm_win_leave(host, "walk_result_leave")
+        self.assertEqual(posts, [("walk_result_leave", "/command", "QuitMissionRequested")])
+
+    def test_a_moving_skew_still_waits_for_alignment(self):
+        # D24 shape: frames keep moving and the skew closes over samples; the
+        # leave must still post only at zero skew, never at a moving skew.
+        run, host, posts = self.driver(host_frame=100, peer_frame=103)
+
+        def poll():
+            run.latest[0]["frame"] += 2
+            run.latest[1]["frame"] += 1
+
+        run.poll = mock.Mock(side_effect=poll)
+        aligned_at_post = []
+        run.post = mock.Mock(side_effect=lambda peer, name, path, body, description:
+                             aligned_at_post.append(run.cursors_aligned()) or {"ok": True})
+        with mock.patch.object(suite.time, "sleep"):
+            run.confirm_win_leave(host, "script_win_leave")
+        self.assertEqual(aligned_at_post, [True])
+
 
 class WonMissionResultConfirmationTest(unittest.TestCase):
     """A won result raises LeaveMissionNow; the player must confirm it."""
