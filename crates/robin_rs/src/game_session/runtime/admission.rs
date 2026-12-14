@@ -96,7 +96,7 @@ impl MultiplayerAdmission {
                     frame,
                     start_epoch_ms,
                 },
-            ) if snapshot_frame == frame => MultiplayerAdmission::WaitingForStart {
+            ) if frame >= snapshot_frame => MultiplayerAdmission::WaitingForStart {
                 frame,
                 start_epoch_ms,
             },
@@ -124,7 +124,7 @@ impl MultiplayerAdmission {
                     frame,
                     start_epoch_ms,
                 },
-            ) if frame == snapshot_frame => MultiplayerAdmission::WaitingForStart {
+            ) if frame >= snapshot_frame => MultiplayerAdmission::WaitingForStart {
                 frame,
                 start_epoch_ms,
             },
