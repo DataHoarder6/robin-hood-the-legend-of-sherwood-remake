@@ -3927,8 +3927,26 @@ class SherwoodChoiceDeploymentTest(unittest.TestCase):
             return live_selected - {20}
 
         run, host, posts, live = self.hq_proof_run(selected_by_read)
+        # Virtual clock: `held_after_application` reads only
+        # `time.monotonic`, and its sleep is a no-op here, so under the
+        # real clock how many polls fit before the 1 s deadline (and
+        # therefore whether the half-way re-post is reached) races the
+        # machine (25/5 loop failures, all in this test). The clock
+        # advances only when the driver sleeps, by the slept amount, so
+        # polls walk 0.1 s steps exactly as the production loop does:
+        # the re-post fires at the half-way mark and the deadline
+        # judges after it, deterministically, at any host speed.
+        clock = [1000.0]
+
+        def monotonic():
+            return clock[0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
         with mock.patch.object(suite, "HQ_SELECTION_PROOF_WINDOW_S", 1.0), \
-                mock.patch.object(suite.time, "sleep", lambda _s: None):
+                mock.patch.object(suite.time, "sleep", sleep), \
+                mock.patch.object(suite.time, "monotonic", monotonic):
             run.compose_hq_mission_team(host, 22)
 
         names = [call.args[0] for call in run.events.event.call_args_list]
