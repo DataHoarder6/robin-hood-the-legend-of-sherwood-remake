@@ -845,12 +845,26 @@ fn drive_leave_mission_prompt(
     {
         return rendered;
     }
-    // Defer creation (signal retained) while a queued story batch owns
-    // the slot (S3). A prompt already created on an earlier frame keeps
-    // ticking below; only creation is gated.
+    // Defer creation (signal retained) while a story page owns the slot:
+    // either a story batch is queued in host effects (S3), or the net
+    // story barrier is pending because the peer admitted the popup
+    // before its host announcement was consumed. Creating the leave
+    // prompt here would take the slot, starve the queued story batch
+    // behind it, and the driver's Return would vote LeaveMissionNow
+    // forever while the host waits for the story vote. A prompt already
+    // created on an earlier frame keeps ticking below; only creation
+    // is gated.
     let creating =
         ui.active_modal.is_none() && host.effects.has_signal(HostSignal::MissionStatePopup);
     if creating && leave_prompt_creation_blocked_by_queued_story(&host.effects) {
+        return rendered;
+    }
+    if ui.active_modal.is_none()
+        && host
+            .transport
+            .net()
+            .is_some_and(|net| net.story_barrier_pending())
+    {
         return rendered;
     }
     if host.effects.take_signal(HostSignal::MissionStatePopup) {
