@@ -365,18 +365,17 @@ impl NetChannels {
                         continue; // An acknowledgement retransmitted after completion.
                     }
                     if !self.modal_instance_is_active(proposal.instance, &proposal.kind)? {
-                        if is_shared_story_modal(&proposal.kind) {
-                            return Err(
-                                "modal acknowledgement does not name an admitted instance".into()
-                            );
-                        }
-                        // A non-shared kind is minted from the presenting
-                        // seat's local cursor; a peer skewed by admission
-                        // frames proposes under a different `opened_frame`
-                        // stamp. Rebind to the host's active instance for
-                        // the same session/kind/occurrence (the peer's
-                        // actual outcome is still recorded, under the
-                        // host key) instead of deferring it forever.
+                        // A kind minted from the presenting seat's local
+                        // cursor — and a shared story page the peer admitted
+                        // and presented under its skewed stamp before the
+                        // host announcement could be adopted whole —
+                        // proposes under a different `opened_frame` stamp.
+                        // Rebind to the host's active instance for the same
+                        // session/kind/occurrence (the peer's actual outcome
+                        // is still recorded, under the host key) instead of
+                        // deferring or erroring it forever: an erroring
+                        // service call publishes no decision, and the peer's
+                        // terminal page never opens (H39 mission 24).
                         match self
                             .active_instance_for_occurrence(proposal.instance, &proposal.kind)?
                         {
@@ -652,17 +651,16 @@ impl NetChannels {
             .modal_sync
             .lock()
             .map_err(|_| "modal state lock poisoned")?;
-        // A non-shared kind is minted from the presenting seat's local
-        // cursor, so this seat's stamp may differ from the deciding
-        // seat's by the admission skew. Occurrence identity (session,
-        // kind, occurrence) still names the same page; shared story
-        // kinds keep exact matching (their instances are announced
-        // and adopted whole).
+        // A kind minted from the presenting seat's local cursor, and a
+        // shared story page presented under a skewed local stamp before
+        // adoption could replace it, may differ from the deciding seat's
+        // stamp by the admission skew. Occurrence identity (session,
+        // kind, occurrence) still names the same page. Exact matching
+        // remains for a decision that names a different occurrence.
         let same_page = |decision: &ModalDecision| {
             decision.kind == *kind
                 && (decision.instance == instance
-                    || (!is_shared_story_modal(kind)
-                        && decision.instance.session_id == instance.session_id
+                    || (decision.instance.session_id == instance.session_id
                         && decision.instance.occurrence == instance.occurrence))
         };
         Ok(sync
