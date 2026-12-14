@@ -2068,6 +2068,15 @@ class ScenarioRun:
         until the next `/state` samples show no presentation on either seat; if
         that never happens inside the row's budget, this is a named deadline,
         not a row that passes on the press alone.
+
+        A walk-answer pending also re-posts: a seat can publish its page after
+        the answer's first press round (H39 mission 24: the guest sat a frame
+        ahead on an intervening PopupText while the host showed the
+        FinalDebriefing, so the walk pressed the host alone). Each seat is
+        pressed at most once per answer — the engine refuses a second press
+        while its first decision is retained (D25) — and a seat whose press
+        the session already answered counts as pressed, exactly as in
+        `walk_act`.
         """
         if not self.terminal_pending:
             return
@@ -2081,6 +2090,9 @@ class ScenarioRun:
                 (self.latest.get(peer.seat) or {}).get("presentation"))
         if any(shown.values()):
             for pending in self.terminal_pending:
+                kind = pending.get("kind")
+                if kind is not None and callable(getattr(self, "answer", None)):
+                    self.repost_walk_answer(pending, kind)
                 budget = min(pending["budget_s"], TERMINAL_SETTLE_BUDGET_S)
                 if now - pending["pressed_at"] > budget:
                     still = [seat for seat, value in shown.items() if value]
@@ -2104,6 +2116,42 @@ class ScenarioRun:
             self.terminal_pending.remove(pending)
             self.terminals.append(row)
             self.events.event("terminal_settled", **row)
+
+    def repost_walk_answer(self, pending, kind):
+        """Press each not-yet-pressed seat now showing the walk's page.
+
+        The seat set is the pending's own record, so a seat accepted in the
+        answer's first round is never pressed again (the engine refuses a
+        second press while the first decision is retained, D25) and a seat
+        that publishes the page during the settle is pressed the poll it
+        appears (H39 mission 24). A refusal because the session already
+        closed that seat's copy is the same answer, as in `walk_act`.
+        """
+        body = {
+            "n": 1,
+            "auto_dismiss": False,
+            "synchronized_multiplayer": True,
+            "dismissals": [{"kind": kind, "result": pending["result"]}],
+        }
+        description = f"campaign walk dismissal {pending['result']}"
+        pressed = pending.setdefault("pressed_seats", [])
+        for seat_peer in self.peers:
+            if seat_peer.seat in pressed or not seat_peer.alive():
+                continue
+            presentation = (self.latest.get(seat_peer.seat) or {}).get("presentation")
+            if not presentation or presentation.get("kind") != kind:
+                continue
+            reply = self.answer(seat_peer, "/step-forward", body, description)
+            if dismissal_has_no_page(reply):
+                self.events.event("walk_answered_by_session", peer=seat_peer.name,
+                                  reply=reply)
+                pressed.append(seat_peer.seat)
+                continue
+            if not isinstance(reply, dict) or "error" in reply:
+                raise RuntimeError(
+                    f"{seat_peer.name}: /step-forward refused {description}: {reply}")
+            self.events.event("walk_answer", peer=seat_peer.name, request=body, reply=reply)
+            pressed.append(seat_peer.seat)
 
     def wait(self, description, predicate, seconds=BOOT_S):
         """Poll until `predicate`, bounded by this layer's deadline (section 5).
@@ -2423,6 +2471,8 @@ class ScenarioRun:
         """
         start = (self.latest.get(peer.seat) or {}).get("frame")
         deadline = time.monotonic() + BARRIER_DEADLINE_S
+        frozen_frames = None
+        frozen_since = None
         while time.monotonic() < deadline:
             self.require_live("confirm the leave after the win prompt")
             self.poll()
@@ -2432,9 +2482,34 @@ class ScenarioRun:
             # the same zero-skew precondition `dispatch_faults` applies to
             # injected commands (#128 / D24), so the echo lands at one frame
             # on both seats instead of becoming a late input.
-            if (frame is not None and (start is None or frame >= start + 2)
-                    and self.cursors_aligned()):
-                break
+            if frame is not None and (start is None or frame >= start + 2):
+                if self.cursors_aligned():
+                    break
+                # A skew whose frames are still moving closes on its own;
+                # a skew whose frames have stopped moving never will
+                # (H39 mission 28: host 2 / peer 3 frozen behind an
+                # unacknowledged PopupText, so zero skew was unreachable by
+                # construction and this wait deadlocked to its deadline
+                # without ever posting). Once every live frame is measured
+                # unchanged for a held-surface interval, the post itself is
+                # what resolves the stall: the win is already latched on
+                # both seats, so the echo only sets the quit flag.
+                frames = tuple(
+                    (self.latest.get(other.seat) or {}).get("frame")
+                    for other in self.peers if other.alive())
+                if all(isinstance(value, int) for value in frames):
+                    if frames == frozen_frames:
+                        if time.monotonic() - frozen_since >= SURFACE_RETRY_S:
+                            self.events.event(
+                                "walk_leave_frozen_skew", peer=peer.name,
+                                frame=frame, frames=list(frames))
+                            break
+                    else:
+                        frozen_frames = frames
+                        frozen_since = time.monotonic()
+                else:
+                    frozen_frames = None
+                    frozen_since = None
             time.sleep(0.1)
         else:
             observed = ", ".join(
@@ -2658,7 +2733,11 @@ class ScenarioRun:
             if accepted:
                 # The press was accepted, not settled. Hold one bounded wait
                 # for the shared page, so the walk loop cannot post another
-                # dismissal while any seat still shows the decision.
+                # dismissal while any seat still shows the decision. The
+                # pending carries the page kind, result and pressed seats so
+                # `settle_terminals` can press a seat whose page appears
+                # during the settle (H39 mission 24) instead of only
+                # observing it to the deadline.
                 facts = (self.latest.get(host.seat) or {}).get("campaign") or {}
                 self.terminal_pending.append({
                     "mission_index": facts.get("current_mission"),
@@ -2666,6 +2745,9 @@ class ScenarioRun:
                     "pressed_by": host.seat,
                     "pressed_at": time.monotonic(),
                     "budget_s": TERMINAL_SETTLE_BUDGET_S,
+                    "kind": step["kind"],
+                    "result": step["result"],
+                    "pressed_seats": sorted(peer.seat for peer in accepted),
                 })
         elif action == "choose_next":
             self.commit_choice(state, step, host)
