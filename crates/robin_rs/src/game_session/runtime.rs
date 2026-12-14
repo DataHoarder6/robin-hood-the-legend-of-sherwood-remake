@@ -4069,6 +4069,11 @@ mod tests {
         );
     }
 
+    /// S2: the server's cached-Begin path sends
+    /// `begin_frame = snapshot_frame.max(barrier_frame)`, so a resync
+    /// snapshot at 35 legitimately pairs with BeginSim at 36 (barrier
+    /// committed at the host frame). Only a barrier behind the
+    /// snapshot is an ordering violation.
     #[test]
     fn resynchronizing_host_rejects_wrong_snapshot_frame() {
         let mut timeline = multiplayer_timeline(true);
@@ -4077,15 +4082,21 @@ mod tests {
         timeline.begin_synchronized_step_resync();
         let error = timeline
             .apply_multiplayer_admission_events(&[MultiplayerAdmissionEvent::BeginSim {
-                frame: 36,
+                frame: 34,
                 start_epoch_ms: 100,
             }])
-            .expect_err("invalid remote ordering must fail");
+            .expect_err("a BeginSim behind the resync snapshot must fail");
         assert!(
             error
                 .to_string()
                 .contains("invalid multiplayer admission ordering")
         );
+        timeline
+            .apply_multiplayer_admission_events(&[MultiplayerAdmissionEvent::BeginSim {
+                frame: 36,
+                start_epoch_ms: 100,
+            }])
+            .expect("BeginSim at snapshot_frame+1 is the server's legitimate barrier");
     }
 
     #[test]
