@@ -206,6 +206,48 @@ mod tests {
         }
     }
 
+    /// S2 regression (H39 resync cascade): the server commits its ready
+    /// barrier at the host frame and sends a joining/rejoining peer
+    /// `begin_frame = snapshot_frame.max(barrier_frame)`
+    /// (`server.rs` cached-Begin paths), so a peer that adopted snapshot
+    /// 20 legitimately receives `BeginSim{frame:21}`. Admission must
+    /// admit it (frame >= snapshot_frame), never exit the process; a
+    /// BeginSim behind the snapshot is still an ordering violation.
+    #[test]
+    fn begin_sim_at_or_after_snapshot_is_admitted_during_recovery() {
+        for waiting in [
+            MultiplayerAdmission::PeerWaitingForBegin { snapshot_frame: 20 },
+            MultiplayerAdmission::HostWaitingForResyncBegin { snapshot_frame: 20 },
+        ] {
+            let mut state = waiting;
+            state
+                .apply(MultiplayerAdmissionEvent::BeginSim {
+                    frame: 21,
+                    start_epoch_ms: 1234,
+                })
+                .expect("BeginSim at snapshot_frame+1 must be admitted, not an ordering exit");
+            assert_eq!(
+                state,
+                MultiplayerAdmission::WaitingForStart {
+                    frame: 21,
+                    start_epoch_ms: 1234,
+                },
+                "{waiting:?} + BeginSim{{21}}"
+            );
+            let mut behind = waiting;
+            assert!(
+                behind
+                    .apply(MultiplayerAdmissionEvent::BeginSim {
+                        frame: 19,
+                        start_epoch_ms: 1234,
+                    })
+                    .is_err(),
+                "BeginSim behind the snapshot must stay rejected: {waiting:?}"
+            );
+            assert_eq!(behind, waiting);
+        }
+    }
+
     #[test]
     fn repeated_begin_is_idempotent_only_for_the_same_barrier() {
         let mut state = MultiplayerAdmission::PeerWaitingForBegin {
