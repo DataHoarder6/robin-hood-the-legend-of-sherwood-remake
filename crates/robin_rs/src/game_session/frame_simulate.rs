@@ -806,6 +806,21 @@ fn leave_prompt(
     (end, menu_text.get(end.leave_prompt_id()))
 }
 
+/// Whether a queued shared-story effect owns the single modal slot ahead
+/// of the leave prompt (S3, H39 mission 28): while any story kind is
+/// queued in `host.effects`, creating the leave prompt would take the
+/// slot, starve the story batch behind it, and leave the host awaiting a
+/// story vote that can never be presented. The leave signal is retained
+/// unspent until the queue drains.
+fn leave_prompt_creation_blocked_by_queued_story(
+    effects: &robin_engine::engine::HostEffects,
+) -> bool {
+    effects
+        .pending_modal_kinds()
+        .iter()
+        .any(robin_engine::multiplayer::is_shared_story_modal)
+}
+
 /// Drive the mission-state leave/abandon confirmation after scripted modal
 /// lanes: the engine's first "you may leave now" banner and the rail's ✗
 /// both raise the same signal.
@@ -828,6 +843,14 @@ fn drive_leave_mission_prompt(
     if rendered
         || (!host.effects.has_signal(HostSignal::MissionStatePopup) && ui.active_modal.is_none())
     {
+        return rendered;
+    }
+    // Defer creation (signal retained) while a queued story batch owns
+    // the slot (S3). A prompt already created on an earlier frame keeps
+    // ticking below; only creation is gated.
+    let creating =
+        ui.active_modal.is_none() && host.effects.has_signal(HostSignal::MissionStatePopup);
+    if creating && leave_prompt_creation_blocked_by_queued_story(&host.effects) {
         return rendered;
     }
     if host.effects.take_signal(HostSignal::MissionStatePopup) {
