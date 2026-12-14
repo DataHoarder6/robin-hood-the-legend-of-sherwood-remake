@@ -1073,12 +1073,19 @@ impl NetChannels {
                 .find(|state| state.kind == progress.kind)
                 .is_some_and(|state| {
                     progress.instance.occurrence == state.next_occurrence
-                        && state.active.is_some_and(|active| {
+                        && (state.active.is_some_and(|active| {
                             active != progress.instance
                                 && !sync.decisions.iter().any(|decision| {
                                     decision.instance == active && decision.kind == progress.kind
                                 })
-                        })
+                        }) || (state.active.is_none()
+                            && state.pending.front().is_some_and(|pending| {
+                                pending.occurrence == progress.instance.occurrence
+                                    && !sync.decisions.iter().any(|decision| {
+                                        decision.instance == *pending
+                                            && decision.kind == progress.kind
+                                    })
+                            })))
                 });
             if replace_local_stamp {
                 let state = sync
@@ -1086,11 +1093,18 @@ impl NetChannels {
                     .iter_mut()
                     .find(|state| state.kind == progress.kind)
                     .expect("checked above");
-                let local = state.active.expect("checked above");
+                let local = state.active.or_else(|| state.pending.front().copied());
+                if state.active.is_none() {
+                    state.pending.pop_front();
+                }
                 state.active = Some(progress.instance);
-                for proposal in &mut sync.local_proposals {
-                    if proposal.instance == local && proposal.kind == progress.kind {
-                        proposal.instance = progress.instance;
+                if let Some(local) = local
+                    && local != progress.instance
+                {
+                    for proposal in &mut sync.local_proposals {
+                        if proposal.instance == local && proposal.kind == progress.kind {
+                            proposal.instance = progress.instance;
+                        }
                     }
                 }
                 ready.push(progress.kind);
@@ -1125,15 +1139,19 @@ impl NetChannels {
 
     /// The session owns the pause barrier even before a UI surface is drawn.
     /// Control messages continue to be serviced while this holds simulation.
+    /// An admitted-but-not-presented occurrence holds the barrier too: on
+    /// the peer the simulation admits the story effect before the host
+    /// announcement is consumed, and the leave prompt must not take the
+    /// modal slot ahead of the queued batch (H39 mission 21).
     pub fn story_barrier_pending(&self) -> bool {
         let sync = self.modal_sync.lock().expect("modal state lock poisoned");
         sync.occurrences.iter().any(|state| {
             is_shared_story_modal(&state.kind)
-                && state.active.is_some_and(|instance| {
+                && (state.active.is_some_and(|instance| {
                     !sync.decisions.iter().any(|decision| {
                         decision.instance == instance && decision.kind == state.kind
                     })
-                })
+                }) || (state.active.is_none() && !state.pending.is_empty()))
         })
     }
 
@@ -1815,6 +1833,65 @@ mod tests {
             host.modal_decision(host_instance, &kind).unwrap(),
             Some(DialogResult::Completed),
             "both votes under one instance decide the page"
+        );
+    }
+
+    /// H39 mission-21 form: the peer admits the story effect (pending, not
+    /// presented) and the host announcement is consumed only if the peer's
+    /// local admission used the identical stamp; at a skewed stamp the
+    /// pending entry is NOT the host instance, so neither the active
+    /// replacement nor the exact-instance adoption fires. The pending entry
+    /// must be replaced by the host instance and the barrier must already
+    /// report pending from the admission alone, or the peer shows the
+    /// leave prompt first and never votes the story page.
+    #[test]
+    fn story_announcement_replaces_a_pending_skewed_local_admission() {
+        let kind = story();
+        let (host, host_in, host_out) = fixture();
+        let (client, client_in, client_out) = fixture();
+        host.publish_frame(0);
+        host.modal_effect_admission()
+            .admit(std::slice::from_ref(&kind))
+            .unwrap();
+        let host_instance = host.present_modal(&kind, true).unwrap();
+        assert_eq!(
+            host.submit_modal_outcome(host_instance, &kind, DialogResult::Completed, true)
+                .unwrap(),
+            ModalPublication::HostVoteQueued
+        );
+        // Peer admits at frame 3 but presents nothing yet.
+        client.publish_frame(3);
+        client
+            .modal_effect_admission()
+            .admit(std::slice::from_ref(&kind))
+            .unwrap();
+        assert!(
+            client.story_barrier_pending(),
+            "the admission alone holds the story barrier"
+        );
+        forward(&host_out, &client_in, PlayerId::HOST);
+        client
+            .service_modal_session(false, 0, &mut |_, _, _| {})
+            .unwrap();
+        assert_eq!(
+            client.take_ready_story_announcements(3).unwrap(),
+            vec![kind.clone()],
+            "the announced story still opens on the peer"
+        );
+        assert_eq!(
+            client.current_modal_instance(&kind).unwrap(),
+            host_instance,
+            "the peer presents the host's announced instance, not its pending stamp"
+        );
+        client
+            .submit_modal_outcome(host_instance, &kind, DialogResult::Completed, false)
+            .unwrap();
+        forward(&client_out, &host_in, PlayerId(1));
+        host.service_modal_session(true, 0, &mut |_, _, _| {})
+            .unwrap();
+        assert_eq!(
+            host.modal_decision(host_instance, &kind).unwrap(),
+            Some(DialogResult::Completed)
         );
     }
 
