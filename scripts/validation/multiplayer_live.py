@@ -99,6 +99,12 @@ def main():
                     return result
             except (OSError, ValueError, TimeoutError) as error:
                 latest = str(error)
+            # Full-game missions announce story modals (e.g. PopupText)
+            # asynchronously after the one-shot briefing dismissal below;
+            # the sim pauses until a seat dismisses them, so advancing
+            # waits must answer new announcements (see the page warden
+            # in docs/slop/browser-seat.md section 10.4).
+            dismiss_new_modals()
             time.sleep(0.1)
         raise RuntimeError(f"timed out: {description}; last transient error={latest}")
 
@@ -142,6 +148,8 @@ def main():
         return result
 
     display = None
+    modal_log_paths = []
+    modal_watch = {"checked_at": 0.0, "announced_at_press": -1, "presses": 0, "last_press_at": 0.0}
     def interrupted(signum, _frame):
         raise DriverInterrupted(f"bounded driver interrupted by signal {signum}")
     signal.signal(signal.SIGINT, interrupted)
@@ -207,6 +215,7 @@ def main():
                 logpath = evidence / f"{name}.log"
             logfile = logpath.open("w")
             opened.append(logfile)
+            modal_log_paths.append(logpath)
             verify_client(binary, summary)
             process = subprocess.Popen(argv, start_new_session=True, cwd=peer_root / "cwd", env=env,
                                        stdout=logfile, stderr=subprocess.STDOUT)
@@ -216,6 +225,52 @@ def main():
 
         def log(path):
             return ANSI.sub("", path.read_text(errors="replace"))
+
+        def host_modal_counts():
+            # The host is launched first, so its log is modal_log_paths[0];
+            # one announced/acked pair per story modal on the authority.
+            if not modal_log_paths or not modal_log_paths[0].exists():
+                return 0, 0
+            text = log(modal_log_paths[0])
+            return text.count("kind=modal_announced"), text.count("kind=modal_acked")
+
+        def dismiss_new_modals():
+            # Answer outstanding story modals with the same synthetic
+            # Return the briefing dismissal uses. A modal announced
+            # before the one-shot briefing press can race it (the press
+            # lands before the page is presented), so press while the
+            # host still has announced-but-unacked modals: at most two
+            # presses per announcement count, the retry at least 5s
+            # after the first, and only while a modal is outstanding.
+            # Throttled so polling waits do not re-read the log per tick,
+            # and a no-op without a display (headless drivers dismiss
+            # modals in-process).
+            if not display:
+                return
+            now = time.monotonic()
+            if now - modal_watch["checked_at"] < 1.0:
+                return
+            modal_watch["checked_at"] = now
+            announced, acked = host_modal_counts()
+            if announced <= acked:
+                modal_watch.update(announced_at_press=announced, presses=0)
+                return
+            if announced != modal_watch["announced_at_press"]:
+                modal_watch.update(announced_at_press=announced, presses=0)
+            if modal_watch["presses"] >= 2:
+                return
+            if modal_watch["presses"] >= 1 and now - modal_watch["last_press_at"] < 5.0:
+                return
+            modal_watch.update(presses=modal_watch["presses"] + 1, last_press_at=now)
+            try:
+                windows = dismiss_briefings(display, evidence)
+            except RuntimeError as error:
+                if "no real Robin windows" not in str(error):
+                    raise
+                event("modal_dismiss_no_windows", announced=announced, acked=acked,
+                      error=str(error))
+                return
+            event("modal_dismiss_return", windows=windows, announced=announced, acked=acked)
 
         def hash_frames(text):
             return [int(frame) for frame in re.findall(r"multiplayer hash OK frame=(\d+)", text)]
@@ -451,6 +506,7 @@ def main():
             soak_frame_start = request(ports[0], "/state")["frame"]
             event("soak_start", requested_s=args.soak_seconds, frame=soak_frame_start)
             while time.monotonic() - soak_started < args.soak_seconds:
+                dismiss_new_modals()
                 for port in ports:
                     command(port, {"SetLockAlt": True})
                 for client in clients:
