@@ -1340,7 +1340,11 @@ impl NetChannels {
         Ok(event)
     }
 
-    /// Push events back in front of the main game-loop drain. Refused whole
+    /// Queue events ahead of unread transport events for the main
+    /// game-loop drain, behind those already deferred. Deferred batches
+    /// keep arrival order across calls: simulation inputs must apply in
+    /// the order every peer received them, so a later single-event
+    /// deferral must never jump ahead of an earlier one. Refused whole
     /// when the queue cannot hold the batch: a caller must never lose a
     /// transport event to a silent drop.
     pub fn try_defer_events(&self, events: Vec<NetEvent>) -> Result<(), DeferredQueueFull> {
@@ -1360,9 +1364,7 @@ impl NetChannels {
                 requested: events.len(),
             });
         }
-        for event in events.into_iter().rev() {
-            deferred.push_front(event);
-        }
+        deferred.extend(events);
         Ok(())
     }
 
@@ -1875,7 +1877,7 @@ mod tests {
             ])
             .unwrap();
         drop(incoming);
-        for expected in ["first", "second", "older", "transport"] {
+        for expected in ["older", "first", "second", "transport"] {
             assert!(
                 matches!(channels.try_recv_event(), Ok(NetEvent::Note(message)) if message == expected)
             );
@@ -1884,6 +1886,60 @@ mod tests {
             channels.try_recv_event(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         ));
+    }
+
+    /// H40 tick-25 desync (S1): at mission entry the host's modal loop
+    /// defers each incoming simulation input as its own single-event
+    /// batch. Those deferrals must keep arrival order — an
+    /// unselect-all followed by appends must drain in that order, or
+    /// the host applies the burst reversed (selects, then unselect)
+    /// while the peer applies it in order and the seats diverge.
+    #[test]
+    fn deferred_input_events_keep_arrival_order_across_single_defers() {
+        use super::*;
+        use crate::element::EntityId;
+        use crate::entity_id::PcId;
+        let (channels, _incoming, _outgoing, _, _) = NetChannels::new();
+        let commands = [
+            PlayerCommand::UnselectAllPcs,
+            PlayerCommand::SelectPc {
+                pc_id: EntityId::Pc(PcId(51)),
+                append: true,
+            },
+            PlayerCommand::SelectPc {
+                pc_id: EntityId::Pc(PcId(52)),
+                append: true,
+            },
+            PlayerCommand::SelectPc {
+                pc_id: EntityId::Pc(PcId(53)),
+                append: true,
+            },
+            PlayerCommand::SelectPc {
+                pc_id: EntityId::Pc(PcId(54)),
+                append: true,
+            },
+        ];
+        for command in &commands {
+            channels
+                .try_defer_events(vec![NetEvent::Input {
+                    server_frame: 0,
+                    origin_frame: 0,
+                    target_frame: 2,
+                    input: PlayerInput::new(PlayerId::HOST, command.clone()),
+                }])
+                .unwrap();
+        }
+        let mut drained = Vec::new();
+        for _ in 0..commands.len() {
+            match channels.try_recv_event() {
+                Ok(NetEvent::Input { input, .. }) => drained.push(input.command),
+                other => panic!("expected deferred input, got {other:?}"),
+            }
+        }
+        assert_eq!(drained.len(), commands.len());
+        for (expected, actual) in commands.iter().zip(&drained) {
+            assert_eq!(format!("{expected:?}"), format!("{actual:?}"));
+        }
     }
 
     #[test]
@@ -2005,10 +2061,9 @@ mod tests {
                 requested: 1,
             })
         );
-        // Nothing already deferred was lost. Each single-event batch is
-        // pushed ahead of earlier batches, so the queue drains in reverse
-        // deferral order.
-        for index in (0..MAX_DEFERRED_EVENTS).rev() {
+        // Nothing already deferred was lost. Single-event batches drain
+        // in deferral order.
+        for index in 0..MAX_DEFERRED_EVENTS {
             assert!(
                 matches!(channels.try_recv_event(), Ok(NetEvent::Note(note)) if note == index.to_string())
             );
