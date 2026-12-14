@@ -1059,6 +1059,43 @@ impl NetChannels {
                 retained.push(progress);
                 continue;
             }
+            // The peer's own simulation may already have admitted this
+            // occurrence under its skewed frame stamp (H39 mission 28: host
+            // frame 1, peer frame 3). The announcement is adopted whole:
+            // replace the not-yet-presented local instance with the host's,
+            // and rebind any local proposal already cast under the local
+            // stamp, or the peer votes for an instance the host never
+            // admitted and the barrier wedges. Computed before the mutable
+            // find so the guard borrows no state twice.
+            let replace_local_stamp = sync
+                .occurrences
+                .iter()
+                .find(|state| state.kind == progress.kind)
+                .is_some_and(|state| {
+                    progress.instance.occurrence == state.next_occurrence
+                        && state.active.is_some_and(|active| {
+                            active != progress.instance
+                                && !sync.decisions.iter().any(|decision| {
+                                    decision.instance == active && decision.kind == progress.kind
+                                })
+                        })
+                });
+            if replace_local_stamp {
+                let state = sync
+                    .occurrences
+                    .iter_mut()
+                    .find(|state| state.kind == progress.kind)
+                    .expect("checked above");
+                let local = state.active.expect("checked above");
+                state.active = Some(progress.instance);
+                for proposal in &mut sync.local_proposals {
+                    if proposal.instance == local && proposal.kind == progress.kind {
+                        proposal.instance = progress.instance;
+                    }
+                }
+                ready.push(progress.kind);
+                continue;
+            }
             match sync
                 .occurrences
                 .iter_mut()
