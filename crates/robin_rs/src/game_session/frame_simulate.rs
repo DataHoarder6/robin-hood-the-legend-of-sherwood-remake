@@ -1948,7 +1948,8 @@ fn manual_step_ui_block_reason(
 mod tests {
     use super::{
         ScriptedLaneAdmission, ScriptedModalMode, UiTaskKind, UiTaskModalAdmission, leave_prompt,
-        scripted_lane_admission, ui_task_modal_admission,
+        leave_prompt_creation_blocked_by_queued_story, scripted_lane_admission,
+        ui_task_modal_admission,
     };
 
     /// Distinct markers in the two question slots prove which retail entry
@@ -1980,6 +1981,54 @@ mod tests {
         assert_eq!(end, MissionEndKind::Won);
         assert_eq!(end.leave_prompt_id(), 235);
         assert_eq!(message, "leave a won mission");
+    }
+
+    /// S3 regression (H39 mission 28): a story effect queued in
+    /// `host.effects` owns the single modal slot ahead of the leave
+    /// prompt. While it is queued, leave-prompt creation must be
+    /// deferred (signal retained, `active_modal` untouched) so the
+    /// story batch drains first; once the queue is empty the prompt
+    /// is created. RED on the unfixed tree: the predicate does not
+    /// exist and `drive_leave_mission_prompt` spends the signal
+    /// unconditionally, overwriting the slot.
+    #[test]
+    fn leave_prompt_defers_behind_queued_story_effects() {
+        use robin_engine::engine::HostEffects;
+        use robin_engine::player_command::ModalKind;
+
+        let mut queued = HostEffects::default();
+        queued.extend_popup_texts([0]);
+        assert!(
+            leave_prompt_creation_blocked_by_queued_story(&queued),
+            "queued PopupText must block leave-prompt creation"
+        );
+        let mut drained = HostEffects::default();
+        drained.extend_popup_texts([0]);
+        drained.take_modals(robin_engine::engine::HostModalPhase::Popup);
+        assert!(
+            !leave_prompt_creation_blocked_by_queued_story(&drained),
+            "drained queue must let the leave prompt be created"
+        );
+        for extend in [
+            (|e: &mut HostEffects| e.extend_dialogues([1])) as fn(&mut HostEffects),
+            (|e: &mut HostEffects| e.request_sherwood_report()) as fn(&mut HostEffects),
+            (|e: &mut HostEffects| {
+                e.modals.push(ModalKind::Debriefing {
+                    text_id: robin_engine::player_command::DebriefingTextId::Lose { index: 0 },
+                })
+            }) as fn(&mut HostEffects),
+        ] {
+            let mut effects = HostEffects::default();
+            extend(&mut effects);
+            assert!(
+                leave_prompt_creation_blocked_by_queued_story(&effects),
+                "queued story kind must block: {:?}",
+                effects.modals
+            );
+        }
+        assert!(!leave_prompt_creation_blocked_by_queued_story(
+            &HostEffects::default()
+        ));
     }
 
     #[test]
