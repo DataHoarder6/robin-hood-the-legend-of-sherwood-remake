@@ -30,8 +30,10 @@ commit=$(git -C "$repo" rev-parse "$tag^{commit}")
 # points at. Resolving the tag itself bakes the tag object's id instead.
 short=$(git -C "$repo" rev-parse --short=12 "$tag^{commit}")
 verifier_remote=/home/admin/build/robin-deploy/verify-cloudflare-deployment-$short.mjs
+corpus_remote=/home/admin/build/robin-deploy/verify-datadir-corpus-$short.mjs
 ssh -o BatchMode=yes -o ConnectTimeout=8 "$build_host" mkdir -p /home/admin/build/robin-deploy
 scp -q "$PWD/wasm-www/scripts/verify-cloudflare-deployment.mjs" "$build_host:$verifier_remote"
+scp -q "$PWD/wasm-www/scripts/verify-datadir-corpus.mjs" "$build_host:$corpus_remote"
 echo "deploy_web_jautis: $tag -> $short ($commit)"
 
 # The runtime binds the Demo identity of the datadir corpus this deploy will
@@ -58,6 +60,7 @@ set -euo pipefail
 tag=$tag
 short=$short
 verifier_remote=$verifier_remote
+corpus_remote=$corpus_remote
 stage=$stage_remote
 repo=/home/admin/git/robin-hood-remake
 wt=/home/admin/build/robin-deploy/jautis-src-$short
@@ -77,6 +80,10 @@ cd "\$wt"
 # The tag's tree predates deploy-time fixes. Use the verifier staged from the
 # deploy checkout so the checks match the origin we actually publish.
 cp "\$verifier_remote" wasm-www/scripts/verify-cloudflare-deployment.mjs
+# The Demo generation constants likewise: a corpus generation bump that lands
+# after the tag (v25's did) must still name the new generation in the staged
+# manifest, or the release binds the old path to the new bytes.
+cp "\$corpus_remote" wasm-www/scripts/verify-datadir-corpus.mjs
 
 export PATH="\$toolchain/bin:\$PATH"
 export ROBINHOOD_WASM_BINDGEN="\$bindgen"
