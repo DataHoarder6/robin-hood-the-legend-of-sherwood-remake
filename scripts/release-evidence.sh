@@ -441,7 +441,7 @@ obtain_windows() { # SHA
     # mismatch. Run it under a private Xvfb and keep the banner on stdout.
     wine_out=$download/wine.out
     wine_err=$download/wine.err
-    if ! ssh -n "$host" bash -s >"$wine_out" 2>"$wine_err" <<EOF2
+    if ! ssh "$host" bash -s >"$wine_out" 2>"$wine_err" <<EOF2
 set -e
 ROBIN_PROBE='$probe' nix shell nixpkgs#xorg.xorgserver nixpkgs#xvfb-run --command \\
     bash -c 'WINEDEBUG=-all xvfb-run -a wine "\$ROBIN_PROBE" --version'

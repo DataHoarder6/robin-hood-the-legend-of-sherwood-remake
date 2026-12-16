@@ -28,8 +28,14 @@ mkdir -p "$stubs"
 # corpus re-record. Everything it does is observable through SSH_CALLS.
 cat >"$stubs/ssh" <<'STUB'
 #!/usr/bin/env bash
+stdin_null=0
 while [[ $# -gt 0 ]]; do
-    case $1 in -o) shift 2 ;; -*) shift ;; *) break ;; esac
+    case $1 in
+        -o) shift 2 ;;
+        -n) stdin_null=1; shift ;;
+        -*) shift ;;
+        *) break ;;
+    esac
 done
 host=$1; shift
 printf '%s host=%s args=%s\n' "$(date +%s)" "$host" "$*" >>"$SSH_CALLS"
@@ -68,6 +74,11 @@ case $* in
         exit 0
         ;;
 esac
+if (( stdin_null )) && [[ $* == *'bash -s'* ]]; then
+    # A real `ssh -n` reopens stdin on /dev/null, so the heredoc never crosses
+    # the wire. Model that silence so a probe that brings back -n fails loudly.
+    exit 0
+fi
 script=$FIXTURE_WORK/ssh-script.$$
 cat >"$script"
 printf '%s\n' '--- rendered remote script ---' >>"$SSH_CALLS"
