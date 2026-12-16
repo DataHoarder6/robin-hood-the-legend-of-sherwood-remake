@@ -361,6 +361,16 @@
       "Signed matchmaking announcements."
     ]
   },
+  "v0.11.0": {
+    "commits": [
+      "c844b8b1b651",
+      "5c6fe7885eed",
+      "d751cd74b2b1",
+      "2af45174a4b3",
+      "6b2cb9b9dea4"
+    ],
+    "new_features": []
+  },
   "v0.2.0": {
     "commits": [
       "34b656a44",

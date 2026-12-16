@@ -925,3 +925,18 @@ Tag summary: v0.10.0
 - `88c5a4fc9` feat(campaign): add walkable Hall of Deeds and localized manager text
 - `0971ed68c` test(engine): name the late-input convergence regressions for #128 and D24
 - `db8fa768d` fix(validation): hold replicated posts to zero frame skew (#128, D24)
+
+## v0.11.0
+
+Tag summary: v0.11.0
+
+### What's new
+
+
+### Source commits
+
+- `c844b8b1b` fix(release): bump only robin_rs in Cargo.lock when preparing a release
+- `5c6fe7885` release: keep the v0.10.0 whats-new manifest inside its tag range
+- `d751cd74b` deploy(web): stage Demo generation constants from the deploy checkout
+- `2af45174a` web: bump Demo datadir generation to v25 and retain v23
+- `6b2cb9b9d` docs(defects): record D38 entry-desync row
