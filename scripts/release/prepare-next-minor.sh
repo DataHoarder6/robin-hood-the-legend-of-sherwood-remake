@@ -116,18 +116,30 @@ import sys
 
 previous, next_version, staged, cargo_path, lock_path, manifest_path, *commits = sys.argv[1:]
 if staged == "0":
-    for path in (pathlib.Path(cargo_path), pathlib.Path(lock_path)):
-        body = path.read_text(encoding="utf-8")
-        updated, count = re.subn(
-            rf'^version = "{re.escape(previous)}"$',
-            f'version = "{next_version}"',
-            body,
-            count=1,
-            flags=re.MULTILINE,
-        )
-        if count != 1:
-            raise SystemExit(f"prepare-next-minor: could not bump {path}")
-        path.write_text(updated, encoding="utf-8")
+    cargo_file = pathlib.Path(cargo_path)
+    body = cargo_file.read_text(encoding="utf-8")
+    updated, count = re.subn(
+        rf'^version = "{re.escape(previous)}"$',
+        f'version = "{next_version}"',
+        body,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if count != 1:
+        raise SystemExit(f"prepare-next-minor: could not bump {cargo_file}")
+    cargo_file.write_text(updated, encoding="utf-8")
+
+    lock_file = pathlib.Path(lock_path)
+    body = lock_file.read_text(encoding="utf-8")
+    updated, count = re.subn(
+        rf'(\[\[package\]\]\nname = "robin_rs"\nversion = )"{re.escape(previous)}"',
+        rf'\g<1>"{next_version}"',
+        body,
+        count=1,
+    )
+    if count != 1:
+        raise SystemExit(f"prepare-next-minor: could not bump robin_rs in {lock_file}")
+    lock_file.write_text(updated, encoding="utf-8")
 manifest = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
 if f"v{next_version}" in manifest:
     raise SystemExit("prepare-next-minor: manifest already names the next tag")

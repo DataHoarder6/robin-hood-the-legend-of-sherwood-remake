@@ -16,7 +16,7 @@ repo=$work/repo
 mkdir -p "$repo/docs/releases" "$repo/crates/robin_rs" "$repo/stub"
 cd "$repo"
 printf '[package]\nname = "robin_rs"\nversion = "0.5.0"\n' >crates/robin_rs/Cargo.toml
-printf '[[package]]\nname = "unrelated"\nversion = "9.9.9"\n\n[[package]]\nname = "robin_rs"\nversion = "0.5.0"\n' >Cargo.lock
+printf '[[package]]\nname = "unrelated"\nversion = "0.5.0"\n\n[[package]]\nname = "robin_rs"\nversion = "0.5.0"\n' >Cargo.lock
 printf '{\n  "v0.5.0": {"new_features": [], "commits": ["aaaaaaaaaaaaa"]}\n}\n' >docs/releases/whats-new.json
 printf '# Features\n\n- **Rotating map**: turns the map.\n' >docs/NEW_FEATURES.md
 printf '# Notes\n\n## v0.5.0\n' >docs/RELEASE_NOTES.md
@@ -44,7 +44,8 @@ version=$(bash "$script" --repo "$repo" 2>"$work/err") || true
     || bad "bump-is-minor-only: got '$version' / $(cat "$work/err")"
 
 grep -q 'version = "0.6.0"' crates/robin_rs/Cargo.toml \
-    && grep -q 'version = "0.6.0"' Cargo.lock \
+    && grep -A1 '^name = "robin_rs"$' Cargo.lock | grep -q 'version = "0.6.0"' \
+    && grep -A1 '^name = "unrelated"$' Cargo.lock | grep -q 'version = "0.5.0"' \
     && pass 'version-files-bumped' \
     || bad 'version-files-bumped'
 
