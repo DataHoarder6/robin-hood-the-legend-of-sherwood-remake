@@ -819,8 +819,8 @@ mod native {
         now: Instant,
     ) {
         let id = game.id.clone();
-        if listings.contains_key(&id) {
-            listings.insert(id, (game, now));
+        if let Some(existing) = listings.get_mut(&id) {
+            *existing = (game, now);
             return;
         }
         while listings.len() >= MAX_LISTINGS {

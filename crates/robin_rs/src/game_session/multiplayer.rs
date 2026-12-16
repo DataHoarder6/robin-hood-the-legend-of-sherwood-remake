@@ -385,6 +385,7 @@ fn duration_from_micros(micros: u128) -> Duration {
 /// are already covered by the snapshot hash. The gameplay setting remains a
 /// local opt-out, so a peer that disabled Spellforge rejects the session
 /// instead of silently executing downloaded mission code.
+#[cfg(test)]
 fn attach_snapshot_spellforge_runtime(
     snapshot: &Engine,
     assets: &mut Arc<LevelAssets>,

@@ -1211,10 +1211,10 @@ mod tests {
     #[test]
     #[ignore = "requires original demo data in ROBINHOOD_DATA_DIR"]
     fn original_demo_dialogue_portraits() {
-        let root = std::env::var("ROBINHOOD_DATA_DIR")
-            .expect("set ROBINHOOD_DATA_DIR to demo_leicester_ecoste");
-        let bytes =
-            std::fs::read(std::path::Path::new(&root).join("DATA/Interface/DEFAULT.RES")).unwrap();
+        let bytes = std::fs::read(crate::original_data::data_file(
+            "Data/Interface/DEFAULT.RES",
+        ))
+        .unwrap();
         #[cfg(feature = "engine-adapters")]
         let mut resources = {
             let assets = std::sync::Arc::new(robin_util::asset_fs::AssetVfs::new());

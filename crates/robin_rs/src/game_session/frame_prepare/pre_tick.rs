@@ -514,6 +514,8 @@ pub(super) fn finalize_pre_tick(
 }
 #[cfg(test)]
 mod tests {
+    use crate::multiplayer::current_epoch_ms;
+
     #[test]
     fn second_drain_snapshot_rebinds_forward_and_backward_frame_boundaries() {
         use super::*;

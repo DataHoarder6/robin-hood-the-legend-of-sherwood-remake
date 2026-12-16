@@ -863,3 +863,40 @@ build/release/CI audit; tick hotspot code audit.
   versions actually used) into manifest.json with additive corpus-verifier
   acceptance; TESTING.md freeze numbers corrected (datadir 24/mission 15).
   MULTIPLAYER.md needed no change (already constant-referencing).
+- **Warden v2 integrated + lint/fixtures-demo green** (`e28a5af4f` +
+  coordinator fixes; coordinator-verified full `lint` clippy
+  workspace `-D warnings` PASS and full `fixtures-demo` 14/14 PASS):
+  corpus worker's modal warden (answer outstanding story `PopupText`
+  during waits/soak, throttled, mirrors browser driver) cherry-picked
+  onto integration. Lint fixes: `current_epoch_ms` import moved into
+  `pre_tick::tests` (the parent glob chain still resolves it in test
+  builds, shipped build no longer sees the unused import — supersedes
+  the earlier revert note), test-only helpers annotated
+  `#[cfg(test)]` (`attach_snapshot_spellforge_runtime`,
+  `PeerSessions::owner_seats`), `io::Error::other`, matchmaking refresh
+  via `get_mut`. Fixture fix: `original_demo_dialogue_portraits` uses
+  the shared `original_data::data_file` resolver instead of a
+  hardcoded uppercase `DATA/` (demo ships `Data/`).
+- **Tier-2 corpus results (integration binary; evidence in
+  /tmp/opencode/tier2-corpus-*)**: graphical zero-desync PASS H07/H01/
+  S01 2p (71/109/106 hash-OK), demo 5p, H01 5p; headless 2p bonus
+  PASS; **H36 campaign-transition completed with `verdict: observed`,
+  failures `[]`** (evidence `tier2-corpus-H36-campaign`, warden v2).
+  New production bugs found and NOT yet fixed: (a) H07 2p replay
+  strict-EOF panic `invalid replay terminal: "replay terminal
+  LevelFailed must match exactly one recorded campaign update, got []"`
+  (`headless.rs:369` / `session_policy.rs:174`) — recorder emitted no
+  campaign update for the live LevelFailed; (b) H07 5p and S01 5p
+  (×2) deterministic recovered frame-175 desync on seats 2–4 after
+  late-input rollback spanning the paused host window (local
+  `4d37694c8cec6e9c`/`71d7a68f34b8d2b3` vs host
+  `e72069b489db0a4f`/`a1d3e7036402c318`; all peers share wrong hash,
+  `recent-timeline-history` earliest 134→target 151 replayed 17).
+  H07-5p r2 summary: completed=false, desync_count=10, hash_ok=529,
+  soak window 349→375, host stayed alive through Lose debrief.
+- **Matrix-rest partial reruns**: `client-release` PASS (2968 passed,
+  30 skipped); `lint` PASS; `fixtures-demo` PASS; `multiplayer-e2e`
+  invalid first run (wrong demo data root with full-game H01), to rerun
+  with full-game root + release binary. Unverified: wasm-release,
+  browser-audio, fixtures-fullgame/legacy, native-lifecycle, gpu*,
+  editor-browser, parity-cross, replay-83 parity corpus re-record.

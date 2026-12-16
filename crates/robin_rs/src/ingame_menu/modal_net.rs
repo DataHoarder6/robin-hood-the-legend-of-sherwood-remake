@@ -29,7 +29,7 @@ pub(crate) fn enqueue_modal_fatal(net: &engine_multiplayer::NetChannels, message
     }
     tracing::error!(%message, "modal session failure; queuing fatal multiplayer session error");
     net.defer_events(vec![engine_multiplayer::NetEvent::Fatal(
-        engine_multiplayer::NetFatal::new(std::io::Error::new(std::io::ErrorKind::Other, message)),
+        engine_multiplayer::NetFatal::new(std::io::Error::other(message)),
     )]);
 }
 

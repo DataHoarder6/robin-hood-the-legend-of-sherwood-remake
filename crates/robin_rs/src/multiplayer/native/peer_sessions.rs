@@ -248,6 +248,7 @@ impl PeerSessions {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn owner_seats(&self) -> HashMap<PeerOwner, u8> {
         self.continuation_reservations_at(0).0
     }
