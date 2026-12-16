@@ -568,7 +568,7 @@ if command -v runbg >/dev/null && [ -z "${ROBIN_RELEASE_FOREGROUND:-}" ]; then
         PARITY_LINUX_BIN="$binary" \
         PARITY_WINDOWS_EXE="$win_exe_host" \
         PARITY_DATA_DIR="$data_abs" \
-        PARITY_LINUX_DIR="$remote_abs/target/release" \
+        PARITY_LINUX_DIR="$remote_abs" \
         PARITY_WINDOWS_DIR="$remote_abs" \
         PARITY_REPLAY= \
         bash "$scripts/remote-check.sh" parity-cross "$copy_name" \
@@ -583,7 +583,7 @@ else
         PARITY_LINUX_BIN="$binary" \
         PARITY_WINDOWS_EXE="$win_exe_host" \
         PARITY_DATA_DIR="$data_abs" \
-        PARITY_LINUX_DIR="$remote_abs/target/release" \
+        PARITY_LINUX_DIR="$remote_abs" \
         PARITY_WINDOWS_DIR="$remote_abs" \
         PARITY_REPLAY= \
         bash "$scripts/remote-check.sh" parity-cross "$copy_name" \

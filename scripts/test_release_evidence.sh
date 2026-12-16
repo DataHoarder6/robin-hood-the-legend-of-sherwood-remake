@@ -390,6 +390,12 @@ if [ "$(grep -c '^PARITY_' "$PARITY_CALLS")" -eq 6 ]; then
 else
     fail "only $(grep -c '^PARITY_' "$PARITY_CALLS") parity variables were forwarded"
 fi
+if grep -qx "PARITY_LINUX_DIR=$HOME/build/robin/release-evidence-fixture" "$PARITY_CALLS" &&
+   grep -qx "PARITY_WINDOWS_DIR=$HOME/build/robin/release-evidence-fixture" "$PARITY_CALLS"; then
+    pass 'parity runs from install roots that carry assets/core-datadir'
+else
+    fail "parity dirs do not point at the sync root: $(grep PARITY_.*_DIR "$PARITY_CALLS")"
+fi
 if grep -q 'SCCACHE_DISABLE=1' "$SSH_CALLS"; then
     pass 'the Linux build disables sccache'
 else
