@@ -15,9 +15,9 @@ export const DEMO_PARENT_ROOT = "datadirs/demo-leicester";
 // v17: native shipping datadir format 17 (match-gated VQ sprite coding).
 // v17r2: same format, opusenc/libopus 1.6.1 audio and per-datadir music remasters.
 // v18: native shipping datadir format 18 (browser-decoded AVIF web images).
-// v23: current native shipping datadir layout.
-export const DEMO_ROOT = `${DEMO_PARENT_ROOT}/v23`;
-export const DEMO_PATH = `${DEMO_ROOT}/v23-web-opus-q80.rhdata.zst`;
+// v25: current native shipping datadir layout.
+export const DEMO_ROOT = `${DEMO_PARENT_ROOT}/v25`;
+export const DEMO_PATH = `${DEMO_ROOT}/v25-web-opus-q80.rhdata.zst`;
 export const DEMO_CONTENT_MANIFEST_PATH = `${DEMO_ROOT}/robinhood-web-content.json`;
 export const WEB_CONTENT_MANIFEST_NAME = "robinhood-web-content.json";
 export const WEB_CONTENT_MANIFEST_SCHEMA = 2;
@@ -92,6 +92,18 @@ export const RETAINED_DEMO_GENERATIONS = Object.freeze([
     datadirSha256: "f7361fa8b968def240b0d489c3fdee9561f3808a480e8bd66c3e0e96de20fb20",
     datadirByteLength: 3_104_326,
     nativeContentSha256: "b86d7c960d960f33a504905bc3b6e7d7dd0b168944fa34fcfb55787c34b3f8b3",
+  }),
+  Object.freeze({
+    // Native shipping datadir format 24 (`RHDDNA24`), served under the v23
+    // generation directory and published 2026-11-20; retained for the
+    // published runtimes that pin these exact bytes.
+    root: `${DEMO_PARENT_ROOT}/v23`,
+    datadirPath: `${DEMO_PARENT_ROOT}/v23/v23-web-opus-q80.rhdata.zst`,
+    contentManifestPath: `${DEMO_PARENT_ROOT}/v23/robinhood-web-content.json`,
+    contentManifestSha256: "a8ef27f40a5965adc8acb5e03c9984a295fbee4f4b67c83dcbd87408d633320b",
+    datadirSha256: "62abd8003e69bb83f6453a4998f236e8d27fc49626e517dd5932f4451f9d8dd5",
+    datadirByteLength: 11_211_392,
+    nativeContentSha256: "b69b4e8fb2d395abef1f4dd0965e28674c798e4c9fefa0fe835a181c3fa1febe",
   }),
 ]);
 
