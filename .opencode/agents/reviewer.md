@@ -1,7 +1,7 @@
 ---
 description: Read-only reviewer — checks presentation-state claims against authoritative game state
 mode: subagent
-model: opencode-go/hy4-flash-free#high
+model: zen-proxy/agent-default-autonomy-loop
 permissions:
   - action: "*"
     resource: "*"
